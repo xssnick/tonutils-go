@@ -167,7 +167,9 @@ func parseRLDPMessagePayload(data []byte) (tl.Serializable, error) {
 		return envelope, nil
 	}
 
-	if _, ok := envelope.(Message); !ok {
+	switch envelope.(type) {
+	case Message, MessageWithExtra:
+	default:
 		return nil, fmt.Errorf("multiple objects require an overlay message envelope")
 	}
 

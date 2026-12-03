@@ -789,12 +789,19 @@ func (c *APIClient) GetBlockShardsInfo(ctx context.Context, master *BlockIDExt) 
 	return nil, errUnexpectedResponse(resp)
 }
 
-func LoadShardsFromHashes(shardHashes *cell.Dictionary, skipPruned bool) (shards []*BlockIDExt, err error) {
+// LoadShardsFromHashes lists the shards using cell.DefaultDictWalkBudget.
+func LoadShardsFromHashes(shardHashes *cell.Dictionary, skipPruned bool) ([]*BlockIDExt, error) {
+	budget := cell.DefaultDictWalkBudget
+	return LoadShardsFromHashesWithBudget(shardHashes, skipPruned, &budget)
+}
+
+// LoadShardsFromHashesWithBudget shares the visit budget across the workchain dictionary and all shard trees.
+func LoadShardsFromHashesWithBudget(shardHashes *cell.Dictionary, skipPruned bool, budget *cell.DictWalkBudget) (shards []*BlockIDExt, err error) {
 	if shardHashes == nil {
 		return []*BlockIDExt{}, nil
 	}
 
-	kvs, err := shardHashes.LoadAll()
+	kvs, err := shardHashes.LoadAllWithBudget(budget)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load shard hashes dict: %w", err)
 	}
@@ -815,7 +822,7 @@ func LoadShardsFromHashes(shardHashes *cell.Dictionary, skipPruned bool) (shards
 			return nil, fmt.Errorf("load BinTree err: %w", err)
 		}
 
-		if err = binTree.Walk(func(key *cell.Cell, value *cell.Cell) error {
+		if err = binTree.WalkWithBudget(budget, func(key *cell.Cell, value *cell.Cell) error {
 			if skipPruned && value.GetType() != cell.OrdinaryCellType {
 				// in case of split we have list with only needed shard,
 				// and pruned branch for others.

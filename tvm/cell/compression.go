@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	kDecompressedSizeBytes = 4
-	kMUCellOrderInRoot     = 2
+	kDecompressedSizeBytes    = 4
+	kMUCellOrderInRoot        = 2
+	maxImprovedStructureCells = 1 << 20
 )
 
 type CompressionAlgorithm byte
@@ -253,6 +254,12 @@ func NeedStateForDecompression(data []byte) (bool, error) {
 }
 
 func CompressBOC(roots []*Cell, algo CompressionAlgorithm, state *Cell) ([]byte, error) {
+	return CompressBOCWithCellHint(roots, algo, state, 0)
+}
+
+// CompressBOCWithCellHint uses an estimated cell count to size the improved
+// codec's graph. The hint only affects allocation, never the resulting bytes.
+func CompressBOCWithCellHint(roots []*Cell, algo CompressionAlgorithm, state *Cell, cellsHint int) ([]byte, error) {
 	if len(roots) == 0 {
 		return nil, fmt.Errorf("cannot compress empty boc roots")
 	}
@@ -263,9 +270,9 @@ func CompressBOC(roots []*Cell, algo CompressionAlgorithm, state *Cell) ([]byte,
 	case CompressionBaselineLZ4:
 		payload, err = compressBaselineLZ4(roots)
 	case CompressionImprovedStructureLZ4:
-		payload, err = compressImprovedStructureLZ4(roots, false, nil)
+		payload, err = compressImprovedStructureLZ4(roots, false, maxImprovedStructureCells, cellsHint)
 	case CompressionImprovedStructureLZ4WithState:
-		payload, err = compressImprovedStructureLZ4(roots, true, state)
+		payload, err = compressImprovedStructureLZ4(roots, true, 0, cellsHint)
 	default:
 		return nil, fmt.Errorf("unknown compression algorithm")
 	}
@@ -439,78 +446,48 @@ func oneLevelMask(level int) byte {
 	return 1 << (level - 1)
 }
 
-func extractBalanceFromDepthBalanceCell(c *Cell) *big.Int {
-	var s Slice
-	return extractBalanceFromDepthBalanceCellInto(c, &s)
-}
-
-func extractBalanceFromDepthBalanceCellInto(c *Cell, s *Slice) *big.Int {
-	// depth_balance_info starts with a zero 2-bit label and a zero 5-bit
-	// split depth; reject everything else before slice setup
-	if c.bitsSz < 12 || c.data[0]&0xFE != 0 {
-		return nil
-	}
-
-	if err := c.BeginParseInto(s); err != nil {
-		return nil
-	}
-	label, err := s.LoadUInt(2)
-	if err != nil || label != 0 {
-		return nil
-	}
-
-	depth, err := s.LoadUInt(5)
-	if err != nil || depth != 0 {
-		return nil
-	}
-
-	grams, err := s.LoadBigCoins()
-	if err != nil {
-		return nil
-	}
-	extra, err := s.LoadMaybeRef()
-	if err != nil || extra != nil || s.BitsLeft() != 0 {
-		return nil
-	}
-
-	return grams
-}
-
-func extractBalanceFromDepthBalanceCellValueInto(c *Cell, s, maybe *Slice, dst *big.Int) bool {
+func (s *balanceDiffScratch) extractBalance(c *Cell, dst *big.Int) bool {
 	if c.bitsSz < 12 || c.data[0]&0xFE != 0 {
 		return false
 	}
-	if err := c.BeginParseInto(s); err != nil {
+	if err := c.BeginParseInto(&s.slice); err != nil {
 		return false
 	}
-	label, err := s.LoadUInt(2)
+	label, err := s.slice.LoadUInt(2)
 	if err != nil || label != 0 {
 		return false
 	}
-	depth, err := s.LoadUInt(5)
+	depth, err := s.slice.LoadUInt(5)
 	if err != nil || depth != 0 {
 		return false
 	}
-	if err := s.loadBigCoinsInto(dst); err != nil {
+	if err := s.slice.loadBigCoinsInto(dst); err != nil {
 		return false
 	}
-	present, err := s.LoadMaybeRefInto(maybe)
-	return err == nil && !present && s.BitsLeft() == 0
+	// Reconstructing Grams always writes a minimal VarUInteger. Arbitrary
+	// cell data with leading zero bytes must keep its exact encoding.
+	if !s.legacyEncoding && int(c.bitsSz) != 12+8*((dst.BitLen()+7)/8) {
+		return false
+	}
+	present, err := s.slice.LoadMaybeRefInto(&s.maybe)
+	return err == nil && !present && s.slice.BitsLeft() == 0
 }
 
 type balanceDiffScratch struct {
-	slice Slice
-	maybe Slice
-	left  big.Int
-	right big.Int
-	diff  big.Int
+	// Historical state-backed streams allowed a leading zero in a left balance.
+	legacyEncoding bool
+	slice          Slice
+	maybe          Slice
+	left           big.Int
+	right          big.Int
+	diff           big.Int
 }
 
 func (s *balanceDiffScratch) process(left, right *Cell) *big.Int {
-	if !extractBalanceFromDepthBalanceCellValueInto(left, &s.slice, &s.maybe, &s.left) {
+	if !s.extractBalance(left, &s.left) {
 		return nil
 	}
-	if !extractBalanceFromDepthBalanceCellValueInto(right, &s.slice, &s.maybe, &s.right) {
+	if !s.extractBalance(right, &s.right) {
 		return nil
 	}
 	return s.diff.Sub(&s.right, &s.left)
@@ -622,7 +599,7 @@ func decompressWithSizeHeader(compressed []byte, maxSize int) ([]byte, error) {
 	return dst, nil
 }
 
-func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, _ *Cell) ([]byte, error) {
+func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxCells, cellsHint int) ([]byte, error) {
 	const muRemoveSubtreeSums = true
 
 	if len(roots) == 0 {
@@ -634,13 +611,23 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, _ *C
 		}
 	}
 
-	cellHashes := map[Hash]int{}
-	var graph []compressionGraphNode
+	// A graph entry and its hash index cost considerably more than the wire
+	// metadata. Cap the up-front reservation, then grow with actual cells.
+	cellsHint = min(max(cellsHint, 0), 1<<16)
+	cellHashes := make(map[Hash]int, cellsHint)
+	graph := make([]compressionGraphNode, 0, cellsHint)
 	rootIndexes := make([]int, len(roots))
+	var loaded cellLoadCache
+	load := func(c *Cell) (*Cell, error) {
+		if c.IsLazy() {
+			return loadLazyPrunedRefCached(c, &loaded)
+		}
+		return c, nil
+	}
 
 	var mainMUHash Hash
 	hasMainMUCell := false
-	var balanceScratch balanceDiffScratch
+	balanceScratch := balanceDiffScratch{legacyEncoding: compressMerkleUpdate}
 
 	var buildGraph func(cell *Cell, underMULeft, underMURight bool, leftCell *Cell, sumDiffOut int) (int, error)
 	buildGraph = func(cell *Cell, underMULeft, underMURight bool, leftCell *Cell, sumDiffOut int) (int, error) {
@@ -648,12 +635,33 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, _ *C
 			return 0, fmt.Errorf("error while importing a cell during serialization: cell is nil")
 		}
 
+		cell, err := load(cell)
+		if err != nil {
+			return 0, err
+		}
+		if leftCell != nil {
+			leftCell, err = load(leftCell)
+			if err != nil {
+				return 0, err
+			}
+		}
 		cellHash := cell.HashKey()
 		if idx, ok := cellHashes[cellHash]; ok {
+			// Store the cell once, but account for each incoming edge with
+			// the left-hand cell paired to this particular occurrence.
+			if leftCell != nil && sumDiffOut >= 0 {
+				graph[sumDiffOut].balance.add(balanceScratch.process(leftCell, cell))
+			}
 			return idx, nil
 		}
 
 		currentCellID := len(graph)
+		if maxCells > 0 && currentCellID >= maxCells {
+			return 0, fmt.Errorf("boc compression failed: more than %d unique cells", maxCells)
+		}
+		if cell.IsVirtualized() {
+			return 0, ErrVirtualizedCell
+		}
 		cellHashes[cellHash] = currentCellID
 
 		typ := cell.GetType()
@@ -738,6 +746,10 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, _ *C
 	}
 
 	for i, root := range roots {
+		root, err := load(root)
+		if err != nil {
+			return nil, err
+		}
 		hasMainMUCell = false
 		if root.refsCount() > kMUCellOrderInRoot {
 			mainMUHash = root.ref(kMUCellOrderInRoot).HashKey()
@@ -1016,8 +1028,12 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 	if nodeCount < 1 {
 		return nil, fmt.Errorf("boc decompression failed: invalid node count")
 	}
-	if MaxBOCCells > 0 && nodeCount > MaxBOCCells {
-		return nil, fmt.Errorf("boc decompression failed: too many nodes: %d > %d", nodeCount, MaxBOCCells)
+	nodeLimit := MaxBOCCells
+	if !decompressMerkleUpdate && (nodeLimit <= 0 || nodeLimit > maxImprovedStructureCells) {
+		nodeLimit = maxImprovedStructureCells
+	}
+	if nodeLimit > 0 && nodeCount > nodeLimit {
+		return nil, fmt.Errorf("boc decompression failed: too many nodes: %d > %d", nodeCount, nodeLimit)
 	}
 	if nodeCount > len(serialized) {
 		return nil, fmt.Errorf("boc decompression failed: incorrect node count provided")
@@ -1385,7 +1401,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		return finalizeNodeFromBuilder(leftIdx, builder)
 	}
 
-	var balanceScratch balanceDiffScratch
+	balanceScratch := balanceDiffScratch{legacyEncoding: decompressMerkleUpdate}
 	var buildRightUnderMU func(rightIdx int, leftIdx int, sumDiffOut int) error
 	buildRightUnderMU = func(rightIdx int, leftIdx int, sumDiffOut int) error {
 		if leftIdx != noNode && nodes[leftIdx] == nil {
@@ -1415,7 +1431,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 			if leftIdx == noNode {
 				return fmt.Errorf("boc decompression failed: depth-balance left vertex has no grams")
 			}
-			if !extractBalanceFromDepthBalanceCellValueInto(nodes[leftIdx], &balanceScratch.slice, &balanceScratch.maybe, &balanceScratch.left) {
+			if !balanceScratch.extractBalance(nodes[leftIdx], &balanceScratch.left) {
 				return fmt.Errorf("boc decompression failed: depth-balance left vertex has no grams")
 			}
 

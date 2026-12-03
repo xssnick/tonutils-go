@@ -468,3 +468,48 @@ func transactionNormalizeBits256(src []byte) []byte {
 	}
 	return out
 }
+
+// The v18 filter counts entries before removing zeros and stops at the first
+// excess entry. It validates the exact canonical VarUInteger 32 at each leaf.
+func transactionNormalizeSendCurrencies(msg *tlb.InternalMessage, limit uint64) (map[uint32]*big.Int, error) {
+	if transactionExtraDictAbsent(msg.ExtraCurrencies) {
+		return nil, nil
+	}
+	if limit == 0 {
+		return nil, errors.New("extra currencies are disabled")
+	}
+	var extra map[uint32]*big.Int
+	var count uint64
+	// Keep untouched dictionary branches in their original wire encoding.
+	filtered := msg.ExtraCurrencies.Copy()
+	changes, err := filtered.Filter(func(v *cell.Slice, key *cell.Cell) (cell.DictFilterAction, error) {
+		count++
+		if count > limit {
+			return cell.DictFilterKeep, errors.New("too many extra currencies")
+		}
+		bits := v.BitsLeft()
+		amount, err := v.LoadVarUInt(32)
+		if err != nil {
+			return cell.DictFilterKeep, err
+		}
+		if v.RefsNum() != 0 || v.BitsLeft() != 0 || bits != 5+uint((amount.BitLen()+7)/8)*8 {
+			return cell.DictFilterKeep, errors.New("invalid extra currency amount")
+		}
+		if amount.Sign() == 0 {
+			return cell.DictFilterRemove, nil
+		}
+		if extra == nil {
+			extra = make(map[uint32]*big.Int)
+		}
+		// Filter builds the 32-bit key from the dictionary path.
+		extra[uint32(key.MustBeginParse().MustLoadUInt(32))] = amount
+		return cell.DictFilterKeep, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if changes != 0 {
+		msg.ExtraCurrencies = filtered
+	}
+	return extra, nil
+}

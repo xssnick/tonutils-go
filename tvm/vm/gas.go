@@ -5,7 +5,7 @@ import "github.com/xssnick/tonutils-go/tvm/vmerr"
 // Gas prices constants.
 const (
 	GasInfinite               int64 = 1<<63 - 1
-	MaxSupportedGlobalVersion       = 17
+	MaxSupportedGlobalVersion       = 18
 
 	CellLoadGasPrice           = 100
 	CellReloadGasPrice         = 25

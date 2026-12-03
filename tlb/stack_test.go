@@ -364,6 +364,87 @@ func TestStackLoadRejectsNonEmptyListCells(t *testing.T) {
 	})
 }
 
+func TestStackDecodeLimits(t *testing.T) {
+	captured := vm.NewStack()
+	if err := captured.PushSmallInt(1); err != nil {
+		t.Fatal(err)
+	}
+
+	data := vm.ControlData{
+		NumArgs: vm.ControlDataAllArgs,
+		CP:      vm.CP,
+		Stack:   captured,
+	}
+	capturedOnly := minimalOrdinaryContinuation(data)
+	data.Save.C7 = tuple.NewTupleValue(big.NewInt(2))
+	withRegisters := minimalOrdinaryContinuation(data)
+	for _, tc := range []struct {
+		name   string
+		values []any
+		items  uint64
+		depth  int
+	}{
+		{"flat stack", []any{nil, nil}, 2, 0},
+		{"sibling tuples", []any{[]any{nil}, []any{nil, nil}}, 5, 1},
+		{"nested tuple", []any{[]any{[]any{nil}}}, 3, 2},
+		{"continuation reference", []any{&vm.AgainContinuation{Body: &vm.QuitContinuation{}}}, 3, 2},
+		{"captured stack", []any{capturedOnly}, 3, 2},
+		{"captured stack and saved tuple", []any{withRegisters}, 5, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := NewStack()
+			for _, v := range tc.values {
+				src.Push(v)
+			}
+			root, err := src.ToCell()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			d := stackDecoder{remaining: tc.items}
+			var dst Stack
+			if err = d.loadStack(&dst, root.MustBeginParse(), tc.depth); err != nil {
+				t.Fatalf("at limit: %v", err)
+			}
+			if d.remaining != 0 || dst.Depth() != uint(len(tc.values)) {
+				t.Fatalf("remaining budget %d, stack size %d", d.remaining, dst.Depth())
+			}
+
+			// Exhaustion must propagate without building a wrapper at every recursive level.
+			d.remaining = tc.items - 1
+			if err = d.loadStack(&dst, root.MustBeginParse(), tc.depth); err != ErrStackDecodeLimit {
+				t.Fatalf("below required item budget: %v", err)
+			}
+			if dst.Depth() != 0 {
+				t.Fatal("partially decoded stack returned after budget exhaustion")
+			}
+
+			if tc.depth > 0 {
+				d.remaining = tc.items
+				if err = d.loadStack(&dst, root.MustBeginParse(), tc.depth-1); err != ErrStackDecodeLimit {
+					t.Fatalf("below required nesting depth: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestStackTupleReservesSlotsBeforeReadingChildren(t *testing.T) {
+	encoded := cell.BeginCell()
+	if err := SerializeStackValue(encoded, []any{nil, nil}); err != nil {
+		t.Fatal(err)
+	}
+	slice := encoded.EndCell().MustBeginParse()
+	refs := slice.RefsNum()
+	d := stackDecoder{remaining: 1}
+	if _, err := d.parseValue(slice, maxStackNesting); !errors.Is(err, ErrStackDecodeLimit) {
+		t.Fatalf("tuple exceeding the available slots: %v", err)
+	}
+	if slice.RefsNum() != refs {
+		t.Fatal("consumed a child reference before checking tuple length")
+	}
+}
+
 func newIntStack(depth int) *Stack {
 	s := NewStack()
 	for i := 0; i < depth; i++ {

@@ -7,6 +7,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"math/bits"
 )
 
 const (
@@ -189,9 +190,10 @@ type bocSerializer struct {
 
 	cellIndex *bocHashIndex
 
-	cellList []bocSerializeItem
-	roots    []bocRoot
-	reorder  []uint32
+	cellList  []bocSerializeItem
+	roots     []bocRoot
+	reorder   []uint32
+	wireOrder []uint32 // cellList indexes in output order
 }
 
 func (s *bocSerializer) importCells() error {
@@ -386,6 +388,11 @@ func (s *bocSerializer) reorderCells() {
 	} else {
 		s.reorder = s.reorder[:s.cellCount]
 	}
+	if cap(s.wireOrder) < s.cellCount {
+		s.wireOrder = make([]uint32, s.cellCount)
+	} else {
+		s.wireOrder = s.wireOrder[:s.cellCount]
+	}
 	newIdx := s.reorder
 	for i := range newIdx {
 		newIdx[i] = bocInvalidCellIndex
@@ -399,8 +406,6 @@ func (s *bocSerializer) reorderCells() {
 	for i := range s.roots {
 		s.roots[i].idx = s.revisit(s.roots[i].idx, 2, newIdx, &nextIdx)
 	}
-
-	s.reorderInPlace(newIdx)
 }
 
 func (s *bocSerializer) revisit(cellIdx uint32, force int, newIdx []uint32, nextIdx *uint32) uint32 {
@@ -433,6 +438,9 @@ func (s *bocSerializer) revisit(cellIdx uint32, force int, newIdx []uint32, next
 		idx := *nextIdx
 		*nextIdx = idx + 1
 		newIdx[pos] = idx
+		// The wire numbers cells from roots to children, the reverse of
+		// the assigned indexes. Keep the records in their import slots.
+		s.wireOrder[s.cellCount-1-int(idx)] = cellIdx
 		return idx
 	}
 
@@ -455,25 +463,12 @@ func (s *bocSerializer) revisit(cellIdx uint32, force int, newIdx []uint32, next
 	return newIdx[pos]
 }
 
-func (s *bocSerializer) reorderInPlace(indexes []uint32) {
-	for i := 0; i < s.cellCount; i++ {
-		for indexes[i] != uint32(i) {
-			dst := int(indexes[i])
-			s.cellList[i], s.cellList[dst] = s.cellList[dst], s.cellList[i]
-			indexes[i], indexes[dst] = indexes[dst], indexes[i]
-		}
-	}
-}
-
 func (s *bocSerializer) computeSizes(mode int) (uint64, int, int) {
 	if len(s.roots) == 0 || s.dataBytes == 0 {
 		return 0, 0, 0
 	}
 
-	refByteSize := 0
-	for uint64(s.cellCount) >= (uint64(1) << uint(refByteSize*8)) {
-		refByteSize++
-	}
+	refByteSize := (bits.Len(uint(max(s.cellCount, len(s.roots)))) + 7) / 8
 
 	hashBytes := 0
 	if mode&bocModeWithTopHash != 0 {
@@ -602,9 +597,8 @@ func (s *bocSerializer) appendTo(dst []byte, mode int) ([]byte, error) {
 
 	if info.hasIndex {
 		var offs uint64
-		for n := s.cellCount; n > 0; n-- {
-			i := n - 1
-			item := &s.cellList[i]
+		for _, idx := range s.wireOrder {
+			item := &s.cellList[idx]
 			offs += uint64(item.cell.serializedBOCSize(s.shouldSerializeHashes(item, mode)) + int(item.refNum)*info.refByteSize)
 
 			offset := offs
@@ -618,8 +612,8 @@ func (s *bocSerializer) appendTo(dst []byte, mode int) ([]byte, error) {
 		}
 	}
 
-	for i := 0; i < s.cellCount; i++ {
-		item := &s.cellList[s.cellCount-1-i]
+	for _, idx := range s.wireOrder {
+		item := &s.cellList[idx]
 		pos += item.cell.serializeBOCTo(data[pos:], s.shouldSerializeHashes(item, mode))
 
 		for j := 0; j < int(item.refNum); j++ {
@@ -807,9 +801,8 @@ func (s *bocSerializer) writeTo(dst io.Writer, mode int) error {
 
 	if info.hasIndex {
 		var offs uint64
-		for n := s.cellCount; n > 0; n-- {
-			i := n - 1
-			item := &s.cellList[i]
+		for _, idx := range s.wireOrder {
+			item := &s.cellList[idx]
 			offs += uint64(item.cell.serializedBOCSize(s.shouldSerializeHashes(item, mode)) + int(item.refNum)*info.refByteSize)
 
 			offset := offs
@@ -824,8 +817,8 @@ func (s *bocSerializer) writeTo(dst io.Writer, mode int) error {
 	}
 
 	var cellBuf [2 + maxCellDataBytes + 4*(hashSize+depthSize)]byte
-	for i := 0; i < s.cellCount; i++ {
-		item := &s.cellList[s.cellCount-1-i]
+	for _, idx := range s.wireOrder {
+		item := &s.cellList[idx]
 		n := item.cell.serializeBOCTo(cellBuf[:], s.shouldSerializeHashes(item, mode))
 		w.write(cellBuf[:n])
 
@@ -957,9 +950,8 @@ func (s *bocSerializer) computeFileHash(mode int) ([]byte, bool) {
 
 	if info.hasIndex {
 		var offs uint64
-		for n := s.cellCount; n > 0; n-- {
-			i := n - 1
-			item := &s.cellList[i]
+		for _, idx := range s.wireOrder {
+			item := &s.cellList[idx]
 			offs += uint64(item.cell.serializedBOCSize(s.shouldSerializeHashes(item, mode)) + int(item.refNum)*info.refByteSize)
 
 			offset := offs
@@ -974,8 +966,8 @@ func (s *bocSerializer) computeFileHash(mode int) ([]byte, bool) {
 	}
 
 	var cellBuf [2 + maxCellDataBytes + 4*(hashSize+depthSize)]byte
-	for i := 0; i < s.cellCount; i++ {
-		item := &s.cellList[s.cellCount-1-i]
+	for _, idx := range s.wireOrder {
+		item := &s.cellList[idx]
 		n := item.cell.serializeBOCTo(cellBuf[:], s.shouldSerializeHashes(item, mode))
 		w.write(cellBuf[:n])
 

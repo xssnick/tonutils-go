@@ -1,6 +1,9 @@
 package cell
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+)
 
 // DeleteMany removes a batch of keys in a single descent.
 //
@@ -36,6 +39,9 @@ func (d *AugmentedDictionary) DeleteMany(keys []*Cell, parallelism ...int) error
 		}
 		if err := keys[i].BeginParseInto(&items[i]); err != nil {
 			return fmt.Errorf("failed to load key at entry %d: %w", i, err)
+		}
+		if items[i].BitsLeft() != d.keySz {
+			return fmt.Errorf("invalid key size at entry %d", i)
 		}
 	}
 	return d.deleteManySlices(items, workers)
@@ -94,8 +100,8 @@ func (d *AugmentedDictionary) deleteManySlices(items []Slice, workers int) error
 	return d.setRootWithExtra(root, rootExtraCell)
 }
 
-// deleteMany removes a non-empty, sorted, distinct batch from branch. Each item
-// is the not yet consumed key suffix and holds exactly keyOffset bits. It
+// deleteMany removes a non-empty, sorted, distinct batch from branch. Each
+// key stays whole, with keyOffset bits remaining for this subtree. It
 // returns the new subtree — nil when the batch consumed it whole — and a view
 // of its augmentation, which lives inside the returned cell and so survives the
 // sibling recursion that follows.
@@ -124,8 +130,10 @@ func (d *AugmentedDictionary) deleteMany(
 
 	// Sorted keys can only leave a fixed prefix at an endpoint. Checking the
 	// first and last proves every key between them follows the whole label.
-	labelView, firstKey := label, items[0]
-	shared, err := commonSlicePrefix(&labelView, &firstKey, sz)
+	pos := d.keySz - keyOffset
+	firstKey := items[0]
+	firstKey.bitStart += uint16(pos)
+	shared, err := commonSlicePrefix(&label, &firstKey, sz)
 	if err != nil {
 		return nil, Slice{}, fmt.Errorf("failed to match key prefix: %w", err)
 	}
@@ -133,8 +141,9 @@ func (d *AugmentedDictionary) deleteMany(
 		return nil, Slice{}, fmt.Errorf("key is absent from the dictionary")
 	}
 	if len(items) > 1 {
-		labelView, lastKey := label, items[len(items)-1]
-		shared, err = commonSlicePrefix(&labelView, &lastKey, sz)
+		lastKey := items[len(items)-1]
+		lastKey.bitStart += uint16(pos)
+		shared, err = commonSlicePrefix(&label, &lastKey, sz)
 		if err != nil {
 			return nil, Slice{}, fmt.Errorf("failed to match key prefix: %w", err)
 		}
@@ -142,22 +151,18 @@ func (d *AugmentedDictionary) deleteMany(
 			return nil, Slice{}, fmt.Errorf("key is absent from the dictionary")
 		}
 	}
-	for i := range items {
-		if err = items[i].SkipBits(sz); err != nil {
-			return nil, Slice{}, err
-		}
-	}
-
 	if keyOffset == sz {
 		// The whole key is spent: this leaf is the single key living here, and
 		// distinctness makes the batch that one key.
 		return nil, Slice{}, nil
 	}
 
-	left, right, err := splitBulkOnNextBit(items, func(key *Slice) *Slice { return key })
-	if err != nil {
-		return nil, Slice{}, err
-	}
+	at := pos + sz
+	mid := sort.Search(len(items), func(i int) bool {
+		key := &items[i]
+		return keyBitAt(key.cell.data, uint(key.bitStart)+at) != 0
+	})
+	left, right := items[:mid], items[mid:]
 	childOffset := keyOffset - sz - 1
 
 	var children [2]*Cell
@@ -217,8 +222,7 @@ func (d *AugmentedDictionary) deleteMany(
 				return nil, Slice{}, fmt.Errorf("failed to extract %d ref extra: %w", bit, err)
 			}
 		}
-		labelView := label
-		return d.storeForkWithExtraSlices(&labelView, children[0], &extras[0], children[1], &extras[1], keyOffset, state)
+		return d.storeForkWithExtraSlices(&label, children[0], &extras[0], children[1], &extras[1], keyOffset, state)
 
 	case children[0] == nil && children[1] == nil:
 		return nil, Slice{}, nil
@@ -232,37 +236,8 @@ func (d *AugmentedDictionary) deleteMany(
 		if children[0] == nil {
 			survivorIdx = 1
 		}
-		survivorNode, err := parseFixedDictNodeWithTrace(parseChildren[survivorIdx], childOffset, childTraces[survivorIdx])
-		if err != nil {
-			return nil, Slice{}, fmt.Errorf("failed to load surviving child: %w", err)
-		}
-		if err = survivorNode.rejectSpecial("augmented dict"); err != nil {
-			return nil, Slice{}, err
-		}
-		survivorExtra, err := augmentedNodeExtraViewScratch(survivorNode, childOffset, d.aug.SkipExtra, &state.skipScratch)
-		if err != nil {
-			return nil, Slice{}, fmt.Errorf("failed to extract surviving child extra: %w", err)
-		}
-
-		var mergedLabel Builder
-		labelView := label
-		if err = mergedLabel.storeSliceFromSlice(&labelView, sz); err != nil {
-			return nil, Slice{}, fmt.Errorf("failed to append base label: %w", err)
-		}
-		if err = mergedLabel.StoreUInt(uint64(survivorIdx), 1); err != nil {
-			return nil, Slice{}, fmt.Errorf("failed to append survivor edge bit: %w", err)
-		}
-		survivorLabel := survivorNode.labelSlice()
-		if err = mergedLabel.storeSliceFromSlice(&survivorLabel, survivorNode.labelLen); err != nil {
-			return nil, Slice{}, fmt.Errorf("failed to append survivor label: %w", err)
-		}
-		state.extra = Builder{}
-		survivorNode.loader.ToBuilderInto(&state.extra)
-		merged, err := d.storeNode(builderSliceView(&mergedLabel), &state.extra, keyOffset)
-		if err != nil {
-			return nil, Slice{}, err
-		}
-		return merged, survivorExtra, nil
+		return d.mergeBulkSurvivor(&label, sz, uint64(survivorIdx),
+			parseChildren[survivorIdx], childTraces[survivorIdx], keyOffset, state)
 	}
 }
 

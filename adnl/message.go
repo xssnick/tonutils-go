@@ -174,14 +174,16 @@ type MessageCustom struct {
 }
 
 func (m *MessageCustom) Parse(data []byte) ([]byte, error) {
-	var err error
-	m.Data, data, err = parseBoxedPayload(data, false)
-	return data, err
+	return m.ParseWithContext(data, tl.ParseContext{})
 }
 
 func (m *MessageCustom) ParseNoCopy(data []byte) ([]byte, error) {
+	return m.ParseWithContext(data, tl.ParseContext{NoCopy: true})
+}
+
+func (m *MessageCustom) ParseWithContext(data []byte, context tl.ParseContext) ([]byte, error) {
 	var err error
-	m.Data, data, err = parseBoxedPayloadOwned(data)
+	m.Data, data, err = parseBoxedPayloadOwned(data, context)
 	return data, err
 }
 
@@ -201,27 +203,23 @@ type MessageQuery struct {
 }
 
 func (m *MessageQuery) Parse(data []byte) ([]byte, error) {
-	if len(data) < 32 {
-		return nil, fmt.Errorf("message query is too short")
-	}
-
-	m.ID = make([]byte, 32)
-	copy(m.ID, data[:32])
-
-	var err error
-	m.Data, data, err = parseBoxedPayload(data[32:], false)
-	return data, err
+	return m.ParseWithContext(data, tl.ParseContext{})
 }
 
 func (m *MessageQuery) ParseNoCopy(data []byte) ([]byte, error) {
+	return m.ParseWithContext(data, tl.ParseContext{NoCopy: true})
+}
+
+func (m *MessageQuery) ParseWithContext(data []byte, context tl.ParseContext) ([]byte, error) {
 	if len(data) < 32 {
 		return nil, fmt.Errorf("message query is too short")
 	}
-
-	m.ID = append([]byte(nil), data[:32]...)
-
 	var err error
-	m.Data, data, err = parseBoxedPayloadOwned(data[32:])
+	m.ID, err = context.Own(data[:32])
+	if err != nil {
+		return nil, err
+	}
+	m.Data, data, err = parseBoxedPayloadOwned(data[32:], context)
 	return data, err
 }
 
@@ -244,27 +242,23 @@ type MessageAnswer struct {
 }
 
 func (m *MessageAnswer) Parse(data []byte) ([]byte, error) {
-	if len(data) < 32 {
-		return nil, fmt.Errorf("message answer is too short")
-	}
-
-	m.ID = make([]byte, 32)
-	copy(m.ID, data[:32])
-
-	var err error
-	m.Data, data, err = parseBoxedPayload(data[32:], false)
-	return data, err
+	return m.ParseWithContext(data, tl.ParseContext{})
 }
 
 func (m *MessageAnswer) ParseNoCopy(data []byte) ([]byte, error) {
+	return m.ParseWithContext(data, tl.ParseContext{NoCopy: true})
+}
+
+func (m *MessageAnswer) ParseWithContext(data []byte, context tl.ParseContext) ([]byte, error) {
 	if len(data) < 32 {
 		return nil, fmt.Errorf("message answer is too short")
 	}
-
-	m.ID = append([]byte(nil), data[:32]...)
-
 	var err error
-	m.Data, data, err = parseBoxedPayloadOwned(data[32:])
+	m.ID, err = context.Own(data[:32])
+	if err != nil {
+		return nil, err
+	}
+	m.Data, data, err = parseBoxedPayloadOwned(data[32:], context)
 	return data, err
 }
 
@@ -301,59 +295,38 @@ func serializeBoxedPayload(buf *bytes.Buffer, v tl.Serializable) error {
 	return nil
 }
 
-func parseBoxedPayload(data []byte, noCopy bool) (tl.Serializable, []byte, error) {
+func parseBoxedPayloadOwned(data []byte, context tl.ParseContext) (tl.Serializable, []byte, error) {
 	source, rest, err := tl.FromBytesNoCopy(data)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	return parseBoxedPayloadSource(source, rest, noCopy)
-}
-
-func parseBoxedPayloadOwned(data []byte) (tl.Serializable, []byte, error) {
-	source, rest, err := tl.FromBytesNoCopy(data)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	source = append([]byte(nil), source...)
-	return parseBoxedPayloadSource(source, rest, true)
-}
-
-func parseBoxedPayloadSource(source []byte, rest []byte, noCopy bool) (tl.Serializable, []byte, error) {
 	if len(source) == 0 {
 		return nil, nil, fmt.Errorf("empty bytes slice cannot be parsed as boxed payload")
 	}
-
-	var first any
-	var err error
-	if noCopy {
-		source, err = tl.ParseNoCopy(&first, source, true)
-	} else {
-		source, err = tl.Parse(&first, source, true)
+	// The outer transport envelope owns bytes that callbacks may retain. Nested
+	// envelopes borrow that same immutable buffer instead of cloning each suffix.
+	source, err = context.Own(source)
+	if err != nil {
+		return nil, nil, err
 	}
+	var first any
+	source, err = context.ParseOwned(&first, source, true)
 	if err != nil {
 		return nil, nil, err
 	}
 	if len(source) == 0 {
 		return first, rest, nil
 	}
-
 	list := make([]tl.Serializable, 0, 2)
 	list = append(list, first)
 	for len(source) > 0 {
 		var obj any
-		if noCopy {
-			source, err = tl.ParseNoCopy(&obj, source, true)
-		} else {
-			source, err = tl.Parse(&obj, source, true)
-		}
+		source, err = context.ParseOwned(&obj, source, true)
 		if err != nil {
 			return nil, nil, err
 		}
 		list = append(list, obj)
 	}
-
 	return list, rest, nil
 }
 

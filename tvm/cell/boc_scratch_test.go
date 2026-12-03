@@ -216,6 +216,26 @@ func TestBOCPackageSerializationAPIsConcurrent(t *testing.T) {
 	}
 }
 
+func BenchmarkBOCScratchSmallAfterLarge(b *testing.B) {
+	large, _, _ := buildLargeBOCBenchmarkRoot(b, 3<<20)
+	opts := BOCSerializeOptions{WithCRC32C: true}
+	for _, n := range []int{1, 31} {
+		small := []*Cell{bocScratchTestChain(n)}
+		b.Run(fmt.Sprintf("cells_%d", n), func(b *testing.B) {
+			var scratch BOCScratch
+			if _, err := scratch.Serialize([]*Cell{large}, opts); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := scratch.Serialize(small, opts); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkBOCScratchReuse(b *testing.B) {
 	roots := []*Cell{bocScratchTestChain(512)}
 	opts := bocScratchTestOptions(31, 512)

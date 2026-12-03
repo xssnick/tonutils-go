@@ -196,7 +196,7 @@ func TestReferencedStateInitValidationKeepsPayloadRefsLazy(t *testing.T) {
 			return err
 		}},
 		{name: "relaxed action message", validate: func(msg *cell.Cell) error {
-			_, err := transactionValidateRelaxedActionMessageCurrencies(msg)
+			_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
 			return err
 		}},
 	} {

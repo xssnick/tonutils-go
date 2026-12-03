@@ -839,13 +839,9 @@ func (AugShardAccountBlocks) LeafExtra(value *cell.Slice, dst *cell.Builder) err
 
 	// transactions:(HashmapAug 64 ^Transaction CurrencyCollection); extract its
 	// root-node extra.
-	dict, err := v.ToAugDictWithValueAndAugmentation(64, AugAccountTransactions{}, skipAugRefValue)
-	if err != nil {
-		return fmt.Errorf("failed to load account transactions dict: %w", err)
-	}
 	var rootExtra cell.Slice
-	if err := dict.LoadRootExtraInto(&rootExtra); err != nil {
-		return fmt.Errorf("failed to extract account transactions root extra: %w", err)
+	if err := v.LoadAugDictInlineRootExtraInto(64, AugAccountTransactions{}, skipAugRefValue, &rootExtra); err != nil {
+		return fmt.Errorf("failed to load account transactions root extra: %w", err)
 	}
 
 	// Re-encode the extracted CurrencyCollection canonically.

@@ -1,6 +1,7 @@
 package tlb
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -117,6 +118,16 @@ func TestBinTreePrunedLeafCompatibility(t *testing.T) {
 	}
 	if !seenPruned {
 		t.Fatal("pruned branch was not preserved in walk/all")
+	}
+
+	budget := cell.DictWalkBudget(2)
+	leaves := 0
+	err = tree.WalkWithBudget(&budget, func(_, _ *cell.Cell) error {
+		leaves++
+		return nil
+	})
+	if !errors.Is(err, cell.ErrDictWalkLimit) || leaves != 1 || budget != 0 {
+		t.Fatalf("pruned branch walk: leaves %d, budget %d, error %v", leaves, budget, err)
 	}
 }
 

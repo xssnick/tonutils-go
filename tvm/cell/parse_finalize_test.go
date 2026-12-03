@@ -2,9 +2,11 @@ package cell
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"unsafe"
 )
@@ -41,6 +43,59 @@ func parseWithFinalizeThreshold(tb testing.TB, boc []byte, options BOCParseOptio
 		tb.Fatalf("unexpected roots count: %d", len(roots))
 	}
 	return roots[0]
+}
+
+func TestCellWavesFinishBeforeParentsAndJoinOnError(t *testing.T) {
+	const wide = 1024
+	heights := make([]uint16, 0, 2*wide+4)
+	widths := []int{wide, 3, wide, 1}
+	for h, width := range widths {
+		for range width {
+			heights = append(heights, uint16(h))
+		}
+	}
+
+	// 0 and wide+3 fail in a parallel wave, wide fails in a serial wave
+	// between two parallel waves. -1 lets every wave finish.
+	for _, failAt := range []int{-1, 0, wide, wide + 3} {
+		t.Run(fmt.Sprintf("fail_at_%d", failAt), func(t *testing.T) {
+			var done [4]atomic.Int32
+			stop := errors.New("stop at cell")
+			err := runCellWavesParallel(len(heights), 3, 4, func(i int) uint16 {
+				return heights[i]
+			}, func(i int, _ *cellHashBuf) error {
+				h := int(heights[i])
+				if h > 0 && int(done[h-1].Load()) != widths[h-1] {
+					return fmt.Errorf("height %d started before its children completed", h)
+				}
+				if i == failAt {
+					return stop
+				}
+				done[h].Add(1)
+				return nil
+			})
+
+			if failAt >= 0 {
+				if !errors.Is(err, stop) {
+					t.Fatalf("got %v, want worker error", err)
+				}
+				for h := int(heights[failAt]) + 1; h < len(widths); h++ {
+					if done[h].Load() != 0 {
+						t.Fatalf("height %d was processed after an error", h)
+					}
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				for h, width := range widths {
+					if int(done[h].Load()) != width {
+						t.Fatalf("height %d processed %d cells, want %d", h, done[h].Load(), width)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestParallelFinalizeParity(t *testing.T) {

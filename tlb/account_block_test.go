@@ -1,6 +1,64 @@
 package tlb
 
-import "testing"
+import (
+	"errors"
+	"testing"
+
+	"github.com/xssnick/tonutils-go/tvm/cell"
+)
+
+func TestListTransactionsSharesWalkBudget(t *testing.T) {
+	accounts, err := NewShardAccountBlocksAugDict()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := benchmarkTransaction(t)
+	stateUpdate, err := ToCell(&tx.StateUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := byte(0); i < 2; i++ {
+		tx.AccountAddr[0] = i
+		txCell, err := tx.ToCell()
+		if err != nil {
+			t.Fatal(err)
+		}
+		txs, err := NewAccountTransactionsAugDict()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = txs.Set(cell.BeginCell().MustStoreUInt(tx.LT, 64).EndCell(), cell.BeginCell().MustStoreRef(txCell).EndCell()); err != nil {
+			t.Fatal(err)
+		}
+
+		account := AccountBlock{Addr: tx.AccountAddr, Transactions: txs, StateUpdate: stateUpdate}
+		value, err := account.ToCell()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = accounts.Set(cell.BeginCell().MustStoreSlice(tx.AccountAddr, 256).EndCell(), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	accountBlocks, err := accounts.ToCell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := Block{Extra: &BlockExtra{ShardAccountBlocks: accountBlocks}}
+
+	// The account dictionary costs three visits and each transaction costs one.
+	budget := cell.DictWalkBudget(4)
+	if txs, err := block.ListTransactionsWithBudget(&budget); !errors.Is(err, cell.ErrDictWalkLimit) || txs != nil {
+		t.Fatalf("short budget: transactions %d, error %v", len(txs), err)
+	}
+	budget = 5
+	txs, err := block.ListTransactionsWithBudget(&budget)
+	if err != nil || len(txs) != 2 || budget != 0 {
+		t.Fatalf("exact budget: transactions %d, budget %d, error %v", len(txs), budget, err)
+	}
+}
 
 func TestAccountBlockToCellMainnetGolden(t *testing.T) {
 	block := loadMainnetBlock(t)

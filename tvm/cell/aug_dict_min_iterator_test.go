@@ -551,6 +551,30 @@ func TestAugMinIteratorServesSnapshotAcrossMutation(t *testing.T) {
 	}
 }
 
+func TestAugMinIteratorKeepsKeyWidthAcrossPrefixCut(t *testing.T) {
+	entries := randomMinIterEntries(rand.New(rand.NewSource(42)), 16, 0, 0)
+	d := buildMinIterDict(t, entries)
+	it, err := d.MinIterator(AugMinIteratorOptions{Rank: minRank})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	prefix := BeginCell().MustStoreSlice(entries[0].key[:], 3).EndCell()
+	if ok, err := d.CutPrefixSubdict(prefix, true); err != nil || !ok {
+		t.Fatalf("cut prefix: ok=%v err=%v", ok, err)
+	}
+
+	got := drainMinIterator(t, it)
+	if len(got) != len(entries) {
+		t.Fatalf("snapshot yielded %d entries, want %d", len(got), len(entries))
+	}
+	for i := range entries {
+		if got[i] != entries[i] {
+			t.Fatalf("entry %d = %v, want %v", i, got[i], entries[i])
+		}
+	}
+}
+
 // TestAugMinIteratorViewIsInvalidatedByNext pins the borrowed-view contract the
 // collator's loop depends on: the key buffer is reused, so a retained view goes
 // stale rather than staying correct by accident.

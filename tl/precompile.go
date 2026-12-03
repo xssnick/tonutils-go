@@ -590,6 +590,15 @@ func Parse(v Serializable, data []byte, boxed bool) (_ []byte, err error) {
 }
 
 func parseWithCopyMode(v Serializable, data []byte, boxed bool, noCopy bool) (_ []byte, err error) {
+	context := ParseContext{NoCopy: noCopy}
+	return context.Parse(v, data, boxed)
+}
+
+// Parse decodes one value while preserving the containing decode's limits.
+func (context ParseContext) Parse(v Serializable, data []byte, boxed bool) (_ []byte, err error) {
+	if context.depth >= MaxParseDepth {
+		return nil, ErrParseDepth
+	}
 	src := reflect.ValueOf(v)
 	if src.Kind() != reflect.Pointer || src.IsNil() {
 		return nil, fmt.Errorf("v should be a pointer and not nil")
@@ -604,7 +613,7 @@ func parseWithCopyMode(v Serializable, data []byte, boxed bool, noCopy bool) (_ 
 			return nil, fmt.Errorf("tl type %s is not compilled", srcE.Type().String())
 		}
 
-		if data, err = parsePrecompiled(src.UnsafePointer(), info, boxed, data, noCopy); err != nil {
+		if data, err = parsePrecompiled(src.UnsafePointer(), info, boxed, data, context); err != nil {
 			return nil, err
 		}
 	case reflect.Interface:
@@ -617,7 +626,7 @@ func parseWithCopyMode(v Serializable, data []byte, boxed bool, noCopy bool) (_ 
 		}
 
 		e := info.fabric()
-		if data, err = parsePrecompiled(e.UnsafePointer(), info, false, data, noCopy); err != nil {
+		if data, err = parsePrecompiled(e.UnsafePointer(), info, false, data, context); err != nil {
 			return nil, err
 		}
 		srcE.Set(e.Elem())
@@ -628,7 +637,12 @@ func parseWithCopyMode(v Serializable, data []byte, boxed bool, noCopy bool) (_ 
 	return data, nil
 }
 
-func parsePrecompiled(ptr unsafe.Pointer, t *structInfo, boxed bool, buf []byte, noCopy bool) ([]byte, error) {
+func parsePrecompiled(ptr unsafe.Pointer, t *structInfo, boxed bool, buf []byte, context ParseContext) ([]byte, error) {
+	if context.depth >= MaxParseDepth {
+		return nil, ErrParseDepth
+	}
+	context.depth++
+	noCopy := context.NoCopy
 	if t.raw {
 		if noCopy {
 			*(*Raw)(ptr) = buf[:len(buf):len(buf)]
@@ -652,6 +666,15 @@ func parsePrecompiled(ptr unsafe.Pointer, t *structInfo, boxed bool, buf []byte,
 	var err error
 	if t.manualParse {
 		parser := reflect.NewAt(t.tp, ptr).Interface().(ParseableTL)
+		if parser, ok := parser.(ContextParseableTL); ok {
+			if buf, err = parser.ParseWithContext(buf, context); err != nil {
+				if err == ErrParseDepth {
+					return nil, err
+				}
+				return nil, fmt.Errorf("failed to parse %s using contextual method: %w", t.tp.String(), err)
+			}
+			return buf, nil
+		}
 		if noCopy {
 			if noCopyParser, ok := parser.(interface {
 				ParseNoCopy(data []byte) ([]byte, error)
@@ -669,7 +692,10 @@ func parsePrecompiled(ptr unsafe.Pointer, t *structInfo, boxed bool, buf []byte,
 		return buf, nil
 	}
 
-	if buf, err = executeParse(buf, ptr, t, noCopy); err != nil {
+	if buf, err = executeParse(buf, ptr, t, context); err != nil {
+		if err == ErrParseDepth {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to parse %s type: %w", t.tp.String(), err)
 	}
 	return buf, nil
@@ -971,7 +997,8 @@ func parseTLCellBOCMultiRoot(data []byte, noCopy bool) ([]*cell.Cell, error) {
 	return roots, err
 }
 
-func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) ([]byte, error) {
+func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, context ParseContext) ([]byte, error) {
+	noCopy := context.NoCopy
 	if !si.finalized {
 		return nil, fmt.Errorf("TL struct %s is not registered", si.tp.String())
 	}
@@ -1102,6 +1129,9 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) 
 			}
 			*(*[]*cell.Cell)(ptr) = c
 		case _ExecuteTypeStruct:
+			if context.depth >= MaxParseDepth {
+				return nil, ErrParseDepth
+			}
 			info := field.structInfo
 			structFlags := field.meta.(uint32)
 			var boxed = structFlags&_StructFlagsBoxed != 0
@@ -1134,7 +1164,7 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) 
 						}
 
 						e := info.fabric()
-						if source, err = parsePrecompiled(e.UnsafePointer(), info, false, source, noCopy); err != nil {
+						if source, err = parsePrecompiled(e.UnsafePointer(), info, false, source, context); err != nil {
 							return nil, err
 						}
 						value := e.Elem().Interface()
@@ -1165,7 +1195,7 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) 
 					}
 
 					e := info.fabric()
-					if source, err = parsePrecompiled(e.UnsafePointer(), info, false, source, noCopy); err != nil {
+					if source, err = parsePrecompiled(e.UnsafePointer(), info, false, source, context); err != nil {
 						return nil, err
 					}
 					*(*Serializable)(ptr) = e.Elem().Interface()
@@ -1174,7 +1204,7 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) 
 			}
 
 			if !parsed {
-				if source, err = parsePrecompiled(ptr, info, boxed, source, noCopy); err != nil {
+				if source, err = parsePrecompiled(ptr, info, boxed, source, context); err != nil {
 					return nil, err
 				}
 			}
@@ -1275,16 +1305,24 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, noCopy bool) 
 
 			ln := int(lnRaw)
 
+			if context.depth >= MaxParseDepth {
+				return nil, ErrParseDepth
+			}
 			sl := reflect.MakeSlice(field.structInfo.tp, ln, ln)
 
 			ePtr := sl.UnsafePointer()
+			child := context
+			child.depth++
 
 			// element pointers are derived per index: a running pointer would step
 			// one past the end of the allocation on the last iteration, which is
 			// invalid unsafe.Pointer arithmetic (caught by -race checkptr)
 			for x := 0; x < ln; x++ {
-				buf, err = executeParse(buf, unsafe.Add(ePtr, uintptr(x)*sz), field.structInfo, noCopy)
+				buf, err = executeParse(buf, unsafe.Add(ePtr, uintptr(x)*sz), field.structInfo, child)
 				if err != nil {
+					if err == ErrParseDepth {
+						return nil, err
+					}
 					return nil, fmt.Errorf("failed to parse %s type, vector element %d: %w", si.tp.String(), x, err)
 				}
 			}

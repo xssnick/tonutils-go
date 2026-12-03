@@ -61,7 +61,7 @@ func signBroadcast(key ed25519.PrivateKey, hash []byte, date uint32) ([]byte, er
 
 func verifyBroadcastSignature(source any, hash []byte, date uint32, signature []byte) error {
 	sourceKey, ok := source.(keys.PublicKeyED25519)
-	if !ok {
+	if !ok || len(sourceKey.Key) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid signer key format")
 	}
 

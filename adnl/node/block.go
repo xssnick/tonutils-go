@@ -8,8 +8,13 @@ import (
 func init() {
 	tl.Register(DownloadBlock{}, "tonNode.downloadBlock block:tonNode.blockIdExt = tonNode.Data")
 	tl.Register(DownloadBlockFull{}, "tonNode.downloadBlockFull block:tonNode.blockIdExt = tonNode.DataFull")
+	tl.Register(DownloadNextBlockFull{}, "tonNode.downloadNextBlockFull prev_block:tonNode.blockIdExt = tonNode.DataFull")
+	tl.Register(DownloadNextBlocksFull{}, "tonNode.downloadNextBlocksFull prev_block:tonNode.blockIdExt max_blocks:int = tonNode.NextBlocksFull")
 	tl.Register(DataFull{}, "tonNode.dataFull id:tonNode.blockIdExt proof:bytes block:bytes is_link:Bool = tonNode.DataFull")
+	tl.Register(DataFullCompressed{}, "tonNode.dataFullCompressed id:tonNode.blockIdExt flags:# compressed:bytes is_link:Bool = tonNode.DataFull")
+	tl.Register(DataFullCompressedV2{}, "tonNode.dataFullCompressedV2 id:tonNode.blockIdExt flags:# proof:bytes block_compressed:bytes is_link:Bool = tonNode.DataFull")
 	tl.Register(DataFullEmpty{}, "tonNode.dataFullEmpty = tonNode.DataFull")
+	tl.Register(NextBlocksFull{}, "tonNode.nextBlocksFull blocks:(vector tonNode.DataFull) = tonNode.NextBlocksFull")
 	tl.Register(NewShardBlock{}, "tonNode.newShardBlock block:tonNode.blockIdExt cc_seqno:int data:bytes = tonNode.NewShardBlock")
 	tl.Register(NewShardBlockBroadcast{}, "tonNode.newShardBlockBroadcast block:tonNode.newShardBlock = tonNode.Broadcast")
 	tl.Register(BlockSignature{}, "tonNode.blockSignature who:int256 signature:bytes = tonNode.BlockSignature")
@@ -32,6 +37,15 @@ type DownloadBlockFull struct {
 	Block ton.BlockIDExt `tl:"struct"`
 }
 
+type DownloadNextBlockFull struct {
+	PrevBlock ton.BlockIDExt `tl:"struct"`
+}
+
+type DownloadNextBlocksFull struct {
+	PrevBlock ton.BlockIDExt `tl:"struct"`
+	MaxBlocks int32          `tl:"int"`
+}
+
 type DataFull struct {
 	ID     ton.BlockIDExt `tl:"struct"`
 	Proof  []byte         `tl:"bytes"`
@@ -39,7 +53,26 @@ type DataFull struct {
 	IsLink bool           `tl:"bool"`
 }
 
+type DataFullCompressed struct {
+	ID         ton.BlockIDExt `tl:"struct"`
+	Flags      uint32         `tl:"flags"`
+	Compressed []byte         `tl:"bytes"`
+	IsLink     bool           `tl:"bool"`
+}
+
+type DataFullCompressedV2 struct {
+	ID              ton.BlockIDExt `tl:"struct"`
+	Flags           uint32         `tl:"flags"`
+	Proof           []byte         `tl:"bytes"`
+	BlockCompressed []byte         `tl:"bytes"`
+	IsLink          bool           `tl:"bool"`
+}
+
 type DataFullEmpty struct{}
+
+type NextBlocksFull struct {
+	Blocks []any `tl:"vector struct boxed [tonNode.dataFull,tonNode.dataFullCompressed,tonNode.dataFullCompressedV2,tonNode.dataFullEmpty]"`
+}
 
 type NewShardBlock struct {
 	ID      ton.BlockIDExt `tl:"struct"`

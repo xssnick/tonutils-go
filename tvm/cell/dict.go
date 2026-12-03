@@ -2,9 +2,11 @@ package cell
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"sort"
 	"strings"
 )
@@ -28,6 +30,26 @@ type DictKV struct {
 }
 
 var ErrNoSuchKeyInDict = errors.New("no such key in dict")
+
+// DictWalkBudget is the remaining number of logical node visits in a traversal.
+// Share the same budget across nested walks in one goroutine. Each occurrence
+// of a shared cell counts separately, since it contributes a different key prefix.
+type DictWalkBudget int
+
+// DefaultDictWalkBudget bounds a full dictionary traversal.
+const DefaultDictWalkBudget DictWalkBudget = 1 << 20
+
+// ErrDictWalkLimit means a traversal exhausted its logical node budget.
+var ErrDictWalkLimit = errors.New("dictionary traversal limit exceeded")
+
+// Visit charges one node before processing it. An empty walk costs nothing.
+func (b *DictWalkBudget) Visit() error {
+	if *b <= 0 {
+		return ErrDictWalkLimit
+	}
+	*b--
+	return nil
+}
 
 func NewDict(keySz uint) *Dictionary {
 	return &Dictionary{
@@ -408,7 +430,7 @@ func (d *Dictionary) setBuilderWithModeSlice(keySlice *Slice, value *Builder, mo
 }
 
 func (d *Dictionary) setValueWithModeSlice(keySlice *Slice, value dictSetValue, mode DictSetMode) (bool, error) {
-	newRoot, _, changed, err := d.set(d.tracedRoot(), keySlice, d.keySz, value, mode)
+	newRoot, _, changed, err := d.set(d.root, CombineTraces(d.root.Trace(), d.trace), keySlice, d.keySz, value, mode)
 	if err != nil {
 		return false, fmt.Errorf("failed to set value in dict, err: %w", err)
 	}
@@ -418,7 +440,18 @@ func (d *Dictionary) setValueWithModeSlice(keySlice *Slice, value dictSetValue, 
 	return changed, nil
 }
 
-func (d *Dictionary) set(branch *Cell, pfx *Slice, keyOffset uint, value dictSetValue, mode DictSetMode) (*Cell, *Slice, bool, error) {
+// A resident ordinary fork with a canonical empty label needs only the next
+// key bit. Traces and virtual views must still descend through the node parser.
+func directMutationFork(branch *Cell, trace *Trace, remaining uint, key *Slice) bool {
+	return trace == nil && branch.meta == nil && branch.flags&(cellFlagSpecial|cellFlagLazy) == 0 &&
+		remaining != 0 && key.BitsLeft() == remaining && isEmptyLabelDictFork(branch, false)
+}
+
+// set walks down to the key and rebuilds the path on the way back up. The trace
+// travels beside branch instead of on it: the descent reaches a child through
+// its parent's Slice, which already holds the child trace, and attaching that
+// trace to the child cell would allocate a copy of the cell per visited node.
+func (d *Dictionary) set(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint, value dictSetValue, mode DictSetMode) (*Cell, *Slice, bool, error) {
 	if branch == nil {
 		if mode == DictSetModeReplace {
 			return nil, nil, false, nil
@@ -427,11 +460,27 @@ func (d *Dictionary) set(branch *Cell, pfx *Slice, keyOffset uint, value dictSet
 		return leaf, nil, err == nil, err
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, branch.Trace())
+	if directMutationFork(branch, trace, keyOffset, pfx) {
+		refIdx := int(keyBitAt(pfx.cell.data, uint(pfx.bitStart)))
+		pfx.bitStart++
+		child := branch.refs[refIdx]
+		ref, oldValue, changed, err := d.set(child, child.Trace(), pfx, keyOffset-1, value, mode)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("failed to dive into %d ref of branch: %w", refIdx, err)
+		}
+		if !changed {
+			return branch, oldValue, false, nil
+		}
+		view := newCellRefView(branch)
+		cloned, changed, err := view.cloneWithRef(refIdx, ref, d.trace)
+		return cloned, oldValue, changed, err
+	}
+
+	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, trace)
 	if err != nil {
 		return nil, nil, false, err
 	}
-	if err = node.resolveIfSpecial(keyOffset, branch.Trace(), nil); err != nil {
+	if err = node.resolveIfSpecial(keyOffset, trace, nil); err != nil {
 		return nil, nil, false, err
 	}
 	if err = node.rejectSpecial("dict"); err != nil {
@@ -457,12 +506,12 @@ func (d *Dictionary) set(branch *Cell, pfx *Slice, keyOffset uint, value dictSet
 		}
 
 		refIdx := int(pfx.MustLoadUInt(1))
-		ref, err := node.ref(refIdx)
+		ref, refTrace, err := node.refAndTrace(refIdx)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("failed to load %d ref: %w", refIdx, err)
 		}
 
-		ref, oldValue, changed, err := d.set(ref, pfx, keyOffset-(bitsMatches+1), value, mode)
+		ref, oldValue, changed, err := d.set(ref, refTrace, pfx, keyOffset-(bitsMatches+1), value, mode)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("failed to dive into %d ref of branch: %w", refIdx, err)
 		}
@@ -523,46 +572,59 @@ func (d *Dictionary) set(branch *Cell, pfx *Slice, keyOffset uint, value dictSet
 	return newBranch, nil, err == nil, err
 }
 
-func (d *Dictionary) lookupDelete(branch *Cell, pfx *Slice, keyOffset uint) (*Slice, *Cell, bool, error) {
+// lookupDelete carries the trace beside branch for the same reason set does.
+func (d *Dictionary) lookupDelete(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint) (*Slice, *Cell, bool, error) {
 	if branch == nil {
 		return nil, nil, false, nil
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, branch.Trace())
-	if err != nil {
-		return nil, nil, false, err
-	}
-	if err = node.resolveIfSpecial(keyOffset, branch.Trace(), nil); err != nil {
-		return nil, nil, false, err
-	}
-	if err = node.rejectSpecial("dict"); err != nil {
-		return nil, nil, false, err
-	}
-	if err = node.validateForkShape(keyOffset, false); err != nil {
-		return nil, nil, false, err
+	var node fixedDictNode
+	var ref *Cell
+	var refTrace *Trace
+	var refIdx int
+	var err error
+	direct := directMutationFork(branch, trace, keyOffset, pfx)
+	if direct {
+		refIdx = int(keyBitAt(pfx.cell.data, uint(pfx.bitStart)))
+		pfx.bitStart++
+		ref = branch.refs[refIdx]
+		refTrace = ref.Trace()
+	} else {
+		node, err = parseFixedDictNodeWithTrace(branch, keyOffset, trace)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if err = node.resolveIfSpecial(keyOffset, trace, nil); err != nil {
+			return nil, nil, false, err
+		}
+		if err = node.rejectSpecial("dict"); err != nil {
+			return nil, nil, false, err
+		}
+		if err = node.validateForkShape(keyOffset, false); err != nil {
+			return nil, nil, false, err
+		}
+
+		nodeLabel := node.labelSlice()
+		bitsMatches, err := consumeCommonPrefix(&nodeLabel, pfx, node.labelLen)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("failed to match key prefix: %w", err)
+		}
+		if bitsMatches < node.labelLen {
+			return nil, nil, false, nil
+		}
+		if pfx.BitsLeft() == 0 {
+			return node.value(), nil, true, nil
+		}
+
+		refIdx = int(pfx.MustLoadUInt(1))
+		ref, refTrace, err = node.refAndTrace(refIdx)
+		if err != nil {
+			return nil, nil, false, fmt.Errorf("failed to load %d ref: %w", refIdx, err)
+		}
 	}
 
-	nodeLabel := node.labelSlice()
-	bitsMatches, err := consumeCommonPrefix(&nodeLabel, pfx, node.labelLen)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("failed to match key prefix: %w", err)
-	}
-	if bitsMatches < node.labelLen {
-		return nil, nil, false, nil
-	}
-
-	if pfx.BitsLeft() == 0 {
-		return node.value(), nil, true, nil
-	}
-
-	refIdx := int(pfx.MustLoadUInt(1))
-	ref, err := node.ref(refIdx)
-	if err != nil {
-		return nil, nil, false, fmt.Errorf("failed to load %d ref: %w", refIdx, err)
-	}
-
-	nextKeyOffset := keyOffset - (bitsMatches + 1)
-	removed, newChild, changed, err := d.lookupDelete(ref, pfx, nextKeyOffset)
+	nextKeyOffset := keyOffset - node.labelLen - 1
+	removed, newChild, changed, err := d.lookupDelete(ref, refTrace, pfx, nextKeyOffset)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to dive into %d ref of branch: %w", refIdx, err)
 	}
@@ -570,9 +632,23 @@ func (d *Dictionary) lookupDelete(branch *Cell, pfx *Slice, keyOffset uint) (*Sl
 		return nil, nil, false, nil
 	}
 
+	if direct {
+		if newChild != nil {
+			view := newCellRefView(branch)
+			cloned, changed, err := view.cloneWithRef(refIdx, newChild, d.trace)
+			return removed, cloned, changed, err
+		}
+		// Only the collapsed fork needs its label and payload cursor for
+		// the sibling merge. The direct descent left this parent unparsed.
+		node, err = parseFixedDictNodeWithTrace(branch, keyOffset, nil)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+
 	if newChild == nil {
 		otherIdx := refIdx ^ 1
-		otherRef, err := node.ref(otherIdx)
+		otherRef, otherTrace, err := node.refAndTrace(otherIdx)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
 		}
@@ -582,11 +658,11 @@ func (d *Dictionary) lookupDelete(branch *Cell, pfx *Slice, keyOffset uint) (*Sl
 		// descent: a lazy CellDB placeholder must materialize before special-cell
 		// classification, while a real library/pruned node keeps the VM resolver
 		// and error semantics attached to the walk trace.
-		otherNode, err := parseFixedDictNodeWithTrace(otherRef, nextKeyOffset, otherRef.Trace())
+		otherNode, err := parseFixedDictNodeWithTrace(otherRef, nextKeyOffset, otherTrace)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
 		}
-		if err = otherNode.resolveIfSpecial(nextKeyOffset, otherRef.Trace(), nil); err != nil {
+		if err = otherNode.resolveIfSpecial(nextKeyOffset, otherTrace, nil); err != nil {
 			return nil, nil, false, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
 		}
 		if err = otherNode.rejectSpecial("dict"); err != nil {
@@ -675,7 +751,7 @@ func (d *Dictionary) DeleteByIntKey(key *big.Int) (bool, error) {
 
 func (d *Dictionary) deleteBySliceKey(keySlice *Slice) (bool, error) {
 
-	_, newRoot, changed, err := d.lookupDelete(d.tracedRoot(), keySlice, d.keySz)
+	_, newRoot, changed, err := d.lookupDelete(d.root, CombineTraces(d.root.Trace(), d.trace), keySlice, d.keySz)
 	if err != nil {
 		return false, err
 	}
@@ -720,6 +796,13 @@ func (d *Dictionary) LoadValueByUintKey(key uint64) (*Slice, error) {
 
 // LoadValueByUintKeyInto is LoadValueByUintKey with caller-owned result storage.
 func (d *Dictionary) LoadValueByUintKeyInto(key uint64, value *Slice) error {
+	if d.keySz <= dictWordLookupMaxKeyBits {
+		if key>>d.keySz != 0 {
+			panic(ErrTooBigValue)
+		}
+		return findKeyWordInto(d.root, d.trace, key, d.keySz, value, dictWalk{})
+	}
+
 	var builder Builder
 	if err := initUintKeyBuilder(key, d.keySz, &builder); err != nil {
 		panic(err)
@@ -986,7 +1069,7 @@ func (d *Dictionary) LoadMinMaxAndDelete(fetchMax bool, invertFirst bool) (*Cell
 	if err = key.BeginParseInto(&keySlice); err != nil {
 		return nil, nil, fmt.Errorf("failed to load boundary key: %w", err)
 	}
-	_, newRoot, changed, err := d.lookupDelete(d.tracedRoot(), &keySlice, d.keySz)
+	_, newRoot, changed, err := d.lookupDelete(d.root, CombineTraces(d.root.Trace(), d.trace), &keySlice, d.keySz)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1078,7 +1161,7 @@ func (d *Dictionary) loadValueAndSetBuilderBySliceKey(keySlice *Slice, value *Bu
 }
 
 func (d *Dictionary) loadValueAndSetBySliceKey(keySlice *Slice, value dictSetValue, mode DictSetMode) (*Slice, bool, error) {
-	newRoot, oldValue, changed, err := d.set(d.tracedRoot(), keySlice, d.keySz, value, mode)
+	newRoot, oldValue, changed, err := d.set(d.root, CombineTraces(d.root.Trace(), d.trace), keySlice, d.keySz, value, mode)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to set value in dict, err: %w", err)
 	}
@@ -1173,7 +1256,7 @@ func (d *Dictionary) LoadValueAndDeleteByIntKey(key *big.Int) (*Slice, error) {
 
 func (d *Dictionary) loadValueAndDeleteBySliceKey(keySlice *Slice) (*Slice, error) {
 
-	removed, newRoot, changed, err := d.lookupDelete(d.tracedRoot(), keySlice, d.keySz)
+	removed, newRoot, changed, err := d.lookupDelete(d.root, CombineTraces(d.root.Trace(), d.trace), keySlice, d.keySz)
 	if err != nil {
 		return nil, err
 	}
@@ -1220,14 +1303,26 @@ func (d *Dictionary) IsEmpty() bool {
 	return d == nil || d.root == nil || (d.root.BitsSize() == 0 && d.root.RefsNum() == 0)
 }
 
+// LoadAll collects the dictionary entries using DefaultDictWalkBudget.
 func (d *Dictionary) LoadAll(skipPruned ...bool) ([]DictKV, error) {
+	budget := DefaultDictWalkBudget
+	return d.LoadAllWithBudget(&budget, skipPruned...)
+}
+
+// LoadAllWithBudget collects every entry, charging even skipped pruned branches.
+// It returns no entries when the supplied budget is exhausted before completion.
+func (d *Dictionary) LoadAllWithBudget(budget *DictWalkBudget, skipPruned ...bool) ([]DictKV, error) {
 	if d == nil || d.root == nil {
 		return []DictKV{}, nil
 	}
-	return d.mapInner(nil, d.keySz, d.keySz, d.tracedRoot(), BeginCell(), len(skipPruned) > 0 && skipPruned[0])
+	return d.mapInner(nil, d.keySz, d.keySz, d.tracedRoot(), BeginCell(), len(skipPruned) > 0 && skipPruned[0], budget)
 }
 
-func (d *Dictionary) mapInner(out []DictKV, keySz, leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool) ([]DictKV, error) {
+func (d *Dictionary) mapInner(out []DictKV, keySz, leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool, budget *DictWalkBudget) ([]DictKV, error) {
+	if err := budget.Visit(); err != nil {
+		return nil, err
+	}
+
 	var err error
 	var sz uint
 
@@ -1280,7 +1375,7 @@ func (d *Dictionary) mapInner(out []DictKV, keySz, leftKeySz uint, c *Cell, keyP
 			return nil, err
 		}
 
-		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), left, keyPrefix.MustStoreUInt(0, 1), skipPruned)
+		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), left, keyPrefix.MustStoreUInt(0, 1), skipPruned, budget)
 		if err != nil {
 			return nil, err
 		}
@@ -1291,7 +1386,7 @@ func (d *Dictionary) mapInner(out []DictKV, keySz, leftKeySz uint, c *Cell, keyP
 		if err != nil {
 			return nil, err
 		}
-		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), right, keyPrefix.MustStoreUInt(1, 1), skipPruned)
+		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), right, keyPrefix.MustStoreUInt(1, 1), skipPruned, budget)
 		keyPrefix.truncateBits(saved)
 		return out, err
 	}
@@ -1323,11 +1418,185 @@ func (d *Dictionary) findKeySliceInto(lKey *Slice, value *Slice, walk dictWalk) 
 	if branch == nil {
 		return ErrNoSuchKeyInDict
 	}
-	branchTrace := CombineTraces(branch.Trace(), d.trace)
 
+	rootTrace := branch.Trace()
+	if d.trace != nil || rootTrace != nil {
+		return findKeyGenericInto(branch, CombineTraces(rootTrace, d.trace), lKey, value, walk)
+	}
+	if lKey.BitsLeft() > dictWordLookupMaxKeyBits {
+		return findKeyGenericInto(branch, nil, lKey, value, walk)
+	}
+	keyBits := lKey.BitsLeft()
+	key, err := lKey.PreloadUInt(keyBits)
+	if err != nil {
+		return err
+	}
+	return findKeyWordInto(branch, nil, key, keyBits, value, walk)
+}
+
+// dictWordLookupMaxKeyBits is the widest key findKeyWordInto holds in one
+// uint64; wider keys always take the generic walk.
+const dictWordLookupMaxKeyBits = 64
+
+// findKeyWordInto accepts a right-aligned unsigned key of up to 64 bits. On
+// ordinary untraced nodes it shifts the remaining bits to the top of the word,
+// compares the label with one xor and reads the selected child directly.
+//
+// Only ordinary resident cells without a trace or a virtual view, carrying a
+// label and fork shape the generic walk accepts, are decoded here. The first
+// node that is anything else (special, pruned or library cells, lazy
+// placeholders, traced or virtualized cells, malformed labels or forks) and a
+// fork whose label misses the key, which the generic walk validates in full
+// before reporting the key missing, hand the walk to findKeyGenericInto at that
+// node with the key consumed up to it. Results and errors are therefore those
+// of the generic walk.
+func findKeyWordInto(branch *Cell, trace *Trace, key uint64, remaining uint, value *Slice, walk dictWalk) error {
+	if branch == nil {
+		return ErrNoSuchKeyInDict
+	}
+	key <<= 64 - remaining
+	if trace != nil {
+		return findKeyWordSuffixInto(branch, CombineTraces(branch.Trace(), trace), key, remaining, value, walk)
+	}
+
+descent:
+	for {
+		if branch.flags&(cellFlagSpecial|cellFlagLazy) != 0 {
+			break
+		}
+		if meta := branch.meta; meta != nil && (meta.trace != nil || meta.viewLevel != 0) {
+			break
+		}
+
+		data := branch.data
+		size := uint(branch.bitsSz)
+
+		// Most forks of a dense trie carry an empty hml_short label ('00').
+		// Taking them on a branch of their own, decided by the first data byte,
+		// picks the child from the key alone, so on a predicted branch the next
+		// node's load is issued without waiting for this node's data; a
+		// computed label length would serialize the two cache misses.
+		if remaining != 0 && isEmptyLabelDictFork(branch, walk.lenient) {
+			next := branch.refs[key>>63]
+			key <<= 1
+			remaining--
+			branch = next
+			continue
+		}
+
+		word := dictDataWord(data, 0)
+		var labelLen, labelEnd uint
+		var label uint64
+		switch word >> 62 {
+		case 0b00, 0b01:
+			// hml_short$0 with a unary length. A run of ones reaching the end
+			// of the word leaves its terminator unread, so it is handed over.
+			labelLen = uint(bits.LeadingZeros64(^(word << 1)))
+			labelStart := 2 + labelLen
+			labelEnd = labelStart + labelLen
+			if labelLen > remaining || labelLen >= 63 || labelEnd > size {
+				break descent
+			}
+			if labelEnd <= 64 {
+				label = word << labelStart
+			} else {
+				label = dictDataWord(data, labelStart)
+			}
+		case 0b10:
+			// hml_long$10 with a fixed-width length.
+			lenBits := uint(bits.Len(remaining))
+			labelStart := 2 + lenBits
+			labelLen = uint(word << 2 >> (64 - lenBits))
+			labelEnd = labelStart + labelLen
+			if labelLen > remaining || labelEnd > size {
+				break descent
+			}
+			if labelEnd <= 64 {
+				label = word << labelStart
+			} else {
+				label = dictDataWord(data, labelStart)
+			}
+		default:
+			// hml_same$11: one repeated bit with a fixed-width length.
+			lenBits := uint(bits.Len(remaining))
+			labelEnd = 3 + lenBits
+			labelLen = uint(word << 3 >> (64 - lenBits))
+			if labelEnd > size || labelLen > remaining {
+				break descent
+			}
+			label = -(word << 2 >> 63)
+		}
+
+		if (label^key)>>(64-labelLen) != 0 {
+			if labelLen == remaining {
+				return ErrNoSuchKeyInDict
+			}
+			break
+		}
+
+		if labelLen == remaining {
+			*value = Slice{
+				cell:     branch,
+				bitStart: uint16(labelEnd),
+				bitEnd:   branch.bitsSz,
+				refEnd:   uint8(branch.refsCount()),
+			}
+			return nil
+		}
+
+		refs := branch.refsCount()
+		if (labelEnd != size || refs != 2) && (!walk.lenient || refs < 2) {
+			break
+		}
+
+		key <<= labelLen
+		next := branch.refs[key>>63]
+		key <<= 1
+		remaining -= labelLen + 1
+		branch = next
+	}
+
+	return findKeyWordSuffixInto(branch, branch.Trace(), key, remaining, value, walk)
+}
+
+// The word walk keeps the remaining bits left-aligned. Only a node that needs
+// the generic decoder or trace needs a slice over those bits.
+func findKeyWordSuffixInto(branch *Cell, trace *Trace, key uint64, remaining uint, value *Slice, walk dictWalk) error {
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], key)
+	raw := Cell{data: data[:], bitsSz: uint16(remaining)}
+	suffix := Slice{cell: &raw, bitEnd: raw.bitsSz}
+	return findKeyGenericInto(branch, trace, &suffix, value, walk)
+}
+
+func isEmptyLabelDictFork(c *Cell, lenient bool) bool {
+	if c.bitsSz < 2 || c.data[0]>>6 != 0 {
+		return false
+	}
+	refs := c.refsCount()
+	return (c.bitsSz == 2 && refs == 2) || (lenient && refs >= 2)
+}
+
+// findKeyGenericInto is the single-key walk over every node kind: traced and
+// special cells, lazy placeholders and malformed nodes.
+func findKeyGenericInto(branch *Cell, branchTrace *Trace, lKey, value *Slice, walk dictWalk) error {
 	// The descent and result both use caller-owned Slice values.
 	var branchSlice Slice
 	for {
+		// Wide keys also cross runs of empty labels. A resident, untraced fork
+		// needs only the next key bit; virtual parents must project child refs.
+		if branchTrace == nil && lKey.bitStart < lKey.bitEnd &&
+			branch.flags&(cellFlagSpecial|cellFlagLazy) == 0 &&
+			(branch.meta == nil || branch.meta.viewLevel == 0) &&
+			isEmptyLabelDictFork(branch, walk.lenient) {
+			pos := uint(lKey.bitStart)
+			idx := (lKey.cell.data[pos/8] >> (7 - pos%8)) & 1
+			lKey.bitStart++
+			branch = branch.refs[idx]
+			branchTrace = branch.Trace()
+			continue
+		}
+
 		if err := branch.BeginParseIntoWithTrace(&branchSlice, branchTrace); err != nil {
 			return err
 		}
@@ -1345,30 +1614,18 @@ func (d *Dictionary) findKeySliceInto(lKey *Slice, value *Slice, walk dictWalk) 
 			branchSlice.SetTrace(branchTrace)
 		}
 		remaining := lKey.BitsLeft()
-		sz, matched, err := matchLabelPrefix(remaining, &branchSlice, lKey)
+		sz, label, err := readLabelView(remaining, &branchSlice)
 		if err != nil {
 			return err
 		}
-		if matched != sz {
-			// The matcher stops at the first differing bit. Re-read only this
-			// uncommon path to validate the complete node before reporting a
-			// missing key; successful lookups keep the old tight descent.
-			if sz < remaining {
-				check := Slice{
-					cell:   branchSlice.cell,
-					bitEnd: branchSlice.cell.bitsSz,
-					refEnd: uint8(branchSlice.cell.refsCount()),
-				}
-				if _, _, err = readLabelView(remaining, &check); err != nil {
-					return err
-				}
-				refsLeft := check.refEnd - check.refStart
-				if check.bitStart != check.bitEnd || refsLeft != 2 {
-					if !walk.lenient || refsLeft < 2 {
-						return ErrInvalidDictForkNode
-					}
-				}
+		// A malformed fork must be rejected even when its label misses the key.
+		if sz < remaining {
+			refs := branchSlice.refEnd - branchSlice.refStart
+			if (branchSlice.bitStart != branchSlice.bitEnd || refs != 2) && (!walk.lenient || refs < 2) {
+				return ErrInvalidDictForkNode
 			}
+		}
+		if sz != 0 && !dictLabelMatchesKey(&label, lKey, sz) {
 			return ErrNoSuchKeyInDict
 		}
 
@@ -1377,15 +1634,7 @@ func (d *Dictionary) findKeySliceInto(lKey *Slice, value *Slice, walk dictWalk) 
 			return nil
 		}
 
-		// A matched non-leaf is necessarily a fork. Validate it without an
-		// extra label-length branch on the successful lookup path.
-		refsLeft := branchSlice.refEnd - branchSlice.refStart
-		if branchSlice.bitStart != branchSlice.bitEnd || refsLeft != 2 {
-			if !walk.lenient || refsLeft < 2 {
-				return ErrInvalidDictForkNode
-			}
-		}
-
+		lKey.bitStart += uint16(sz)
 		idx, err := lKey.LoadUInt(1)
 		if err != nil {
 			return err

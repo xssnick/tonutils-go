@@ -185,7 +185,7 @@ func (c *Slice) ToAugDictWithValueAndAugmentation(keySz uint, aug Augmentation, 
 		// carries no node to check, exactly as in validateAugmentedDictNode.
 		if raw := c.RawCell(); raw == nil || !raw.IsSpecial() {
 			probe := c.WithoutTrace()
-			isLeaf, perr := parseAugDictRootNode(keySz, probe, aug, nil)
+			isLeaf, perr := parseAugDictRootNode(keySz, probe, aug, nil, nil)
 			if perr != nil {
 				return nil, perr
 			}
@@ -201,7 +201,7 @@ func (c *Slice) ToAugDictWithValueAndAugmentation(keySz uint, aug Augmentation, 
 		}
 	} else {
 		root, err = captureConsumedPrefix(c, func(loader *Slice) error {
-			_, err := parseAugDictRootNode(keySz, loader, aug, skipValue)
+			_, err := parseAugDictRootNode(keySz, loader, aug, skipValue, nil)
 			return err
 		})
 		if err != nil {
@@ -216,38 +216,105 @@ func (c *Slice) ToAugDictWithValueAndAugmentation(keySz uint, aug Augmentation, 
 	}, nil
 }
 
+// LoadAugDictInlineRootExtraInto reads an inline HashmapAug and returns a view
+// bounded to its root extra. skipValue consumes the leaf value, or may be nil
+// when the dictionary occupies the rest of the slice. The skippers must
+// consume exactly their encoded field and may be called more than once.
+// On success c advances past the dictionary; on error both cursors are
+// unchanged. dst must not alias c.
+func (c *Slice) LoadAugDictInlineRootExtraInto(keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper, dst *Slice) error {
+	cursor := *c
+
+	// The materialized loader parses extras twice. On traced paths this is
+	// observable through child/load hooks; lazy or proof refs may also yield
+	// a different error on their second load. Keep its exact access sequence.
+	materialize := skipValue == nil || c.trace != nil || c.cell.IsVirtualized() || c.cell.IsSpecial()
+	for _, ref := range c.cell.refs[c.refStart:c.refEnd] {
+		if ref.meta != nil || ref.IsSpecial() || ref.IsLazy() {
+			materialize = true
+			break
+		}
+	}
+	var extra Slice
+	if materialize {
+		dict, err := cursor.ToAugDictWithValueAndAugmentation(keySz, aug, skipValue)
+		if err != nil {
+			return err
+		}
+		if err = dict.LoadRootExtraInto(&extra); err != nil {
+			return err
+		}
+		if skipValue == nil {
+			cursor.bitStart, cursor.refStart = cursor.bitEnd, cursor.refEnd
+		}
+	} else {
+		if aug == nil {
+			return fmt.Errorf("augmentation is nil")
+		}
+		if err := validateDictKeySize(keySz); err != nil {
+			return fmt.Errorf("failed to validate augmented dict: %w", err)
+		}
+		if _, err := parseAugDictRootNode(keySz, &cursor, aug, skipValue, &extra); err != nil {
+			return err
+		}
+		// A borrowed builder value can contain a ref stored with unchecked
+		// depth. Materializing the inline root would reject it here.
+		if err := validateCellRefDepthLimit(c.cell.refs[c.refStart:cursor.refStart]); err != nil {
+			return err
+		}
+		if extra.RefsNum() != 0 {
+			// A skipper can follow an ordinary ref to a traced or lazy
+			// descendant. Replay its second read within the captured node.
+			second := extra
+			second.bitEnd, second.refEnd = cursor.bitStart, cursor.refStart
+			if err := aug.SkipExtra(&second); err != nil {
+				return err
+			}
+			extra.bitEnd, extra.refEnd = second.bitStart, second.refStart
+		}
+	}
+
+	*c = cursor
+	*dst = extra
+	return nil
+}
+
 // parseAugDictRootNode consumes one HashmapAug node from loader and reports
 // whether it was a leaf. skipValue may be nil when the leaf value occupies the
 // rest of the slice; the node is then left unconsumed past its extra.
-func parseAugDictRootNode(keySz uint, loader *Slice, aug Augmentation, skipValue AugmentedExtraSkipper) (bool, error) {
-	labelLen, _, err := loadLabel(keySz, loader, BeginCell())
+func parseAugDictRootNode(keySz uint, loader *Slice, aug Augmentation, skipValue AugmentedExtraSkipper, extra *Slice) (bool, error) {
+	labelLen, _, err := readLabelView(keySz, loader)
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to parse root label: %w", ErrNotInlineAugDictNode, err)
 	}
 
-	if labelLen == keySz {
-		if err = aug.SkipExtra(loader); err != nil {
+	leaf := labelLen == keySz
+	if !leaf {
+		if _, err = loader.LoadRefCell(); err != nil {
+			return false, fmt.Errorf("%w: failed to load root fork left ref: %w", ErrNotInlineAugDictNode, err)
+		}
+		if _, err = loader.LoadRefCell(); err != nil {
+			return false, fmt.Errorf("%w: failed to load root fork right ref: %w", ErrNotInlineAugDictNode, err)
+		}
+	}
+
+	start := *loader
+	if err = aug.SkipExtra(loader); err != nil {
+		if leaf {
 			return true, fmt.Errorf("%w: failed to skip root leaf extra: %w", ErrNotInlineAugDictNode, err)
 		}
-		if skipValue == nil {
-			return true, nil
-		}
+		return false, fmt.Errorf("%w: failed to skip root fork extra: %w", ErrNotInlineAugDictNode, err)
+	}
+	if extra != nil {
+		start.bitEnd, start.refEnd = loader.bitStart, loader.refStart
+		*extra = start
+	}
+	if leaf && skipValue != nil {
 		if err = skipValue(loader); err != nil {
 			return true, fmt.Errorf("%w: failed to skip root leaf value: %w", ErrNotInlineAugDictNode, err)
 		}
-		return true, nil
 	}
-
-	if _, err = loader.LoadRefCell(); err != nil {
-		return false, fmt.Errorf("%w: failed to load root fork left ref: %w", ErrNotInlineAugDictNode, err)
-	}
-	if _, err = loader.LoadRefCell(); err != nil {
-		return false, fmt.Errorf("%w: failed to load root fork right ref: %w", ErrNotInlineAugDictNode, err)
-	}
-	if err = aug.SkipExtra(loader); err != nil {
-		return false, fmt.Errorf("%w: failed to skip root fork extra: %w", ErrNotInlineAugDictNode, err)
-	}
-	return false, nil
+	return leaf, nil
 }
 
 func (c *Slice) LoadAugDict(keySz uint, aug Augmentation, asProof bool) (*AugmentedDictionary, error) {
@@ -830,6 +897,12 @@ func (d *AugmentedDictionary) LoadValueExtraByUintKeyInto(key uint64, value, ext
 func (d *AugmentedDictionary) loadValueWithExtraByUintKeyInto(key uint64, valueExtra *Slice) error {
 	if d == nil {
 		return fmt.Errorf("dict is nil")
+	}
+	if d.keySz <= dictWordLookupMaxKeyBits {
+		if key>>d.keySz != 0 {
+			return ErrTooBigValue
+		}
+		return findKeyWordInto(d.root, d.trace, key, d.keySz, valueExtra, dictWalk{lenient: true})
 	}
 
 	var keyBuilder Builder

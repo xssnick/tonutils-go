@@ -7,7 +7,7 @@ import (
 	"reflect"
 )
 
-func prepareMap(settings []string, structField reflect.StructField, dict *cell.Dictionary, sz uint64, skipProofBranches bool) (reflect.Value, error) {
+func prepareMap(settings []string, structField reflect.StructField, dict *cell.Dictionary, sz uint64, skipProofBranches bool, budget *cell.DictWalkBudget) (reflect.Value, error) {
 	panic("dict->map serialization not supported in wasm js")
 }
 

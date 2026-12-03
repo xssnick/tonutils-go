@@ -16,6 +16,46 @@ func TestLargeBOCItemSize(t *testing.T) {
 	}
 }
 
+func TestBOCReferenceWidthIncludesRepeatedRoots(t *testing.T) {
+	root := BeginCell().MustStoreUInt(21, 8).EndCell()
+	for _, count := range []int{255, 256, 257} {
+		roots := make([]*Cell, count)
+		hashes := make([]Hash, count)
+		for i := range roots {
+			roots[i], hashes[i] = root, root.HashKey()
+		}
+		opts := BOCSerializeOptions{WithIndex: true, WithCRC32C: true}
+		encoded, err := ToBOCWithOptionsErr(roots, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantWidth := byte(1)
+		if count >= 256 {
+			wantWidth = 2
+		}
+		if width := encoded[4] & 7; width != wantWidth {
+			t.Fatalf("%d roots: reference width = %d, want %d", count, width, wantWidth)
+		}
+		decoded, err := FromBOCMultiRoot(encoded)
+		if err != nil || len(decoded) != count {
+			t.Fatalf("%d roots: decoded %d, err=%v", count, len(decoded), err)
+		}
+		for _, c := range decoded {
+			if c.HashKey() != root.HashKey() {
+				t.Fatalf("%d roots: root hash changed", count)
+			}
+		}
+		loader := &testBatchRecordLoader{records: testCellRecordsForTree(root)}
+		var streamed bytes.Buffer
+		if err = ToLargeBOC(&streamed, hashes, opts, loader, 1, testLargeBOCLoadBatchSize); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(streamed.Bytes(), encoded) {
+			t.Fatalf("%d roots: streamed BOC differs", count)
+		}
+	}
+}
+
 type testBatchRecordLoader struct {
 	records map[Hash]testLargeBOCRecord
 	batches [][]Hash

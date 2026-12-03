@@ -2,7 +2,6 @@ package cell
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -622,6 +621,7 @@ func (v *BOCView) buildMeta() error {
 	}
 
 	scratch := []byte(nil)
+	var hashBuf cellHashBuf
 	for idx := v.cells; idx > 0; idx-- {
 		i := idx - 1
 		cell, nextScratch, err := v.readCellNoMeta(i, scratch)
@@ -659,7 +659,7 @@ func (v *BOCView) buildMeta() error {
 			}
 			continue
 		}
-		if err = v.computeCellMeta(i, cell.info, cell.data); err != nil {
+		if err = v.computeCellMeta(i, cell.info, cell.data, &hashBuf); err != nil {
 			return fmt.Errorf("invalid cell #%d: %w", i, err)
 		}
 	}
@@ -777,23 +777,26 @@ func (v *BOCView) readCellInfoAt(offset, end uint64, scratch *[3]byte) (bocPaylo
 	return info, pos - offset, nil
 }
 
-func (v *BOCView) computeCellMeta(idx uint32, info bocPayloadCellInfo, data []byte) error {
+func (v *BOCView) computeCellMeta(idx uint32, info bocPayloadCellInfo, data []byte, buf *cellHashBuf) error {
 	typ := info.cellType(data)
 	if info.isSpecial() && typ == UnknownCellType {
 		return fmt.Errorf("unknown special cell type")
 	}
 
-	if typ == PrunedCellType {
-		if err := v.computePrunedCellMeta(idx, info, data); err != nil {
-			return err
-		}
-	} else {
-		if err := v.computeRegularCellMeta(idx, info, data, typ); err != nil {
+	// special cells are validated before hashing: pruned metadata is sliced
+	// from the body by the descriptor level mask, which only validation binds
+	// to the body length
+	if info.isSpecial() {
+		if err := v.validateSpecialCell(info, data, typ); err != nil {
 			return err
 		}
 	}
-	if info.isSpecial() {
-		if err := v.validateSpecialCell(info, data, typ); err != nil {
+	if typ == PrunedCellType {
+		if err := v.computePrunedCellMeta(idx, info, data, buf); err != nil {
+			return err
+		}
+	} else {
+		if err := v.computeRegularCellMeta(idx, info, data, typ, buf); err != nil {
 			return err
 		}
 	}
@@ -814,7 +817,7 @@ func (v *BOCView) storeTrustedCellMeta(idx uint32, info bocPayloadCellInfo, data
 	}
 }
 
-func (v *BOCView) computeRegularCellMeta(idx uint32, info bocPayloadCellInfo, data []byte, typ Type) error {
+func (v *BOCView) computeRegularCellMeta(idx uint32, info bocPayloadCellInfo, data []byte, typ Type, buf *cellHashBuf) error {
 	body := info.body(data)
 	levelMask := info.levelMask()
 	refCnt := info.refsCount()
@@ -833,7 +836,7 @@ func (v *BOCView) computeRegularCellMeta(idx uint32, info bocPayloadCellInfo, da
 	}
 
 	hashIndex := 0
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+	hashBuf := buf[:]
 	for levelIndex := 0; levelIndex <= level; levelIndex++ {
 		if !levelMask.IsSignificant(levelIndex) {
 			continue
@@ -877,14 +880,15 @@ func (v *BOCView) computeRegularCellMeta(idx uint32, info bocPayloadCellInfo, da
 			bufPos += copy(hashBuf[bufPos:], hash[:])
 		}
 
-		sum := sha256.Sum256(hashBuf[:bufPos])
+		var sum Hash
+		sumSHA256Padded(&sum, hashBuf, bufPos)
 		v.setComputedMeta(idx, hashIndex, sum, depth)
 		hashIndex++
 	}
 	return nil
 }
 
-func (v *BOCView) computePrunedCellMeta(idx uint32, info bocPayloadCellInfo, data []byte) error {
+func (v *BOCView) computePrunedCellMeta(idx uint32, info bocPayloadCellInfo, data []byte, buf *cellHashBuf) error {
 	body := info.body(data)
 	levelMask := info.levelMask()
 	level := levelMask.GetLevel()
@@ -900,12 +904,13 @@ func (v *BOCView) computePrunedCellMeta(idx uint32, info bocPayloadCellInfo, dat
 		v.setComputedMeta(idx, i, hash, depth)
 	}
 
-	var hashBuf [2 + maxCellDataBytes]byte
+	hashBuf := buf[:]
 	hashBuf[0] = info.hashDescriptor1(levelMask)
 	hashBuf[1] = info.dsc2
-	bufPos := 2 + copy(hashBuf[2:], body)
+	bufPos := 2 + copy(hashBuf[2:2+maxCellDataBytes], body)
 	hashIndex := levelMask.getHashIndex()
-	sum := sha256.Sum256(hashBuf[:bufPos])
+	var sum Hash
+	sumSHA256Padded(&sum, hashBuf, bufPos)
 	v.setComputedMeta(idx, hashIndex, sum, 0)
 	return nil
 }
@@ -946,9 +951,16 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 		if level > _DataCellMaxLevel || level == 0 {
 			return fmt.Errorf("pruned branch has an invalid level")
 		}
-		expectedBits := (2 + info.levelMask().Apply(level-1).getHashesCount()*(hashSize+depthSize)) * 8
+		storedHashes := info.levelMask().Apply(level - 1).getHashesCount()
+		expectedBits := (2 + storedHashes*(hashSize+depthSize)) * 8
 		if int(info.bitsSz) != expectedBits {
 			return fmt.Errorf("not enough data for a pruned branch special cell")
+		}
+		depthOffset := 2 + storedHashes*hashSize
+		for i := 0; i < storedHashes; i++ {
+			if binary.BigEndian.Uint16(body[depthOffset+i*depthSize:]) > maxDepth {
+				return fmt.Errorf("pruned branch depth exceeds maximum")
+			}
 		}
 	case LibraryCellType:
 		if info.refsCount() != 0 {

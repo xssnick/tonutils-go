@@ -16,7 +16,7 @@ type arrayElementBoxKey struct {
 
 var arrayElementBoxTypeCache sync.Map
 
-func loadArrayTag(parseType reflect.Type, elemSettings []string, loader *cell.Slice, skipProofBranches, nextRefFirst bool) (reflect.Value, error) {
+func loadArrayTag(parseType reflect.Type, elemSettings []string, loader *cell.Slice, skipProofBranches, nextRefFirst bool, budget *cell.DictWalkBudget) (reflect.Value, error) {
 	if parseType.Kind() != reflect.Slice && parseType.Kind() != reflect.Array {
 		return reflect.Value{}, fmt.Errorf("array tag supports only slice or array, got %s", parseType.String())
 	}
@@ -91,7 +91,7 @@ func loadArrayTag(parseType reflect.Type, elemSettings []string, loader *cell.Sl
 
 		for loaded < int(ln) && (chunk.BitsLeft() > 0 || chunk.RefsNum() > 0) {
 			beforeBits, beforeRefs := chunk.BitsLeft(), chunk.RefsNum()
-			elem, err := loadArrayElement(elemType, elemTag, chunk, skipProofBranches)
+			elem, err := loadArrayElement(elemType, elemTag, chunk, skipProofBranches, budget)
 			if err != nil {
 				return reflect.Value{}, fmt.Errorf("failed to load array element %d: %w", loaded, err)
 			}
@@ -105,9 +105,9 @@ func loadArrayTag(parseType reflect.Type, elemSettings []string, loader *cell.Sl
 
 		if loaded < int(ln) && chunk.BitsLeft() == 0 && chunk.RefsNum() == 0 && !hasNext {
 			for loaded < int(ln) {
-				elem, err := loadArrayElement(elemType, elemTag, chunk, skipProofBranches)
+				elem, err := loadArrayElement(elemType, elemTag, chunk, skipProofBranches, budget)
 				if err != nil {
-					return reflect.Value{}, fmt.Errorf("array ended after %d elements, expected %d", loaded, ln)
+					return reflect.Value{}, fmt.Errorf("array ended after %d elements, expected %d: %w", loaded, ln, err)
 				}
 				values = reflect.Append(values, elem)
 				loaded++
@@ -218,10 +218,10 @@ func storeArrayElement(elem reflect.Value, elemType reflect.Type, elemTag string
 	return ToCell(box.Interface())
 }
 
-func loadArrayElement(elemType reflect.Type, elemTag string, loader *cell.Slice, skipProofBranches bool) (reflect.Value, error) {
+func loadArrayElement(elemType reflect.Type, elemTag string, loader *cell.Slice, skipProofBranches bool, budget *cell.DictWalkBudget) (reflect.Value, error) {
 	boxType := arrayElementBoxType(elemType, elemTag)
 	box := reflect.New(boxType)
-	if err := loadFromCell(box.Interface(), loader, skipProofBranches, false); err != nil {
+	if err := loadFromCell(box.Interface(), loader, skipProofBranches, false, budget); err != nil {
 		return reflect.Value{}, err
 	}
 	return box.Elem().Field(0), nil

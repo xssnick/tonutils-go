@@ -3,12 +3,44 @@ package ton
 import (
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"hash/crc32"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
+
+func TestLoadShardsFromHashesSharesWalkBudget(t *testing.T) {
+	hashes := cell.NewDict(32)
+	for wc := uint64(0); wc < 2; wc++ {
+		desc, err := tlb.ToCell(&tlb.ShardDescB{
+			SeqNo:        uint32(wc + 1),
+			RootHash:     make([]byte, 32),
+			FileHash:     make([]byte, 32),
+			SplitMergeAt: tlb.FutureSplitMergeNone{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := cell.BeginCell().MustStoreBoolBit(false).MustStoreBuilder(desc.ToBuilder()).EndCell()
+		key := cell.BeginCell().MustStoreUInt(wc, 32).EndCell()
+		if err = hashes.Set(key, cell.BeginCell().MustStoreRef(leaf).EndCell()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The workchain dictionary costs three visits and each shard leaf costs one.
+	budget := cell.DictWalkBudget(4)
+	if shards, err := LoadShardsFromHashesWithBudget(hashes, false, &budget); !errors.Is(err, cell.ErrDictWalkLimit) || shards != nil {
+		t.Fatalf("short budget: shards %d, error %v", len(shards), err)
+	}
+	budget = 5
+	shards, err := LoadShardsFromHashesWithBudget(hashes, false, &budget)
+	if err != nil || len(shards) != 2 || budget != 0 {
+		t.Fatalf("exact budget: shards %d, budget %d, error %v", len(shards), budget, err)
+	}
+}
 
 func TestLoadShardsFromHashes(t *testing.T) {
 	data, err := hex.DecodeString("b5ee9c724102090100010b000103d040012201c002032201c00405284801012610bab489d8faa8c9dfaa65e8281895cfc66591881d1d5351574975ce386f2b00032201c00607284801013ca47d35fc14db1a5f2e33f74cf3e833974de0fea9f49759ea84d2522124d12b000201eb50134ea4181081ebe000013951e6cc660000013951e6cc6608c7a91c9653b122d1e49487ecc663e5bb59d8974d6ddd03a4c5cdd7c325498e92b103dc863224263143d3b59124e2a4bce36ddd4ce7f4c43ae0476430da34061280003e18b880000000000000001080fd6b2b80b3cecae02d12000000c90828480101c2256a5539b179d8831bcbfb692dc691ba4c604a72a60ff375306e2b29764a4900010013407735940203b9aca0202872d22f")

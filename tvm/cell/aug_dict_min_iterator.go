@@ -16,10 +16,8 @@ type AugMinRank func(extra *Slice) (uint64, error)
 type AugMinIteratorOptions struct {
 	// Rank is required.
 	Rank AugMinRank
-	// Prefix restricts the stream to keys starting with these bits. The descent
-	// follows the prefix before any rank is consulted, so a stream over an
-	// absent prefix opens O(len(Prefix)) nodes and ends immediately. This is
-	// OutputQueueMerger::add_root -> replace_by_prefix.
+	// Prefix restricts the stream to keys starting with these bits. Only the
+	// matching path is opened before rank-ordered iteration begins.
 	Prefix *Cell
 	// TieBreakFrom is the first key bit compared when two entries carry equal
 	// rank. Must be a multiple of 8. Bits before it take no part in the order.
@@ -40,9 +38,8 @@ type AugMinIteratorOptions struct {
 // OutputQueueMerger built over out_msg_queue_->get_root_cell() keeps serving it
 // while lookup_delete rebuilds the dictionary underneath.
 type AugMinIterator struct {
-	dict  *AugmentedDictionary
-	root  *Cell
-	trace *Trace
+	aug   Augmentation
+	keySz uint
 	rank  AugMinRank
 	tieAt int // bytes
 
@@ -73,15 +70,15 @@ type AugMinIterator struct {
 
 // augMinNode is a compact frontier descriptor. Keeping parsed Slice views here
 // would make a large equal-rank batch retain roughly two hundred bytes per
-// leaf. The immutable cell is instead reopened without trace notifications
-// when a node is split or emitted.
+// leaf. The saved offsets locate the payload in the already opened cell for
+// both child descent and leaf emission.
 type augMinNode struct {
 	cell        *Cell
 	trace       *Trace
 	rank        uint64
 	keyOff      int32
 	keyLen      uint16
-	remaining   uint16
+	payloadBit  uint16
 	valueBit    uint16
 	valueBitEnd uint16
 	valueRef    uint8
@@ -108,8 +105,8 @@ func (d *AugmentedDictionary) MinIterator(opts AugMinIteratorOptions) (*AugMinIt
 		return nil, fmt.Errorf("aug min iterator tie break offset %d exceeds the %d bit key", opts.TieBreakFrom, d.keySz)
 	}
 	it := &AugMinIterator{
-		dict:    d,
-		root:    d.root,
+		aug:     d.aug,
+		keySz:   d.keySz,
 		rank:    opts.Rank,
 		tieAt:   int(opts.TieBreakFrom / 8),
 		stride:  int((d.keySz + 7) / 8),
@@ -119,14 +116,15 @@ func (d *AugmentedDictionary) MinIterator(opts AugMinIteratorOptions) (*AugMinIt
 		it.done = true
 		return it, nil
 	}
-	it.trace = CombineTraces(d.root.Trace(), d.trace)
+
 	const initialFrontier = 16
 	it.heap = make([]augMinNode, 0, initialFrontier)
 	it.keys = make([]byte, 0, it.stride*initialFrontier)
 	it.free = make([]int32, 0, initialFrontier)
 
 	var node augMinNode
-	if err := it.open(d.root, d.keySz, it.trace, nil, 0, &node); err != nil {
+	trace := CombineTraces(d.root.Trace(), d.trace)
+	if err := it.open(d.root, it.keySz, trace, nil, 0, &node); err != nil {
 		return nil, err
 	}
 	if opts.Prefix != nil {
@@ -159,10 +157,7 @@ func (it *AugMinIterator) Next() bool {
 	for len(it.heap) > 0 {
 		top := it.pop()
 		if top.leaf {
-			if err := it.emit(top); err != nil {
-				it.fail(err)
-				return false
-			}
+			it.emit(top)
 			return true
 		}
 		if err := it.split(top); err != nil {
@@ -206,23 +201,20 @@ func (it *AugMinIterator) fail(err error) {
 	it.hasView = false
 }
 
-func (it *AugMinIterator) emit(top augMinNode) error {
-	node, err := reopenAugMinNode(&top)
-	if err != nil {
-		return err
-	}
-	it.view.Value = node.loader
+func (it *AugMinIterator) emit(top augMinNode) {
+	node := top.payload()
+	it.view.Value = node
 	it.view.Value.bitStart = top.valueBit
 	it.view.Value.bitEnd = top.valueBitEnd
 	it.view.Value.refStart = top.valueRef
 	it.view.Value.refEnd = top.valueRefEnd
-	it.view.Extra = node.loader
+	it.view.Extra = node
 	it.view.Extra.bitEnd = top.valueBit
 	it.view.Extra.refEnd = top.valueRef
 
 	it.keyCell = Cell{
 		data:   it.keys[top.keyOff : int(top.keyOff)+it.stride : int(top.keyOff)+it.stride],
-		bitsSz: uint16(it.dict.keySz),
+		bitsSz: uint16(it.keySz),
 	}
 	it.view.Key = Slice{
 		cell:              &it.keyCell,
@@ -232,8 +224,6 @@ func (it *AugMinIterator) emit(top augMinNode) error {
 	it.rankOut = top.rank
 	it.pending = top.keyOff
 	it.hasView = true
-
-	return nil
 }
 
 // open parses one node, decomposes its augmentation and reads its rank. The
@@ -260,10 +250,10 @@ func (it *AugMinIterator) open(
 		return err
 	}
 	*out = augMinNode{
-		cell:      node.cell,
-		trace:     node.loader.trace,
-		remaining: uint16(remaining),
-		leaf:      node.isLeaf(remaining),
+		cell:       node.cell,
+		trace:      node.loader.trace,
+		payloadBit: node.loader.bitStart,
+		leaf:       node.isLeaf(remaining),
 	}
 	// A leaf stores extra before value. A fork stores its two child references
 	// before extra, so the augmentation's borrowed view starts after those refs.
@@ -275,7 +265,7 @@ func (it *AugMinIterator) open(
 		}
 	}
 	it.valueScratch = it.rankScratch
-	if err = it.dict.skipExtra(&it.valueScratch); err != nil {
+	if err = it.aug.SkipExtra(&it.valueScratch); err != nil {
 		return err
 	}
 	out.valueBit = it.valueScratch.bitStart
@@ -299,9 +289,7 @@ func (it *AugMinIterator) open(
 	}
 	out.keyOff = slot
 	dst := it.keys[slot : int(slot)+it.stride]
-	for i := range dst {
-		dst[i] = 0
-	}
+	clear(dst)
 	var written uint
 	if parent != nil {
 		copyBits(dst, it.keys[parent.keyOff:int(parent.keyOff)+it.stride], uint(parent.keyLen))
@@ -309,9 +297,8 @@ func (it *AugMinIterator) open(
 		setBit(dst, written, branchBit == 1)
 		written++
 	}
-	label := node.labelSlice()
-	if err = appendSliceBits(dst, written, &label, node.labelLen); err != nil {
-		return err
+	if node.labelLen != 0 {
+		appendBitRange(dst, written, node.label.cell.data, uint(node.label.bitStart), node.labelLen)
 	}
 	written += node.labelLen
 	out.keyLen = uint16(written)
@@ -321,14 +308,14 @@ func (it *AugMinIterator) open(
 
 // descendToPrefix is OutputQueueMerger::MsgKeyValue::replace_by_prefix: follow
 // the requested prefix from the captured root, opening exactly the nodes on it,
-// and report an empty stream when the trie leaves the prefix. Nothing below the
-// prefix is opened and no rank is consulted along the way.
+// and report an empty stream when the trie leaves the prefix. Siblings outside
+// the prefix are never opened.
 func (it *AugMinIterator) descendToPrefix(node *augMinNode, prefix *Cell) (bool, error) {
 	prefixLen := uint(prefix.BitsSize())
 	if prefixLen == 0 {
 		return true, nil
 	}
-	if prefixLen > it.dict.keySz {
+	if prefixLen > it.keySz {
 		return false, fmt.Errorf("aug min iterator prefix is longer than the key")
 	}
 	var loader Slice
@@ -360,16 +347,13 @@ func (it *AugMinIterator) descendToPrefix(node *augMinNode, prefix *Cell) (bool,
 		if bitAt(prefixBits, uint(node.keyLen)) {
 			branch = 1
 		}
-		opened, openErr := reopenAugMinNode(node)
-		if openErr != nil {
-			return false, openErr
-		}
-		child, childTrace, refErr := opened.refAndTrace(branch)
+		opened := node.payload()
+		child, childTrace, refErr := opened.refAndTraceAt(branch)
 		if refErr != nil {
 			return false, refErr
 		}
 		var next augMinNode
-		if err := it.open(child, opened.nextKeyBits(uint(node.remaining)), childTrace, node, branch, &next); err != nil {
+		if err := it.open(child, it.keySz-uint(node.keyLen)-1, childTrace, node, branch, &next); err != nil {
 			return false, err
 		}
 		it.releaseKey(node.keyOff)
@@ -382,14 +366,11 @@ func (it *AugMinIterator) descendToPrefix(node *augMinNode, prefix *Cell) (bool,
 // only thing that stops a forged augmentation from making the stream skip a
 // subtree it should have opened.
 func (it *AugMinIterator) split(parent augMinNode) error {
-	opened, err := reopenAugMinNode(&parent)
-	if err != nil {
-		return err
-	}
-	remaining := opened.nextKeyBits(uint(parent.remaining))
+	opened := parent.payload()
+	remaining := it.keySz - uint(parent.keyLen) - 1
 	var children [2]augMinNode
 	for i := 0; i < 2; i++ {
-		child, childTrace, err := opened.refAndTrace(i)
+		child, childTrace, err := opened.refAndTraceAt(i)
 		if err != nil {
 			return err
 		}
@@ -407,18 +388,14 @@ func (it *AugMinIterator) split(parent augMinNode) error {
 	return nil
 }
 
-// reopenAugMinNode reconstructs borrowed node views from an immutable cell.
-// It deliberately parses without trace and then restores the captured trace on
-// the Slice: the node was already charged/opened by open, while child descent
-// and an emitted leaf must keep using the exact same child trace context.
-func reopenAugMinNode(frontier *augMinNode) (fixedDictNode, error) {
-	node, err := parseFixedDictNodeWithTrace(frontier.cell, uint(frontier.remaining), nil)
-	if err != nil {
-		return fixedDictNode{}, err
+func (n *augMinNode) payload() Slice {
+	return Slice{
+		cell:     n.cell,
+		trace:    n.trace,
+		bitStart: n.payloadBit,
+		bitEnd:   n.cell.bitsSz,
+		refEnd:   uint8(n.cell.refsCount()),
 	}
-	node.loader.trace = frontier.trace
-
-	return node, nil
 }
 
 // less orders the frontier. Forks sort before leaves at equal rank so that
@@ -529,24 +506,4 @@ func equalBits(a, b []byte, bits uint) bool {
 		return a[full]&mask == b[full]&mask
 	}
 	return true
-}
-
-// appendSliceBits writes a label view into the key buffer at a bit offset. It
-// mirrors Builder.storeSliceFromSlice without needing a Builder per node.
-func appendSliceBits(dst []byte, at uint, label *Slice, bits uint) error {
-	for bits > 0 {
-		chunk := min(bits, 8)
-		value, err := label.LoadUInt(chunk)
-		if err != nil {
-			return err
-		}
-		for i := uint(0); i < chunk; i++ {
-			if value&(1<<(chunk-1-i)) != 0 {
-				setBit(dst, at+i, true)
-			}
-		}
-		at += chunk
-		bits -= chunk
-	}
-	return nil
 }

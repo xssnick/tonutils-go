@@ -176,14 +176,16 @@ func validateAugmentedDictionaryWithTrace(d *AugmentedDictionary, preserveTrace 
 // augmentation comes first and the caller must skip it. Use RangeExtra to get
 // values and extras decomposed.
 func (d *AugmentedDictionary) Range(rev bool, sgnd bool) ([]DictItem, error) {
+	budget := DefaultDictWalkBudget
+	return d.RangeWithBudget(&budget, rev, sgnd)
+}
+
+// RangeWithBudget collects raw extra and value slices using the supplied budget.
+func (d *AugmentedDictionary) RangeWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) ([]DictItem, error) {
 	if d == nil {
 		return []DictItem{}, nil
 	}
-	items, err := fixedDictRange(d.root, d.keySz, rev, sgnd, dictWalk{lenient: true})
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
+	return fixedDictRange(d.root, d.keySz, rev, sgnd, dictWalk{lenient: true}, budget)
 }
 
 // Count returns the number of dictionary leaves without materializing keys or values.
@@ -215,14 +217,26 @@ func (d *AugmentedDictionary) ForEachValueExtra(fn func(value, extra *Slice) (bo
 // Iterator creates a lazy depth-first raw value+extra iterator. Inspect Err
 // after Next returns false to catch failures discovered in deeper children.
 func (d *AugmentedDictionary) Iterator(rev bool, sgnd bool) (*DictIterator, error) {
+	return d.IteratorWithBudget(nil, rev, sgnd)
+}
+
+// IteratorWithBudget creates a raw iterator charging each visited node to
+// budget, including visits after Reset. A nil budget selects unrestricted iteration.
+func (d *AugmentedDictionary) IteratorWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) (*DictIterator, error) {
 	if d == nil {
-		return newDictIterator(nil, 0, rev, sgnd, dictWalk{})
+		return newDictIterator(nil, 0, rev, sgnd, dictWalk{}, budget)
 	}
-	return newDictIterator(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace, lenient: true})
+	return newDictIterator(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace, lenient: true}, budget)
 }
 
 func (d *AugmentedDictionary) RangeExtra(rev bool, sgnd bool) ([]AugDictItem, error) {
-	rawItems, err := d.Range(rev, sgnd)
+	budget := DefaultDictWalkBudget
+	return d.RangeExtraWithBudget(&budget, rev, sgnd)
+}
+
+// RangeExtraWithBudget collects decomposed values and extras using the supplied budget.
+func (d *AugmentedDictionary) RangeExtraWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) ([]AugDictItem, error) {
+	rawItems, err := d.RangeWithBudget(budget, rev, sgnd)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +292,7 @@ func (d *AugmentedDictionary) ForEachBorrowed(rev bool, sgnd bool, fn AugDictBor
 // (< key). Reset rewinds to the full range, not to the seek position.
 func (d *AugmentedDictionary) IteratorAt(key *Cell, rev bool, sgnd bool, allowEq bool) (*DictIterator, error) {
 	if d == nil {
-		return newDictIterator(nil, 0, rev, sgnd, dictWalk{})
+		return newDictIterator(nil, 0, rev, sgnd, dictWalk{}, nil)
 	}
 	return newDictIteratorAt(d.root, d.keySz, key, rev, sgnd, allowEq, dictWalk{trace: d.trace, lenient: true})
 }
@@ -403,7 +417,7 @@ func (d *AugmentedDictionary) CheckForEach(fn DictForeachFunc, invertFirst bool,
 		}
 		return true, nil
 	}
-	items, err := fixedDictRange(d.root, d.keySz, false, invertFirst, dictWalk{lenient: true})
+	items, err := d.Range(false, invertFirst)
 	if err != nil {
 		return false, err
 	}

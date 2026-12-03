@@ -293,89 +293,72 @@ func TestBulkKeyComparisonOrdersByKeyBits(t *testing.T) {
 	}
 }
 
-// splitBulkOnNextBit is the single partitioning step of both bulk descents, and
-// each descent instantiates it over its own item type. The whole batch depends
-// on it consuming exactly one bit per item and cutting the sorted slice in
-// place, so both instantiations are pinned here rather than only through the
-// end-to-end comparisons above.
-func TestSplitBulkOnNextBit(t *testing.T) {
-	// 3-bit keys in sorted order: the edge bit turns to 1 at index 4.
+func TestSplitAugBulkItemsAtOffset(t *testing.T) {
 	keys := []uint64{0b000, 0b001, 0b010, 0b011, 0b100, 0b101}
+	items := make([]augBulkItem, len(keys))
+	for i, key := range keys {
+		s := BeginCell().MustStoreUInt(0b11111, 5).MustStoreUInt(key, 3).EndCell().MustBeginParse()
+		if err := s.SkipBits(2); err != nil {
+			t.Fatal(err)
+		}
+		items[i].key = *s
+	}
 
 	for _, tc := range []struct {
-		name  string
-		take  int
-		split int
+		from, to, bit, split int
 	}{
-		{name: "both-sides", take: 6, split: 4},
-		{name: "zero-side-only", take: 4, split: 4},
-		{name: "one-side-only", take: 2, split: 0},
-		{name: "single-item", take: 1, split: 1},
+		{0, 6, 3, 4}, // Both edges after the shared prefix.
+		{0, 4, 3, 4}, // Only the zero edge.
+		{4, 6, 3, 0}, // Only the one edge.
+		{0, 1, 3, 1}, // One key.
+		{2, 4, 5, 1}, // A deeper fork on the final bit.
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			from := 0
-			if tc.split == 0 {
-				from = 4
-			}
-			batch := keys[from : from+tc.take]
-
-			slices := make([]Slice, len(batch))
-			items := make([]augBulkItem, len(batch))
-			for i, key := range batch {
-				if err := BeginCell().MustStoreUInt(key, 3).EndCell().BeginParseInto(&slices[i]); err != nil {
-					t.Fatal(err)
-				}
-				items[i].key = slices[i]
-			}
-
-			left, right, err := splitBulkOnNextBit(slices, func(key *Slice) *Slice { return key })
-			if err != nil {
-				t.Fatalf("split slices: %v", err)
-			}
-			itemsLeft, itemsRight, err := splitBulkOnNextBit(items, augBulkItemKey)
-			if err != nil {
-				t.Fatalf("split items: %v", err)
-			}
-			if len(left) != tc.split || len(itemsLeft) != tc.split {
-				t.Fatalf("zero side = %d slices / %d items, want %d", len(left), len(itemsLeft), tc.split)
-			}
-			if len(right) != len(batch)-tc.split || len(itemsRight) != len(batch)-tc.split {
-				t.Fatalf("one side = %d slices / %d items, want %d", len(right), len(itemsRight), len(batch)-tc.split)
-			}
-			if len(left) > 0 && &left[0] != &slices[0] {
-				t.Fatal("zero side was copied instead of reslicing the batch")
-			}
-			if len(right) > 0 && &right[0] != &slices[tc.split] {
-				t.Fatal("one side was copied instead of reslicing the batch")
-			}
-
-			for i, key := range batch {
-				if slices[i].BitsLeft() != 2 || items[i].key.BitsLeft() != 2 {
-					t.Fatalf("item %d has %d bits left, want 2", i, slices[i].BitsLeft())
-				}
-				suffix := slices[i].MustLoadUInt(2)
-				if suffix != key&0b11 {
-					t.Fatalf("item %d suffix = %03b, want %03b", i, suffix, key&0b11)
-				}
-				edge := uint64(0)
-				if i >= tc.split {
-					edge = 1
-				}
-				if key>>2 != edge {
-					t.Fatalf("item %d landed on the %d side but its edge bit is %d", i, edge, key>>2)
-				}
-			}
-		})
+		batch := items[tc.from:tc.to]
+		left, right := splitAugBulkItems(batch, uint(tc.bit))
+		if len(left) != tc.split || len(right) != len(batch)-tc.split {
+			t.Fatalf("split [%d:%d] at bit %d: got %d/%d", tc.from, tc.to, tc.bit, len(left), len(right))
+		}
+		if len(left) > 0 && &left[0] != &batch[0] || len(right) > 0 && &right[0] != &batch[tc.split] {
+			t.Fatal("partition copied its input")
+		}
 	}
+	for i := range items {
+		if items[i].key.BitsLeft() != 6 {
+			t.Fatalf("partition consumed key %d", i)
+		}
+	}
+}
 
-	// A batch that reached the end of its keys cannot be split: the callers rely
-	// on that failing rather than silently partitioning on nothing.
-	spent := make([]Slice, 1)
-	if err := BeginCell().EndCell().BeginParseInto(&spent[0]); err != nil {
+func TestAugBulkRejectsShortLoadedKey(t *testing.T) {
+	key := BeginCell().MustStoreUInt(7, 3).EndCell()
+	loader := &testLazyLoader{cells: map[Hash]*Cell{key.HashKey(): key}}
+	lazy := mustCreateLazyPrunedRef(t, lazyRefFromCell(key), loader.LoadCell)
+	dict, err := NewAugDict(lazy.BitsSize(), bulkSumAugmentation{})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := splitBulkOnNextBit(spent, func(key *Slice) *Slice { return key }); err == nil {
-		t.Fatal("split of an exhausted key accepted")
+	if err = dict.SetMany([]AugmentedEntry{{Key: lazy, Value: key}}); err == nil {
+		t.Fatal("accepted a key whose loaded body is shorter than the dictionary key")
+	}
+	if err = dict.DeleteMany([]*Cell{lazy}); err == nil || !strings.Contains(err.Error(), "invalid key size") {
+		t.Fatalf("short loaded deletion key: %v", err)
+	}
+}
+
+func TestAugBulkZeroBitKey(t *testing.T) {
+	dict, err := NewAugDict(0, bulkSumAugmentation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := AugmentedBytesEntry{Value: BeginCell().MustStoreUInt(1, 1).EndCell()}
+	for _, mode := range []DictSetMode{DictSetModeAdd, DictSetModeReplace} {
+		entry.Mode = mode
+		if err := dict.SetManyByBytes([]AugmentedBytesEntry{entry}); err != nil {
+			t.Fatalf("set mode %v: %v", mode, err)
+		}
+	}
+	if err := dict.DeleteManyByBytes([][]byte{nil}); err != nil || dict.RootCell() != nil {
+		t.Fatalf("delete zero-bit key: root=%v, err=%v", dict.RootCell(), err)
 	}
 }
 

@@ -70,9 +70,11 @@ type Gateway struct {
 	limits     Limits
 	identities *identityRegistry
 	admission  *streamAdmission
+	receive    *receiveAdmission
 
 	mu              sync.RWMutex
 	peers           map[pathKey]*Peer
+	backoff         gatewayDialBackoff
 	mode            gatewayMode
 	server          *Server
 	clientTransport *clientTransport
@@ -83,7 +85,8 @@ type Gateway struct {
 	closeDone       chan struct{}
 	closeErr        error
 
-	connHandler atomic.Pointer[ConnectionHandler]
+	connHandler             atomic.Pointer[ConnectionHandler]
+	inboundHandshakeHandler atomic.Pointer[func(*Peer)]
 }
 
 // NewGateway builds a Gateway hosting the given local Ed25519 identities.
@@ -106,6 +109,7 @@ func NewGatewayWithLimits(limits Limits, keys ...ed25519.PrivateKey) (*Gateway, 
 	return &Gateway{
 		limits:     limits,
 		identities: identities,
+		receive:    newReceiveAdmission(limits),
 		admission: newStreamAdmission(
 			limits.MaxConcurrentIncomingStreams,
 			limits.MaxBufferedIncomingBytes,
@@ -147,6 +151,11 @@ func (g *Gateway) RemoveIdentity(publicKey ed25519.PublicKey) error {
 			peers = append(peers, peer)
 		}
 	}
+	for key := range g.backoff.entries {
+		if key.local == id {
+			g.backoff.forget(key)
+		}
+	}
 	g.mu.Unlock()
 
 	for _, peer := range peers {
@@ -182,6 +191,33 @@ func (g *Gateway) SetConnectionHandler(handler ConnectionHandler) {
 		return
 	}
 	g.connHandler.Store(&handler)
+}
+
+// SetInboundHandshakeHandler reports each authenticated, attached incoming
+// connection, including replacements on the same logical Peer. It runs before
+// peer initialization and must return without waiting for Peer I/O.
+func (g *Gateway) SetInboundHandshakeHandler(handler func(*Peer)) {
+	if handler == nil {
+		g.inboundHandshakeHandler.Store(nil)
+		return
+	}
+	g.inboundHandshakeHandler.Store(&handler)
+}
+
+// SetPeerMTU changes the admission limit sampled at the start of each new
+// incoming stream. Nil restores the configured MaxObjectSize.
+func (s *Gateway) SetPeerMTU(classify PeerMTU) {
+	if classify == nil {
+		s.receive.peerMTU.Store(nil)
+		return
+	}
+	s.receive.peerMTU.Store(&classify)
+}
+
+// SetReceiveClassifier selects the egress class and, when configured, the
+// receive partition for authenticated peers. A nil classifier treats peers as ordinary.
+func (g *Gateway) SetReceiveClassifier(classifier ReceiveClassifier) {
+	g.receive.setClassifier(classifier)
 }
 
 // Serve listens on pc and accepts inbound TON QUIC connections.
@@ -356,6 +392,17 @@ func (g *Gateway) dialResolved(
 		return g.readyPeer(p, created)
 	}
 
+	if err := ctx.Err(); err != nil {
+		p.dialMu.Unlock()
+		return nil, g.abandonDial(p, created, err)
+	}
+
+	generation, err := g.checkDialBackoff(p)
+	if err != nil {
+		p.dialMu.Unlock()
+		return nil, g.abandonDial(p, created, err)
+	}
+
 	addr, err := resolve(ctx)
 	if err != nil {
 		p.dialMu.Unlock()
@@ -364,9 +411,12 @@ func (g *Gateway) dialResolved(
 
 	client, err := g.dialIdentity(ctx, addr, identity, peerKey)
 	if err != nil {
+		g.recordDialFailure(p, generation, err)
 		p.dialMu.Unlock()
 		return nil, g.abandonDial(p, created, err)
 	}
+	client.receive = newReceiveConnection(g.limits, g.receive, [32]byte(client.peerKey))
+	client.receive.bindEgress(client.conn)
 	old, changed := p.setOutbound(client)
 	if !changed {
 		p.dialMu.Unlock()
@@ -376,6 +426,7 @@ func (g *Gateway) dialResolved(
 		}
 		return nil, ErrPeerClosed
 	}
+	g.recordHandshake(p)
 	p.dialMu.Unlock()
 	if old != nil {
 		_ = old.Close()
@@ -581,6 +632,7 @@ func (g *Gateway) Close() error {
 		peers = append(peers, p)
 	}
 	g.peers = make(map[pathKey]*Peer)
+	g.backoff = gatewayDialBackoff{}
 	g.mu.Unlock()
 
 	deferredPeers := make([]*Peer, 0, len(peers))
@@ -739,7 +791,7 @@ func (g *Gateway) removePeer(p *Peer) {
 	g.mu.Unlock()
 }
 
-func (g *Gateway) registerInbound(ctx context.Context, local, peer adnlID, peerKey ed25519.PublicKey, conn *quicgo.Conn) (*Peer, error) {
+func (g *Gateway) registerInbound(ctx context.Context, local, peer adnlID, peerKey ed25519.PublicKey, conn *quicgo.Conn, receive *receiveConnection) (*Peer, error) {
 	p, created, err := g.getOrCreatePeer(pathKey{local: local, peer: peer}, peerKey, true)
 	if err != nil {
 		return nil, err
@@ -749,9 +801,13 @@ func (g *Gateway) registerInbound(ctx context.Context, local, peer adnlID, peerK
 		return nil, ErrIdentityNotFound
 	}
 
-	old, client, err := p.attachInboundConn(conn, peerKey, peer, g.limits.MaxObjectSize)
+	old, client, err := p.attachInboundConn(conn, peerKey, peer, g.limits.MaxObjectSize, receive)
 	if err != nil {
 		return nil, err
+	}
+	g.recordHandshake(p)
+	if handler := g.inboundHandshakeHandler.Load(); handler != nil {
+		(*handler)(p)
 	}
 	g.watchClient(p, client, true)
 	if old != nil {
@@ -781,15 +837,16 @@ func (g *Gateway) handlePath(
 	local, peer adnlID,
 	peerKey ed25519.PublicKey,
 	conn *quicgo.Conn,
+	receive *receiveConnection,
 ) (streamHandler, error) {
-	return g.registerInbound(ctx, local, peer, peerKey, conn)
+	return g.registerInbound(ctx, local, peer, peerKey, conn, receive)
 }
 
 func (g *Gateway) serveClientConn(p *Peer, client *Client) {
-	// No receiver-wide scope: we dialed this connection, so its inbound streams
-	// must not queue behind a flood of connections somebody else opened to us. The
-	// per-connection scope still applies. Same rule as quic-server.cpp:653.
-	serveConnStreams(client.conn.Context(), client.conn, nil, g.limits, p)
+	// Outbound paths bypass receiver-wide stream slots, preserving their
+	// independent progress. Per-connection limits and configured peer-class
+	// byte budgets still apply to their received payloads.
+	serveConnStreams(client.conn.Context(), client.conn, nil, g.limits, p, client.receive)
 }
 
 type peerInitState uint8
@@ -805,6 +862,9 @@ type Peer struct {
 	gateway *Gateway
 	key     pathKey
 	peerKey ed25519.PublicKey
+
+	// Guarded by gateway.mu so an overlapping inbound success clears stale dial failures.
+	handshakeGeneration uint64
 
 	mu            sync.RWMutex
 	dialMu        sync.Mutex
@@ -1121,7 +1181,7 @@ func (p *Peer) setOutbound(client *Client) (old *Client, changed bool) {
 	return old, true
 }
 
-func (p *Peer) attachInboundConn(conn *quicgo.Conn, peerKey ed25519.PublicKey, peer adnlID, maxObjectSize int64) (old *Client, client *Client, err error) {
+func (p *Peer) attachInboundConn(conn *quicgo.Conn, peerKey ed25519.PublicKey, peer adnlID, maxObjectSize int64, receive *receiveConnection) (old *Client, client *Client, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -1131,7 +1191,7 @@ func (p *Peer) attachInboundConn(conn *quicgo.Conn, peerKey ed25519.PublicKey, p
 	if p.inbound != nil && p.inbound.conn == conn {
 		return nil, nil, errors.New("quic: inbound connection is already attached")
 	}
-	client = &Client{conn: conn, peerKey: peerKey, peer: peer, maxObjectSize: maxObjectSize}
+	client = &Client{conn: conn, peerKey: peerKey, peer: peer, maxObjectSize: maxObjectSize, receive: receive, messageUniStreams: p.gateway.limits.MessageUniStreams}
 	old = p.inbound
 	p.inbound = client
 	if p.remoteAddr == "" {

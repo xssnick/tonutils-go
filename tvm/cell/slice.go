@@ -507,6 +507,23 @@ func (c *Slice) loadUintFast(sz uint, preload bool) (uint64, error) {
 
 	startBitOffset := startBit % 8
 	byteStart := int(startBit / 8)
+
+	// One unaligned big-endian word covers the read whenever the cell has eight
+	// bytes at this position, which replaces the byte loop below.
+	if raw := c.cell.data; len(raw)-byteStart >= 8 {
+		word := binary.BigEndian.Uint64(raw[byteStart:])
+		var value uint64
+		if startBitOffset+sz <= 64 {
+			value = word << startBitOffset >> (64 - sz)
+		} else {
+			value = (word<<startBitOffset | uint64(raw[byteStart+8])>>(8-startBitOffset)) >> (64 - sz)
+		}
+		if !preload {
+			c.bitStart += uint16(sz)
+		}
+		return value, nil
+	}
+
 	bytesNeeded := int((startBitOffset + sz + 7) / 8)
 	data := c.cell.data[byteStart : byteStart+bytesNeeded]
 

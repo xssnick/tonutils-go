@@ -67,7 +67,7 @@ func serializeBroadcastTwoStepFECToSign(id []byte, seqno uint32, part []byte) ([
 
 func verifyBroadcastTwoStepSignature(source any, toSign, signature []byte) error {
 	sourceKey, ok := source.(keys.PublicKeyED25519)
-	if !ok {
+	if !ok || len(sourceKey.Key) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid signer key format")
 	}
 	if !ed25519.Verify(sourceKey.Key, toSign, signature) {

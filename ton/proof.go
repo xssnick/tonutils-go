@@ -200,8 +200,8 @@ func checkAccountStateProof(addr *address.Address, block *BlockIDExt, stateProof
 		return nil, nil, errors.New("no shard accounts in proof")
 	}
 
-	addrKey := cell.BeginCell().MustStoreSlice(addr.Data(), 256).EndCell()
-	value, extra, err := shardState.Accounts.ShardAccounts.LoadValueExtra(addrKey)
+	var value, extra cell.Slice
+	err := shardState.Accounts.ShardAccounts.LoadValueExtraByBytesKeyInto(addr.Data(), &value, &extra)
 	if err != nil {
 		if errors.Is(err, cell.ErrNoSuchKeyInDict) {
 			return nil, nil, ErrNoAddrInProof
@@ -212,13 +212,13 @@ func checkAccountStateProof(addr *address.Address, block *BlockIDExt, stateProof
 	}
 
 	var balanceInfo tlb.DepthBalanceInfo
-	err = tlb.LoadFromCell(&balanceInfo, extra)
+	err = tlb.LoadFromCell(&balanceInfo, &extra)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load DepthBalanceInfo: %w", err)
 	}
 
 	var accInfo tlb.ShardAccount
-	err = tlb.LoadFromCell(&accInfo, value)
+	err = tlb.LoadFromCell(&accInfo, &value)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to load ShardAccount: %w", err)
 	}
@@ -227,28 +227,34 @@ func checkAccountStateProof(addr *address.Address, block *BlockIDExt, stateProof
 }
 
 func CheckTransactionProof(txHash []byte, txLT uint64, txAccount []byte, shardAccounts *tlb.ShardAccountBlocks) error {
-	accProofSlice, accExtra, err := shardAccounts.Accounts.LoadValueExtra(cell.BeginCell().MustStoreSlice(txAccount, 256).EndCell())
+	if shardAccounts.Accounts.GetKeySize() != 256 {
+		return fmt.Errorf("no tx account in proof")
+	}
+
+	var accProofSlice, accExtra cell.Slice
+	err := shardAccounts.Accounts.LoadValueExtraByBytesKeyInto(txAccount, &accProofSlice, &accExtra)
 	if err != nil {
 		return fmt.Errorf("no tx account in proof")
 	}
 
-	err = tlb.LoadFromCellAsProof(new(tlb.CurrencyCollection), accExtra)
+	err = tlb.LoadFromCellAsProof(new(tlb.CurrencyCollection), &accExtra)
 	if err != nil {
 		return fmt.Errorf("failed to load account CurrencyCollection proof cell: %w", err)
 	}
 
 	var accBlock tlb.AccountBlock
-	err = tlb.LoadFromCellAsProof(&accBlock, accProofSlice)
+	err = tlb.LoadFromCellAsProof(&accBlock, &accProofSlice)
 	if err != nil {
 		return fmt.Errorf("failed to load account from proof cell: %w", err)
 	}
 
-	accTxSlice, accTxExtra, err := accBlock.Transactions.LoadValueExtra(cell.BeginCell().MustStoreUInt(txLT, 64).EndCell())
+	var accTxSlice, accTxExtra cell.Slice
+	err = accBlock.Transactions.LoadValueExtraByUintKeyInto(txLT, &accTxSlice, &accTxExtra)
 	if err != nil {
 		return fmt.Errorf("no tx in account block proof")
 	}
 
-	err = tlb.LoadFromCellAsProof(new(tlb.CurrencyCollection), accTxExtra)
+	err = tlb.LoadFromCellAsProof(new(tlb.CurrencyCollection), &accTxExtra)
 	if err != nil {
 		return fmt.Errorf("failed to load tx CurrencyCollection proof cell: %w", err)
 	}

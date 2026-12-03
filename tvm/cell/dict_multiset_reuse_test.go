@@ -241,3 +241,26 @@ func TestMultisetIdenticalUpdatePreservesCreateEventsAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMultisetEmptyRootPreservesCreateEventsAndErrors(t *testing.T) {
+	items := make([]DictBulkKV, 16)
+	for i := range items {
+		items[i] = DictBulkKV{Key: []byte{byte(i)}, Value: BeginCell().MustStoreUInt(uint64(i), 8)}
+	}
+
+	for _, failAt := range []int{0, 9} {
+		trace := newMultisetReuseTrace()
+		trace.failCreateAt, trace.err = failAt, errors.New("creation rejected")
+		d := NewDict(8).SetTrace(trace.trace)
+		err := d.Multiset(items)
+		if failAt > 0 {
+			if !errors.Is(err, trace.err) || d.root != nil || trace.creates != failAt {
+				t.Fatalf("failed build: creates=%d, err=%v, root empty=%t", trace.creates, err, d.root == nil)
+			}
+			continue
+		}
+		if err != nil || trace.creates != 2*len(items)-1 {
+			t.Fatalf("build: creates=%d, err=%v", trace.creates, err)
+		}
+	}
+}

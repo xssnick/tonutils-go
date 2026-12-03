@@ -27,27 +27,19 @@ func parseDialEndpoint(endpoint string) (*net.UDPAddr, error) {
 func PeerEndpoint(addresses []adnladdr.Address) (netip.AddrPort, error) {
 	var fallback netip.AddrPort
 	for _, raw := range addresses {
-		var (
-			ipBytes []byte
-			port    uint16
-			ipv6    bool
-		)
-		switch addr := raw.(type) {
-		case adnladdr.QUIC:
-			ip, ok := netip.AddrFromSlice(addr.IP)
-			if !ok {
+		ipBytes := adnladdr.IPValue(raw)
+		port := uint16(adnladdr.PortValue(raw))
+		var ipv6 bool
+		switch raw.(type) {
+		case adnladdr.QUIC, *adnladdr.QUIC:
+			ip, ok := netip.AddrFromSlice(ipBytes)
+			if !ok || !ip.Unmap().Is4() {
 				return netip.AddrPort{}, errors.New("quic: malformed explicit IPv4 address")
 			}
-
-			ip = ip.Unmap()
-			if !ip.Is4() {
-				return netip.AddrPort{}, errors.New("quic: malformed explicit IPv4 address")
-			}
-			return netip.AddrPortFrom(ip, uint16(addr.Port)), nil
-		case adnladdr.UDP:
-			ipBytes, port = addr.IP, uint16(addr.Port)
-		case adnladdr.UDP6:
-			ipBytes, port, ipv6 = addr.IP, uint16(addr.Port), true
+			return netip.AddrPortFrom(ip.Unmap(), port), nil
+		case adnladdr.UDP, *adnladdr.UDP:
+		case adnladdr.UDP6, *adnladdr.UDP6:
+			ipv6 = true
 		default:
 			continue
 		}

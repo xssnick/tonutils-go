@@ -2,7 +2,6 @@ package cell
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -190,12 +189,13 @@ func (l *lazyBOCLoader) computeAllCellMeta(meta *lazyBOCComputedMeta, computedCe
 		}
 	}
 
+	var buf cellHashBuf
 	for idx := len(l.cells) - 1; idx >= 0; idx-- {
 		if !l.needsComputedMeta(l.cells[idx]) {
 			continue
 		}
 
-		if err := l.computeCellMeta(meta, idx); err != nil {
+		if err := l.computeCellMeta(meta, idx, &buf); err != nil {
 			return fmt.Errorf("invalid cell #%d: %w", idx, err)
 		}
 	}
@@ -231,11 +231,11 @@ func (l *lazyBOCLoader) computeAllCellMetaParallel(meta *lazyBOCComputedMeta, wo
 
 	return runCellWavesParallel(len(l.cells), maxHeight, workers,
 		func(i int) uint16 { return heights[i] },
-		func(idx int) error {
+		func(idx int, buf *cellHashBuf) error {
 			if !l.needsComputedMeta(l.cells[idx]) {
 				return nil
 			}
-			if err := l.computeCellMeta(meta, idx); err != nil {
+			if err := l.computeCellMeta(meta, idx, buf); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", idx, err)
 			}
 			return nil
@@ -471,7 +471,7 @@ func (l *lazyBOCLoader) createLazyCellWithMeta(meta *lazyBOCComputedMeta, idx in
 	return l.loadRefCellInto(meta, idx, &x.cell, &x.meta, x.pruned[:])
 }
 
-func (l *lazyBOCLoader) computeCellMeta(meta *lazyBOCComputedMeta, idx int) error {
+func (l *lazyBOCLoader) computeCellMeta(meta *lazyBOCComputedMeta, idx int, buf *cellHashBuf) error {
 	typ, err := l.dataCellType(idx)
 	if err != nil {
 		return err
@@ -482,11 +482,11 @@ func (l *lazyBOCLoader) computeCellMeta(meta *lazyBOCComputedMeta, idx int) erro
 		}
 	}
 	if typ == PrunedCellType {
-		if err = l.computePrunedCellMeta(meta, idx); err != nil {
+		if err = l.computePrunedCellMeta(meta, idx, buf); err != nil {
 			return err
 		}
 	} else {
-		if err = l.computeRegularCellMeta(meta, idx, typ); err != nil {
+		if err = l.computeRegularCellMeta(meta, idx, typ, buf); err != nil {
 			return err
 		}
 	}
@@ -499,7 +499,7 @@ func (l *lazyBOCLoader) computeCellMeta(meta *lazyBOCComputedMeta, idx int) erro
 	return nil
 }
 
-func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx int, typ Type) error {
+func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx int, typ Type, buf *cellHashBuf) error {
 	info := l.cells[idx]
 	body := info.body(l.payload)
 	levelMask := info.levelMask()
@@ -522,7 +522,7 @@ func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx in
 	}
 
 	hashIndex := 0
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+	hashBuf := buf[:]
 	for levelIndex := 0; levelIndex <= level; levelIndex++ {
 		if !levelMask.IsSignificant(levelIndex) {
 			continue
@@ -564,14 +564,15 @@ func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx in
 			bufPos += copy(hashBuf[bufPos:], l.cellMetaHash(meta, refIndexes[ref], childLevelIndex))
 		}
 
-		sum := sha256.Sum256(hashBuf[:bufPos])
+		var sum Hash
+		sumSHA256Padded(&sum, hashBuf, bufPos)
 		setComputedBOCMeta(meta, idx, hashIndex, sum[:], depth)
 		hashIndex++
 	}
 	return nil
 }
 
-func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int) error {
+func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int, buf *cellHashBuf) error {
 	info := l.cells[idx]
 	body := info.body(l.payload)
 	levelMask := info.levelMask()
@@ -587,12 +588,13 @@ func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int
 		setComputedBOCMeta(meta, idx, i, hash, depth)
 	}
 
-	var hashBuf [2 + maxCellDataBytes]byte
+	hashBuf := buf[:]
 	hashBuf[0] = info.hashDescriptor1(levelMask)
 	hashBuf[1] = info.dsc2
-	bufPos := 2 + copy(hashBuf[2:], body)
+	bufPos := 2 + copy(hashBuf[2:2+maxCellDataBytes], body)
 	hashIndex := levelMask.getHashIndex()
-	sum := sha256.Sum256(hashBuf[:bufPos])
+	var sum Hash
+	sumSHA256Padded(&sum, hashBuf, bufPos)
 	setComputedBOCMeta(meta, idx, hashIndex, sum[:], 0)
 
 	return nil

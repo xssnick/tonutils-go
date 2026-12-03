@@ -199,7 +199,7 @@ func TestTransactionAnycastIdentityAndActionSourceVersionBoundary(t *testing.T) 
 	}
 	for _, version := range []uint32{7, 8, 9, 10} {
 		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
-			out, err := transactionProcessSendAction(
+			out, err := transactionProcessSendAction(transactionUsage{},
 				acc,
 				tlb.ActionSendMsg{Msg: msgCell},
 				uint64(transactionTestLogicalTime),
@@ -244,7 +244,7 @@ func TestTransactionAnycastIdentityAndActionSourceVersionBoundary(t *testing.T) 
 					if err != nil {
 						t.Fatal(err)
 					}
-					explicitOut, err := transactionProcessSendAction(
+					explicitOut, err := transactionProcessSendAction(transactionUsage{},
 						acc,
 						tlb.ActionSendMsg{Msg: explicitCell},
 						uint64(transactionTestLogicalTime),

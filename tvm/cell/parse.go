@@ -453,7 +453,8 @@ func parseBOCMultiRoot(r *BOCNoCopyReader, options BOCParseOptions) ([]*Cell, []
 	if err != nil {
 		return nil, nil, err
 	}
-	if minDataLen := cellsNum*(2+cellNumSizeBytes) - cellNumSizeBytes; cellsNum > 0 && dataLen < minDataLen {
+	minDataLen := uint64(cellsNum)*uint64(2+cellNumSizeBytes) - uint64(cellNumSizeBytes)
+	if dataLen < 0 || uint64(dataLen) < minDataLen {
 		return nil, nil, errors.New("invalid boc cells data size")
 	}
 	maxPayloadBytes := maxBOCPayloadBytesForCells(maxCells)
@@ -466,6 +467,27 @@ func parseBOCMultiRoot(r *BOCNoCopyReader, options BOCParseOptions) ([]*Cell, []
 
 	if flags.hasCacheBits && !flags.hasIndex {
 		return nil, nil, fmt.Errorf("cache flag cant be set without index flag")
+	}
+
+	indexBytes := 0
+	if flags.hasIndex {
+		if cellsNum > math.MaxInt/dataSizeBytes {
+			return nil, nil, errors.New("boc index size overflows int")
+		}
+		indexBytes = cellsNum * dataSizeBytes
+	}
+
+	// Check the entire declared body before allocating roots, index, cells or
+	// the reference graph. Streams without a known length retain incremental reads.
+	requiredBytes := uint64(dataLen) + uint64(indexBytes)
+	if !legacyIndexed {
+		requiredBytes += uint64(rootsNum) * uint64(cellNumSizeBytes)
+	}
+	if flags.HasCrc32c {
+		requiredBytes += 4
+	}
+	if left, known := r.leftLen(); known && uint64(left) < requiredBytes {
+		return nil, nil, fmt.Errorf("truncated boc body: %w", io.ErrUnexpectedEOF)
 	}
 
 	rootsIndex := make([]uint32, rootsNum)
@@ -486,7 +508,7 @@ func parseBOCMultiRoot(r *BOCNoCopyReader, options BOCParseOptions) ([]*Cell, []
 
 	var cellIndex bocCellIndex
 	if flags.hasIndex {
-		idxData, err := r.readBytes(cellsNum * dataSizeBytes)
+		idxData, err := r.readBytes(indexBytes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to read custom index, err: %v", err)
 		}
