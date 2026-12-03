@@ -139,7 +139,15 @@ func cachedMagic(tag string) magicInfo {
 // _ Magic `tlb:"#deadbeef"
 // _ Magic `tlb:"$1101"
 func LoadFromCell(v any, loader *cell.Slice, skipMagic ...bool) error {
-	return loadFromCell(v, loader, false, len(skipMagic) > 0 && skipMagic[0])
+	budget := cell.DefaultDictWalkBudget
+	return loadFromCell(v, loader, false, len(skipMagic) > 0 && skipMagic[0], &budget)
+}
+
+// LoadFromCellWithDictBudget shares budget across all dictionaries converted
+// to Go maps by the struct-tag decoder, including maps in nested values.
+// A manual Unmarshaler that starts a separate decode gets that call's budget.
+func LoadFromCellWithDictBudget(v any, loader *cell.Slice, budget *cell.DictWalkBudget, skipMagic ...bool) error {
+	return loadFromCell(v, loader, false, len(skipMagic) > 0 && skipMagic[0], budget)
 }
 
 // Parse automatically parses cell based on struct tags
@@ -181,14 +189,15 @@ func Parse(v any, c *cell.Cell) error {
 	if err != nil {
 		return err
 	}
-	return loadFromCell(v, loader, false, false)
+	return LoadFromCell(v, loader)
 }
 
 func LoadFromCellAsProof(v any, loader *cell.Slice, skipMagic ...bool) error {
-	return loadFromCell(v, loader, true, len(skipMagic) > 0 && skipMagic[0])
+	budget := cell.DefaultDictWalkBudget
+	return loadFromCell(v, loader, true, len(skipMagic) > 0 && skipMagic[0], &budget)
 }
 
-func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool) error {
+func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool, budget *cell.DictWalkBudget) error {
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Pointer || rv.IsNil() {
 		return fmt.Errorf("v should be a pointer and not nil")
@@ -370,7 +379,7 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool) e
 		}
 
 		if len(settings) == 0 || settings[0] == "." {
-			nVal, err := structLoad(typeToLoad, loader, false, skipProofBranches)
+			nVal, err := structLoad(typeToLoad, loader, false, skipProofBranches, budget)
 			if err != nil {
 				return fmt.Errorf("failed to load struct for %s, err: %w", structField.Name, err)
 			}
@@ -507,7 +516,7 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool) e
 			setVal(x)
 			continue
 		} else if settings[0] == "array" || settings[0] == "tolk_array" {
-			x, err := loadArrayTag(parseType, settings[1:], loader, skipProofBranches, settings[0] == "tolk_array")
+			x, err := loadArrayTag(parseType, settings[1:], loader, skipProofBranches, settings[0] == "tolk_array", budget)
 			if err != nil {
 				return fmt.Errorf("failed to load array for %s, err: %w", structField.Name, err)
 			}
@@ -555,7 +564,7 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool) e
 				continue
 			}
 
-			mv, err := prepareMap(settings, structField, dict, sz, skipProofBranches)
+			mv, err := prepareMap(settings, structField, dict, sz, skipProofBranches, budget)
 			if err != nil {
 				return fmt.Errorf("failed to prepare map for %s, err: %w", structField.Name, err)
 			}
@@ -1032,7 +1041,7 @@ func checkAddressTag(addr *address.Address, settings []string) error {
 	return nil
 }
 
-func structLoad(field reflect.Type, loader *cell.Slice, skipMagic, skipProofBranches bool) (reflect.Value, error) {
+func structLoad(field reflect.Type, loader *cell.Slice, skipMagic, skipProofBranches bool, budget *cell.DictWalkBudget) (reflect.Value, error) {
 	if cellType == field {
 		c, err := loader.ToCell()
 		if err != nil {
@@ -1048,7 +1057,7 @@ func structLoad(field reflect.Type, loader *cell.Slice, skipMagic, skipProofBran
 
 	nVal := reflect.New(newTyp)
 
-	err := loadFromCell(nVal.Interface(), loader, skipProofBranches, skipMagic)
+	err := loadFromCell(nVal.Interface(), loader, skipProofBranches, skipMagic, budget)
 	if err != nil {
 		return reflect.Value{}, fmt.Errorf("failed to load from cell for %s, err: %w", field.Name(), err)
 	}

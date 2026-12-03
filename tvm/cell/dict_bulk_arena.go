@@ -1,5 +1,8 @@
 package cell
 
+// A tiny mutation batch creates too few nodes to amortize the two slabs.
+const dictBulkMutationArenaMinItems = 8
+
 // dictBuildArena carves the nodes of a bulk dictionary build out of two
 // contiguous slabs — one for the cells, one for their data — instead of
 // letting every node take its own size-classed allocation.

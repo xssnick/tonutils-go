@@ -112,6 +112,15 @@ func TestReadSetProofMatchesHashUsageProofBytes(t *testing.T) {
 			if !bytes.Equal(ToBOCWithFlags([]*Cell{got}, false), ToBOCWithFlags([]*Cell{want}, false)) {
 				t.Fatal("proof bytes differ")
 			}
+
+			hash := root.HashKey(0)
+			if err := CheckProofVirtualized(got, hash[:]); err != nil {
+				t.Fatal(err)
+			}
+			hash[0] ^= 1
+			if err := CheckProofVirtualized(got, hash[:]); err == nil {
+				t.Fatal("accepted an incorrect root hash")
+			}
 		})
 	}
 }

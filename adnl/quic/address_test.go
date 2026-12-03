@@ -46,6 +46,29 @@ func TestPeerEndpointMatchesCppnodeSelection(t *testing.T) {
 			want: "192.0.2.1:443",
 		},
 		{
+			name: "pointer QUIC wins over pointer UDP",
+			addresses: []adnladdr.Address{
+				&adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1), Port: 30303},
+				&adnladdr.QUIC{IP: net.IPv4(192, 0, 2, 1), Port: 443},
+			},
+			want: "192.0.2.1:443",
+		},
+		{
+			name: "pointer UDP4 derives its QUIC port",
+			addresses: []adnladdr.Address{
+				&adnladdr.UDP{IP: net.IPv4(127, 0, 0, 1), Port: 30303},
+			},
+			want: "127.0.0.1:31303",
+		},
+		{
+			name: "typed nil UDP followed by pointer UDP6",
+			addresses: []adnladdr.Address{
+				(*adnladdr.UDP)(nil),
+				&adnladdr.UDP6{IP: net.ParseIP("2001:db8::1"), Port: 30303},
+			},
+			want: "[2001:db8::1]:31303",
+		},
+		{
 			name: "ports use cppnode uint16 arithmetic",
 			addresses: []adnladdr.Address{
 				adnladdr.UDP{IP: net.IPv4(192, 0, 2, 1), Port: 65000},

@@ -2,11 +2,161 @@ package quic
 
 import (
 	"bytes"
+	"context"
+	"crypto/ed25519"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestReceiveLeasePinsClassAndRollsBackRefusedCharges(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxObjectSize = 128
+	limits.MaxBufferedIncomingBytes = 1024
+	limits.MaxBufferedIncomingBytesPerConnection = 256
+	limits.ReservedIncomingBytes = 512
+	gateway, err := NewGatewayWithLimits(limits, mustKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	peer := [32]byte{1}
+	connection := newReceiveConnection(limits, gateway.receive, peer)
+	ordinary := connection.lease(gateway.admission)
+	defer ordinary.release()
+	if err = ordinary.chargeBytes(192); err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetReceiveClassifier(func(key [32]byte) ReceiveClass {
+		if key == peer {
+			return ReceiveReserved
+		}
+		return ReceiveOrdinary
+	})
+	reserved := connection.lease(nil)
+	defer reserved.release()
+	if reserved.byteAdmission != gateway.receive.reserved || ordinary.byteAdmission != gateway.receive.ordinary {
+		t.Fatal("promotion changed an in-flight lease or missed the next lease")
+	}
+	if err = reserved.chargeBytes(128); !errors.Is(err, errPayloadAdmissionFull) {
+		t.Fatalf("combined same-connection byte cap was bypassed: %v", err)
+	}
+	if gateway.receive.reserved.reservedPayloadBytes() != 0 || connection.connection.reservedPayloadBytes() != 192 {
+		t.Fatal("per-connection refusal leaked a reserved-pool charge")
+	}
+	ordinary.release()
+	if err = reserved.chargeBytes(256); err != nil {
+		t.Fatal(err)
+	}
+	gateway.SetReceiveClassifier(nil)
+	demoted := connection.lease(nil)
+	defer demoted.release()
+	if demoted.byteAdmission != gateway.receive.ordinary || reserved.byteAdmission != gateway.receive.reserved {
+		t.Fatal("demotion did not preserve old leases and reclassify new leases")
+	}
+	if err = demoted.chargeBytes(1); !errors.Is(err, errPayloadAdmissionFull) {
+		t.Fatalf("demotion reset the connection's byte usage: %v", err)
+	}
+	reserved.release()
+	if err = demoted.chargeBytes(128); err != nil {
+		t.Fatal(err)
+	}
+	demoted.release()
+	if gateway.receive.ordinary.reservedPayloadBytes() != 0 || gateway.receive.reserved.reservedPayloadBytes() != 0 || connection.connection.reservedPayloadBytes() != 0 {
+		t.Fatal("class change leaked a byte charge")
+	}
+}
+
+func TestReceiveClassesCannotBorrowCapacity(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxObjectSize = 128
+	limits.MaxBufferedIncomingBytes = 512
+	limits.MaxBufferedIncomingBytesPerConnection = 512
+	limits.ReservedIncomingBytes = 256
+	gateway, err := NewGatewayWithLimits(limits, mustKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gateway.Close()
+	gateway.SetReceiveClassifier(func(peer [32]byte) ReceiveClass {
+		if peer == [32]byte{1} {
+			return ReceiveReserved
+		}
+		return ReceiveOrdinary
+	})
+	ordinary := newReceiveConnection(limits, gateway.receive, [32]byte{2}).lease(nil)
+	reserved := newReceiveConnection(limits, gateway.receive, [32]byte{1}).lease(nil)
+	defer ordinary.release()
+	defer reserved.release()
+	if err = ordinary.chargeBytes(256); err != nil {
+		t.Fatal(err)
+	}
+	if err = ordinary.chargeBytes(1); !errors.Is(err, errPayloadAdmissionFull) {
+		t.Fatalf("ordinary peer borrowed unused reserved capacity: %v", err)
+	}
+	if err = reserved.chargeBytes(256); err != nil {
+		t.Fatalf("ordinary saturation consumed reserved capacity: %v", err)
+	}
+	if err = reserved.chargeBytes(1); !errors.Is(err, errPayloadAdmissionFull) {
+		t.Fatalf("reserved peer exceeded its fixed capacity: %v", err)
+	}
+	ordinary.release()
+	if err = reserved.chargeBytes(1); !errors.Is(err, errPayloadAdmissionFull) {
+		t.Fatalf("reserved peer borrowed unused ordinary capacity: %v", err)
+	}
+}
+
+type receiveUsage struct {
+	ordinary int64
+	reserved int64
+}
+
+func TestStandaloneServerReclassifiesExistingAuthenticatedConnection(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxObjectSize = 128
+	limits.MaxBufferedIncomingBytes = 512
+	limits.MaxBufferedIncomingBytesPerConnection = 256
+	limits.ReservedIncomingBytes = 256
+	usage := make(chan receiveUsage, 1)
+	var server *Server
+	handler := Handler{OnQuery: func(_ context.Context, _ ed25519.PublicKey, payload []byte) ([]byte, error) {
+		usage <- receiveUsage{server.receive.ordinary.reservedPayloadBytes(), server.receive.reserved.reservedPayloadBytes()}
+		return payload, nil
+	}}
+	addr, server := startPhase1ReviewServer(t, handler, limits, mustKey(t))
+	key := mustKey(t)
+	pub := [32]byte(key.Public().(ed25519.PublicKey))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	client, err := Dial(ctx, addr, key, server.defaultID.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, reserved := range []bool{false, true, false} {
+		if reserved {
+			server.SetReceiveClassifier(func(peer [32]byte) ReceiveClass {
+				if peer == pub {
+					return ReceiveReserved
+				}
+				return ReceiveOrdinary
+			})
+		} else {
+			server.SetReceiveClassifier(nil)
+		}
+		if answer, err := client.Query(ctx, []byte("data"), 128); err != nil || string(answer) != "data" {
+			t.Fatalf("query after class change: %q %v", answer, err)
+		}
+		got := <-usage
+		if reserved && (got.ordinary != 0 || got.reserved != 4) || !reserved && (got.ordinary != 4 || got.reserved != 0) {
+			t.Fatalf("wrong class on existing authenticated connection: %+v, reserved=%v", got, reserved)
+		}
+		waitPhase1ReviewCondition(t, time.Second, "completed receive lease", func() bool {
+			return server.receive.ordinary.reservedPayloadBytes() == 0 && server.receive.reserved.reservedPayloadBytes() == 0
+		})
+	}
+}
 
 func TestStreamAdmissionSlots(t *testing.T) {
 	admission := newStreamAdmission(2, 1024)
@@ -38,7 +188,7 @@ func TestStreamAdmissionAcquireSlotBlocksUntilRelease(t *testing.T) {
 
 	done := make(chan struct{})
 	acquired := make(chan bool, 1)
-	go func() { acquired <- admission.acquireSlot(done) }()
+	go func() { acquired <- admission.acquireSlot(done, time.Now().Add(time.Minute)) }()
 
 	select {
 	case <-acquired:
@@ -65,7 +215,7 @@ func TestStreamAdmissionAcquireSlotUnblocksOnDone(t *testing.T) {
 
 	done := make(chan struct{})
 	acquired := make(chan bool, 1)
-	go func() { acquired <- admission.acquireSlot(done) }()
+	go func() { acquired <- admission.acquireSlot(done, time.Now().Add(time.Minute)) }()
 
 	close(done)
 	select {
@@ -83,7 +233,7 @@ func TestStreamAdmissionAcquireSlotUnblocksOnDone(t *testing.T) {
 func TestStreamAdmissionChargeBytesAccumulates(t *testing.T) {
 	global := newStreamAdmission(4, 300)
 	connection := newStreamAdmission(4, 200)
-	lease := streamAdmissionLease{admission: global, connection: connection}
+	lease := streamAdmissionLease{admission: global, byteAdmission: global, connection: connection}
 
 	for i := 0; i < 2; i++ {
 		if err := lease.chargeBytes(100); err != nil {
@@ -120,7 +270,7 @@ func TestStreamAdmissionReleaseIsIdempotent(t *testing.T) {
 	if !global.tryAcquireSlot() {
 		t.Fatal("slot was refused")
 	}
-	lease := streamAdmissionLease{admission: global, globalSlot: true}
+	lease := streamAdmissionLease{admission: global, byteAdmission: global, globalSlot: true}
 	if err := lease.chargeBytes(64); err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +304,7 @@ func TestStreamAdmissionReleaseIsIdempotent(t *testing.T) {
 // from holding the whole byte budget and dropping everyone else's broadcasts.
 func TestReadAdmittedPayloadChargesOnlyArrivedBytes(t *testing.T) {
 	global := newStreamAdmission(4, 64<<20)
-	lease := streamAdmissionLease{admission: global}
+	lease := streamAdmissionLease{admission: global, byteAdmission: global}
 
 	declared := 16 << 20
 	if _, err := readAdmittedPayload(bytes.NewReader(make([]byte, 4)), declared, &lease); err == nil {
@@ -187,7 +337,7 @@ func TestReadAdmittedPayloadReadsWholePayload(t *testing.T) {
 		}
 
 		global := newStreamAdmission(4, 64<<20)
-		lease := streamAdmissionLease{admission: global}
+		lease := streamAdmissionLease{admission: global, byteAdmission: global}
 		got, err := readAdmittedPayload(bytes.NewReader(want), size, &lease)
 		if err != nil {
 			t.Fatalf("size %d: %v", size, err)
@@ -205,7 +355,7 @@ func TestReadAdmittedPayloadCommitRefusalStopsAtThreshold(t *testing.T) {
 	data := make([]byte, 4*payloadCommitThreshold)
 	reader := bytes.NewReader(data)
 	admission := newStreamAdmission(1, payloadCommitThreshold)
-	lease := streamAdmissionLease{admission: admission}
+	lease := streamAdmissionLease{admission: admission, byteAdmission: admission}
 
 	payload, err := readAdmittedPayload(reader, len(data), &lease)
 	if !errors.Is(err, errPayloadAdmissionFull) {
@@ -234,7 +384,7 @@ func TestReadAdmittedPayloadRefusalDoesNotAllocate(t *testing.T) {
 	data := make([]byte, 4)
 
 	allocs := testing.AllocsPerRun(100, func() {
-		lease := streamAdmissionLease{admission: admission}
+		lease := streamAdmissionLease{admission: admission, byteAdmission: admission}
 		payload, err := readAdmittedPayload(bytes.NewReader(data), 16<<20, &lease)
 		if err == nil {
 			t.Fatal("a payload over the byte budget was accepted")

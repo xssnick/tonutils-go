@@ -10,6 +10,10 @@ type bocHashIndex struct {
 	entries []uint64
 	used    int
 	growAt  int
+
+	// Small writes following a large graph dirty only a few scattered slots.
+	// insert records their final probe positions, including during a rehash.
+	touched [64]uint32
 }
 
 func newBOCHashIndex(capacityHint int) *bocHashIndex {
@@ -35,6 +39,10 @@ func (m *bocHashIndex) reset(capacityHint int) {
 	}
 	if len(m.entries) < capacity {
 		m.entries = make([]uint64, capacity)
+	} else if m.used <= len(m.touched) && len(m.entries) > 4*len(m.touched) {
+		for _, pos := range m.touched[:m.used] {
+			m.entries[pos] = 0
+		}
 	} else {
 		clear(m.entries)
 	}
@@ -114,6 +122,9 @@ func (m *bocHashIndex) insert(fp uint32, idx uint32) {
 	}
 
 	m.entries[pos] = uint64(fp)<<32 | uint64(idx+1)
+	if m.used < len(m.touched) {
+		m.touched[m.used] = pos
+	}
 	m.used++
 }
 

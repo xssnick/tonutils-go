@@ -2,7 +2,6 @@ package tvm
 
 import (
 	"errors"
-	"math/big"
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/vm"
@@ -43,27 +42,18 @@ func (tvm *TVM) checkExternalMessageAccepted(block *BlockContext, acc *PreparedA
 		return nil, err
 	}
 
-	if err := transactionValidateInboundExternalMessage(msg.cell, &msg.msg, blockchainCfg); err != nil {
-		return nil, err
-	}
-
 	isSpecial := block.isSpecialAccount(runtimeAcc.addr)
 	runtimeAcc.isSpecial = isSpecial
+	importFee, err := msg.prepareImport(blockchainCfg, runtimeAcc, opts.ExternalMessageSerializedSize)
+	if err != nil {
+		return nil, err
+	}
 
 	storageDueLimits := blockchainCfg.storageDueLimitsFor(transactionIsMasterchain(runtimeAcc.addr))
 	storageFee, err := transactionComputeStorageFee(blockchainCfg, runtimeAcc, now, opts.HistoricalStorageFee)
 	if err != nil {
 		return nil, err
 	}
-	// importFee is nil for a special account: the readers treat nil as zero.
-	var importFee *big.Int
-	if !isSpecial {
-		importFee, err = transactionComputeImportFee(blockchainCfg, runtimeAcc.addr, &msg.msg, msg.cell)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	prepared, err := transactionPrepareInitialPhases(runtimeAcc, &msg.msg, storageFee, importFee, now, blockchainCfg, storageDueLimits, opts.HistoricalMessageGas)
 	if err != nil {
 		return nil, err

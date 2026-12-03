@@ -638,6 +638,10 @@ for _, item := range items {
     fmt.Println("value:", valueCell.Dump())
 }
 ```
+
+`LoadAll` and `Range` allow up to `cell.DefaultDictWalkBudget` logical node visits and return `cell.ErrDictWalkLimit` if the traversal needs more.
+For a larger local dictionary, set `budget := cell.DictWalkBudget(maxVisits)` and call `dict.LoadAllWithBudget(&budget)`. Passing the same budget to nested walks bounds their combined work.
+
 ##### BoC
 
 Sometimes it is needed to import or export cell, for example to transfer over the network, for this, Bag of Cells serialization format is exists.

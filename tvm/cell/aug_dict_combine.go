@@ -107,42 +107,6 @@ func combineAugmentedRoots(left, right *Cell, keySz uint, aug Augmentation, trac
 }
 
 func combineAugmentedRootViews(left, right augmentedRootView, state *augmentedCombineState) (*Cell, Slice, error) {
-	if left.cell == nil {
-		if right.cell == nil {
-			state.extra = Builder{}
-			if err := state.aug.EmptyExtra(&state.extra); err != nil {
-				return nil, Slice{}, err
-			}
-			extraCell := state.extra.EndCell()
-			return nil, Slice{cell: extraCell, bitEnd: extraCell.bitsSz, refEnd: uint8(extraCell.refsCount())}, nil
-		}
-
-		rightNode, err := parseAugmentedNodeForCombine(right, state)
-		if err != nil {
-			return nil, Slice{}, err
-		}
-		root, err := materializeAugmentedNodeForCombine(rightNode, rightNode.remainingKeyBits(), state)
-		if err != nil {
-			return nil, Slice{}, err
-		}
-		return root, rightNode.extra, nil
-	}
-	if right.cell == nil {
-		leftNode, err := parseAugmentedNodeForCombine(left, state)
-		if err != nil {
-			return nil, Slice{}, err
-		}
-		root, err := materializeAugmentedNodeForCombine(leftNode, leftNode.remainingKeyBits(), state)
-		if err != nil {
-			return nil, Slice{}, err
-		}
-		return root, leftNode.extra, nil
-	}
-
-	return combineAugmentedNonEmptyRootViews(left, right, state)
-}
-
-func combineAugmentedNonEmptyRootViews(left, right augmentedRootView, state *augmentedCombineState) (*Cell, Slice, error) {
 	leftNode, err := parseAugmentedNodeForCombine(left, state)
 	if err != nil {
 		return nil, Slice{}, err
@@ -455,14 +419,6 @@ func storeAugmentedForkForCombine(label *Slice, left *Cell, leftExtra *Slice, ri
 		refStart: extraRefStart,
 		refEnd:   uint8(root.refsCount()),
 	}, nil
-}
-
-func materializeAugmentedNodeForCombine(node augmentedCombineNode, keySz uint, state *augmentedCombineState) (*Cell, error) {
-	if node.view.skip == 0 && node.view.keySz == keySz {
-		return node.view.cell, nil
-	}
-
-	return materializeAugmentedNodeSuffixForCombine(node, 0, keySz, state)
 }
 
 func materializeAugmentedNodeSuffixForCombine(node augmentedCombineNode, skip uint, keySz uint, state *augmentedCombineState) (*Cell, error) {

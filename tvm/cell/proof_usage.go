@@ -1,7 +1,6 @@
 package cell
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"sync"
@@ -197,7 +196,6 @@ func (c *Cell) CreateHashUsageProofResolvedSizedParallel(
 		arena:               &proofCellArena{},
 		memoHint:            expectedCells,
 		parallelism:         parallelism,
-		parallel:            newProofParallelCache(expectedCells),
 		pruneUnloadedLeaves: true,
 	}
 	// One entry slab for every build state of this walk, sized from the same
@@ -711,7 +709,22 @@ func (s *merkleProofPruneBuildState) cacheBuilt(key proofBodyKey, c, applied *Ce
 
 	s.spilled = true
 	if len(s.built.slots) == 0 {
-		s.built.init(max(merkleProofPruneInlineCacheSize*2, s.memoHint))
+		hint := s.memoHint
+		if s.readSet != nil && hint > 0 {
+			// A sparse dictionary path has roughly one unread sibling for
+			// every read fork. Only reserve those slots when the inline
+			// entries show that pattern. A read-set boundary has no applied cell.
+			boundaries := 0
+			for _, entry := range s.inline {
+				if entry.applied == nil {
+					boundaries++
+				}
+			}
+			if boundaries >= len(s.inline)/2 {
+				hint += min(hint, readSetMaxPresizedCells)
+			}
+		}
+		s.built.init(max(merkleProofPruneInlineCacheSize*2, hint))
 	}
 	for i := range s.inlineLen {
 		entry := s.inline[i]
@@ -1277,7 +1290,7 @@ func calculateSeededProofHashes(cloned, src *Cell, storage *proofCellWithHashes)
 
 	refCnt := cloned.refsCount()
 	level := levelMask.GetLevel()
-	var hashBuf [2 + maxCellDataBytes + (4 * depthSize) + (4 * hashSize)]byte
+	var hashBuf cellHashBuf
 	hashIndex := 1
 	for levelIndex := 1; levelIndex <= level; levelIndex++ {
 		if !levelMask.IsSignificant(levelIndex) {
@@ -1311,7 +1324,8 @@ func calculateSeededProofHashes(cloned, src *Cell, storage *proofCellWithHashes)
 		}
 
 		cloned.setDepthAt(hashIndex, depth)
-		sum := sha256.Sum256(hashBuf[:bufPos])
+		var sum Hash
+		sumSHA256Padded(&sum, hashBuf[:], bufPos)
 		cloned.setHashAt(hashIndex, sum[:])
 		hashIndex++
 	}

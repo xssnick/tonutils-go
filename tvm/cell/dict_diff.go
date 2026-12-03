@@ -162,7 +162,7 @@ func (d *Dictionary) ScanDiffRaw(other *Dictionary, fn DictDiffRawViewFunc, opti
 
 type dictDiffWalk struct {
 	keySz   uint
-	key     Builder
+	key     dictDiffKey
 	keyCell Cell
 	fn      DictDiffViewFunc
 	rawFn   DictDiffRawViewFunc
@@ -226,10 +226,10 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 	}
 
 	depth := w.keySz - remaining
-	if !w.keyMatchesSkippedLabel(&oldLabel, depth, skipOld) || !w.keyMatchesSkippedLabel(&newLabel, depth, skipNew) {
+	if !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
 		return fmt.Errorf("invalid dictionary diff prefix")
 	}
-	w.storeLabel(&oldLabel, depth-skipOld)
+	w.key.storeLabel(&oldLabel, depth-skipOld)
 
 	oldLen := oldNode.labelLen - skipOld
 	newLen := newNode.labelLen - skipNew
@@ -242,7 +242,7 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 		// Disjoint key ranges: the two sides part company inside their own
 		// labels, so neither shares a single key with the other. Emit them in
 		// key order.
-		w.storeLabel(&newLabel, depth-skipNew)
+		w.key.storeLabel(&newLabel, depth-skipNew)
 		if oldEffective.bitAt(common) == 0 {
 			if err = w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0); err != nil {
 				return err
@@ -266,7 +266,7 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 
 		nextRemaining := remaining - common - 1
 		for child := 0; child < 2; child++ {
-			w.setKeyBit(depth+common, byte(child))
+			w.key.setBit(depth+common, byte(child))
 			oldChild, oldChildTrace, err := oldNode.refAndTrace(child)
 			if err != nil {
 				return fmt.Errorf("failed to load old dictionary child: %w", err)
@@ -286,7 +286,7 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 		// The old side forks where the new side is still inside its label, so
 		// the whole new subtree lives under one old child; the sibling is an
 		// old-only subtree.
-		w.storeLabel(&newLabel, depth-skipNew)
+		w.key.storeLabel(&newLabel, depth-skipNew)
 		oldLeft, oldLeftTrace, err := oldNode.refAndTrace(0)
 		if err != nil {
 			return fmt.Errorf("failed to load old dictionary left child: %w", err)
@@ -298,19 +298,19 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 
 		nextRemaining := remaining - common - 1
 		branch := int(newEffective.bitAt(common))
-		w.setKeyBit(depth+common, byte(branch))
+		w.key.setBit(depth+common, byte(branch))
 		if branch == 0 {
 			if err = w.node(oldLeft, oldLeftTrace, new, newTrace, nextRemaining, 0, skipNew+common+1); err != nil {
 				return err
 			}
-			w.setKeyBit(depth+common, 1)
+			w.key.setBit(depth+common, 1)
 			return w.node(oldRight, oldRightTrace, nil, nil, nextRemaining, 0, 0)
 		}
-		w.setKeyBit(depth+common, 0)
+		w.key.setBit(depth+common, 0)
 		if err = w.node(oldLeft, oldLeftTrace, nil, nil, nextRemaining, 0, 0); err != nil {
 			return err
 		}
-		w.setKeyBit(depth+common, 1)
+		w.key.setBit(depth+common, 1)
 		return w.node(oldRight, oldRightTrace, new, newTrace, nextRemaining, 0, skipNew+common+1)
 	}
 
@@ -326,18 +326,18 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 	nextRemaining := remaining - common - 1
 	branch := int(oldEffective.bitAt(common))
 	if branch == 0 {
-		w.setKeyBit(depth+common, 0)
+		w.key.setBit(depth+common, 0)
 		if err = w.node(old, oldTrace, newLeft, newLeftTrace, nextRemaining, skipOld+common+1, 0); err != nil {
 			return err
 		}
-		w.setKeyBit(depth+common, 1)
+		w.key.setBit(depth+common, 1)
 		return w.node(nil, nil, newRight, newRightTrace, nextRemaining, 0, 0)
 	}
-	w.setKeyBit(depth+common, 0)
+	w.key.setBit(depth+common, 0)
 	if err = w.node(nil, nil, newLeft, newLeftTrace, nextRemaining, 0, 0); err != nil {
 		return err
 	}
-	w.setKeyBit(depth+common, 1)
+	w.key.setBit(depth+common, 1)
 	return w.node(old, oldTrace, newRight, newRightTrace, nextRemaining, skipOld+common+1, 0)
 }
 
@@ -350,7 +350,7 @@ func (w *dictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, oldOn
 
 	depth := w.keySz - remaining
 	label := node.labelSlice()
-	w.storeLabel(&label, depth)
+	w.key.storeLabel(&label, depth)
 	if node.isLeaf(remaining) {
 		if oldOnly {
 			return w.emit(node.value(), nil)
@@ -360,7 +360,7 @@ func (w *dictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, oldOn
 
 	nextRemaining := remaining - node.labelLen - 1
 	for child := 0; child < 2; child++ {
-		w.setKeyBit(depth+node.labelLen, byte(child))
+		w.key.setBit(depth+node.labelLen, byte(child))
 		ref, childTrace, err := node.refAndTrace(child)
 		if err != nil {
 			return fmt.Errorf("failed to load dictionary child: %w", err)
@@ -396,10 +396,10 @@ func parseDictDiffNode(branch *Cell, trace *Trace, remaining uint, checkCanonica
 }
 
 func (w *dictDiffWalk) emit(oldValue, newValue *Slice) error {
-	w.key.bitsSz = w.keySz
+	key := w.key[:(w.keySz+7)/8]
 	if w.rawFn != nil {
 		view := DictDiffRawView{
-			Key:     w.key.data[:w.key.usedBytes()],
+			Key:     key,
 			KeyBits: w.keySz,
 			HasOld:  oldValue != nil,
 			HasNew:  newValue != nil,
@@ -413,10 +413,11 @@ func (w *dictDiffWalk) emit(oldValue, newValue *Slice) error {
 		return w.rawFn(view)
 	}
 	w.keyCell = Cell{
-		data:   w.key.data[:w.key.usedBytes()],
+		data:   key,
 		bitsSz: uint16(w.keySz),
 	}
-	if err := w.keyCell.calculateHashesOrdinary(); err != nil {
+	var hashBuf cellHashBuf
+	if err := w.keyCell.calculateHashesOrdinary(&hashBuf); err != nil {
 		return err
 	}
 	view := DictDiffView{
@@ -437,34 +438,47 @@ func (w *dictDiffWalk) emit(oldValue, newValue *Slice) error {
 	return w.fn(view)
 }
 
-func (w *dictDiffWalk) keyMatchesSkippedLabel(label *Slice, depth, skip uint) bool {
-	if skip == 0 {
-		return true
-	}
+// dictDiffKey is the packed path of the current node. Both diff walks reuse
+// this buffer as they move between siblings; each parallel child owns a copy.
+type dictDiffKey [maxCellDataBytes]byte
+
+func (key *dictDiffKey) matchesSkippedLabel(label *Slice, depth, skip uint) bool {
 	start := depth - skip
 	for bit := uint(0); bit < skip; bit++ {
-		if w.keyBit(start+bit) != label.bitAt(bit) {
+		if keyBitAt(key[:], start+bit) != label.bitAt(bit) {
 			return false
 		}
 	}
 	return true
 }
 
-func (w *dictDiffWalk) storeLabel(label *Slice, start uint) {
-	for bit := uint(0); bit < label.BitsLeft(); bit++ {
-		w.setKeyBit(start+bit, label.bitAt(bit))
-	}
-}
-
-func (w *dictDiffWalk) keyBit(bit uint) byte {
-	return (w.key.data[bit/8] >> (7 - bit%8)) & 1
-}
-
-func (w *dictDiffWalk) setKeyBit(bit uint, value byte) {
-	mask := byte(1 << (7 - bit%8))
-	if value != 0 {
-		w.key.data[bit/8] |= mask
+func (key *dictDiffKey) storeLabel(label *Slice, start uint) {
+	n := label.BitsLeft()
+	if n == 0 {
 		return
 	}
-	w.key.data[bit/8] &^= mask
+
+	// appendBitRange appends to a zeroed suffix. Here the key may still
+	// contain the previous sibling, so overwrite just the requested window.
+	end := start + n
+	var tail byte
+	if end%8 != 0 {
+		tail = key[end/8] & (0xff >> (end % 8))
+	}
+	if start%8 != 0 {
+		key[start/8] &= 0xff << (8 - start%8)
+	}
+	appendBitRange(key[:], start, label.cell.data, uint(label.bitStart), n)
+	if end%8 != 0 {
+		key[end/8] |= tail
+	}
+}
+
+func (key *dictDiffKey) setBit(bit uint, value byte) {
+	mask := byte(1 << (7 - bit%8))
+	if value != 0 {
+		key[bit/8] |= mask
+	} else {
+		key[bit/8] &^= mask
+	}
 }

@@ -17,15 +17,18 @@ const (
 	// Streams every connection may serve without touching the shared pool, so
 	// no set of peers can starve another connection down to zero.
 	defaultGuaranteedStreamsPerConnection = 2
-	// Buffered payload budgets, counting bytes that ARRIVED rather than bytes a
-	// peer claimed it would send, so they can be generous without handing out an
-	// amplification primitive. The reference node has no global budget at all.
+	// Combined Go payload limits span pending reads and active handlers. Large
+	// reads commit their declared body only after a complete staging prefix.
 	defaultMaxBufferedIncomingBytes              = 32 * int64(DefaultMaxObjectSize)
 	defaultMaxBufferedIncomingBytesPerConnection = 4 * int64(DefaultMaxObjectSize)
 	// Idle, not absolute: see readIncomingBoxedObject.
 	defaultStreamReadTimeout                    = 15 * time.Second
-	defaultStreamTotalTimeout                   = 0
+	defaultOrdinaryPendingStreamTimeout         = 10 * time.Second
+	defaultReservedPendingStreamTimeout         = 300 * time.Second
+	defaultOrdinaryInactivityTimeout            = 120 * time.Second
 	defaultNewConnectionRateLimitCapacity       = 10
+	defaultDiscouragedIPInterval                = 5 * time.Second
+	defaultForbiddenIPCooldown                  = 5 * time.Minute
 	defaultNewConnectionRateLimitPeriod         = 200 * time.Millisecond
 	defaultGlobalNewConnectionRateLimitCapacity = 100000
 	defaultGlobalNewConnectionRateLimitPeriod   = 10 * time.Microsecond
@@ -49,8 +52,20 @@ var (
 // Limits bounds QUIC protocol and application resources for one Server or
 // Gateway. MaxIncomingStreams keeps quic-go semantics: zero selects its
 // default and a negative value disables peer-initiated bidirectional streams.
-// Every other field must be positive.
+// Other limits must be positive unless documented otherwise.
 type Limits struct {
+	// MessageUniStreams enables the testnet directional transport. Listeners accept
+	// one-way messages, while dialers grant no peer-initiated stream credit.
+	MessageUniStreams bool
+	// ExternalDialBackoff gives responsibility for retry cooldowns to the
+	// caller. Gateway still reports handshake failures and inbound handshakes.
+	ExternalDialBackoff bool
+	// Egress limits apply to sends over authenticated connections in both directions.
+	// Zero fields select the reference limits.
+	Egress EgressLimits
+	// Inflight bounds payload plus 16 KiB per dispatched inbound handler.
+	// Zero fields select 1 GiB for ordinary peers and 4 GiB for reserved peers.
+	Inflight InflightLimits
 	// MaxObjectSize is the default whole-stream cap. Client.Query may override
 	// it for that response stream with a positive maxAnswer.
 	MaxObjectSize                             int64
@@ -59,18 +74,28 @@ type Limits struct {
 	MaxConcurrentIncomingStreamsPerConnection int
 	MaxBufferedIncomingBytes                  int64
 	MaxBufferedIncomingBytesPerConnection     int64
+	// ReservedIncomingBytes partitions MaxBufferedIncomingBytes into ordinary
+	// and reserved peer budgets. A ReceiveClassifier selects the peer class
+	// before reading each stream or query answer. Both pools must fit a maximum
+	// object; neither class can borrow the other's capacity. Zero preserves the
+	// default admission policy, including outbound receive behavior.
+	ReservedIncomingBytes int64
 	// GuaranteedStreamsPerConnection is how many concurrent inbound streams a
 	// connection may serve without consuming a slot from the receiver-wide
 	// pool. Zero selects the default.
 	GuaranteedStreamsPerConnection int
-	// StreamReadTimeout is an IDLE bound, refreshed whenever the stream makes
-	// progress: "this peer went quiet", not "this object took too long". An
-	// absolute budget would be an implicit minimum bandwidth. The reference node
-	// puts no timeout on inbound streams at all, so this is still a hardening.
+	// StreamReadTimeout is an idle bound, refreshed when the stream makes
+	// progress, independently of the pending object's absolute deadline.
 	StreamReadTimeout time.Duration
-	// StreamTotalTimeout optionally caps the whole stream regardless of progress.
-	// Zero, the default, means no ceiling, matching C++.
+	// StreamTotalTimeout overrides the pending object deadline. Zero chooses
+	// 10 seconds for ordinary inbound peers and 300 seconds for reserved peers
+	// or outbound paths. Locally opened queries and messages with a context deadline use
+	// the caller's deadline. A positive value also caps an answer write.
 	StreamTotalTimeout time.Duration
+	// OrdinaryInactivityTimeout closes an ordinary incoming connection that
+	// has no application work for this interval. QUIC keepalives do not count.
+	// Zero disables this check; DefaultLimits uses 120 seconds.
+	OrdinaryInactivityTimeout time.Duration
 	// MaxConnections and MaxConnectionsPerIP bound accepted inbound
 	// connections. Locally initiated connections remain bounded by MaxPeerPaths.
 	MaxConnections                       int
@@ -80,7 +105,13 @@ type Limits struct {
 	GlobalNewConnectionRateLimitCapacity int
 	GlobalNewConnectionRateLimitPeriod   time.Duration
 	MaxConnectionRateLimiterEntries      int
-	MaxPeerPaths                         int
+	// DiscouragedIPInterval spaces accepted inbound handshakes from an address
+	// whose authenticated connection was shed. Zero selects five seconds.
+	DiscouragedIPInterval time.Duration
+	// ForbiddenIPCooldown is the duration of that throttle after a reserved-only
+	// refusal. Zero selects five minutes.
+	ForbiddenIPCooldown time.Duration
+	MaxPeerPaths        int
 	// OutboundPathReserve bounds inbound peer paths to
 	// MaxPeerPaths-OutboundPathReserve, keeping the remainder available for
 	// locally initiated paths regardless of inbound pressure.
@@ -125,11 +156,13 @@ func DefaultLimits() Limits {
 		MaxBufferedIncomingBytes:                  defaultMaxBufferedIncomingBytes,
 		MaxBufferedIncomingBytesPerConnection:     defaultMaxBufferedIncomingBytesPerConnection,
 		GuaranteedStreamsPerConnection:            defaultGuaranteedStreamsPerConnection,
+		OrdinaryInactivityTimeout:                 defaultOrdinaryInactivityTimeout,
 		StreamReadTimeout:                         defaultStreamReadTimeout,
-		StreamTotalTimeout:                        defaultStreamTotalTimeout,
 		MaxConnections:                            DefaultMaxConnections,
 		MaxConnectionsPerIP:                       DefaultMaxConnectionsPerIP,
 		NewConnectionRateLimitCapacity:            defaultNewConnectionRateLimitCapacity,
+		DiscouragedIPInterval:                     defaultDiscouragedIPInterval,
+		ForbiddenIPCooldown:                       defaultForbiddenIPCooldown,
 		NewConnectionRateLimitPeriod:              defaultNewConnectionRateLimitPeriod,
 		GlobalNewConnectionRateLimitCapacity:      defaultGlobalNewConnectionRateLimitCapacity,
 		GlobalNewConnectionRateLimitPeriod:        defaultGlobalNewConnectionRateLimitPeriod,
@@ -174,14 +207,26 @@ func (l Limits) validate() error {
 	if l.MaxObjectSize > l.MaxBufferedIncomingBytesPerConnection {
 		return errors.New("quic: MaxObjectSize exceeds per-connection buffered byte limit")
 	}
+	if err := l.Inflight.validate(); err != nil {
+		return err
+	}
+	if err := l.Egress.validate(); err != nil {
+		return err
+	}
+	if l.ReservedIncomingBytes < 0 {
+		return errors.New("quic: ReservedIncomingBytes cannot be negative")
+	}
+	if l.ReservedIncomingBytes > 0 && (l.ReservedIncomingBytes < l.MaxObjectSize || l.ReservedIncomingBytes > l.MaxBufferedIncomingBytes-l.MaxObjectSize) {
+		return errors.New("quic: ordinary and reserved incoming byte budgets must each fit MaxObjectSize")
+	}
 	if l.StreamReadTimeout <= 0 {
 		return errors.New("quic: StreamReadTimeout must be positive")
 	}
+	if l.OrdinaryInactivityTimeout < 0 {
+		return errors.New("quic: OrdinaryInactivityTimeout cannot be negative")
+	}
 	if l.StreamTotalTimeout < 0 {
 		return errors.New("quic: StreamTotalTimeout cannot be negative")
-	}
-	if l.StreamTotalTimeout > 0 && l.StreamTotalTimeout < l.StreamReadTimeout {
-		return errors.New("quic: StreamTotalTimeout must not be shorter than StreamReadTimeout")
 	}
 	if l.GuaranteedStreamsPerConnection < 0 {
 		return errors.New("quic: GuaranteedStreamsPerConnection cannot be negative")
@@ -194,6 +239,9 @@ func (l Limits) validate() error {
 	}
 	if l.NewConnectionRateLimitCapacity <= 0 {
 		return errors.New("quic: NewConnectionRateLimitCapacity must be positive")
+	}
+	if l.DiscouragedIPInterval < 0 || l.ForbiddenIPCooldown < 0 {
+		return errors.New("quic: discouraged IP durations cannot be negative")
 	}
 	if l.NewConnectionRateLimitPeriod <= 0 {
 		return errors.New("quic: NewConnectionRateLimitPeriod must be positive")

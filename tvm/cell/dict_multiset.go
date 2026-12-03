@@ -334,7 +334,13 @@ func (d *Dictionary) multisetBuild(items []DictBulkKV, pos uint) (*Cell, error) 
 			return nil, fmt.Errorf("cannot delete key %x: %w", items[i].Key[:keyBytes], ErrNoSuchKeyInDict)
 		}
 	}
-	return d.buildFromSorted(items, pos, nil)
+	// Only a whole new dictionary gets a slab. An inserted subtree may be
+	// replaced piecemeal, pinning the entire slab for one surviving cell.
+	var arena *dictBuildArena
+	if pos == 0 && len(items) >= dictBulkMutationArenaMinItems {
+		arena = newDictBuildArena(2*len(items)-1, dictBulkArenaDataBytes(items, d.keySz))
+	}
+	return d.buildFromSorted(items, pos, arena)
 }
 
 // splitBatchAt returns the index of the first entry whose key bit at is set,

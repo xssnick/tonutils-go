@@ -241,6 +241,14 @@ func TestMemberCertificateValidation(t *testing.T) {
 		t.Fatalf("validate certificate: %v", err)
 	}
 
+	// Revalidate the same signed bytes at a later time and with a different slot limit.
+	if err := certificate.Validate(nodeID, now.Add(2*time.Minute), 4); err == nil || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("expired previously verified certificate: %v", err)
+	}
+	if err := certificate.Validate(nodeID, now, 3); err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("previously verified certificate outside current slot limit: %v", err)
+	}
+
 	expectedIssuerID, err := tl.Hash(issuerPublic)
 	if err != nil {
 		t.Fatalf("hash issuer: %v", err)

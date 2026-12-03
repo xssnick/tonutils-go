@@ -5,24 +5,33 @@ import (
 	"math/big"
 )
 
+// Range collects every entry in key order using DefaultDictWalkBudget.
 func (d *Dictionary) Range(rev bool, sgnd bool) ([]DictItem, error) {
+	budget := DefaultDictWalkBudget
+	return d.RangeWithBudget(&budget, rev, sgnd)
+}
+
+// RangeWithBudget collects every entry in key order using the supplied budget.
+func (d *Dictionary) RangeWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) ([]DictItem, error) {
 	if d == nil {
 		return []DictItem{}, nil
 	}
-	items, err := fixedDictRange(d.tracedRoot(), d.keySz, rev, sgnd, dictWalk{})
-	if err != nil {
-		return nil, err
-	}
-	return items, nil
+	return fixedDictRange(d.tracedRoot(), d.keySz, rev, sgnd, dictWalk{}, budget)
 }
 
 // Iterator creates a lazy depth-first iterator. If a lazy or malformed child
 // fails after construction, Next returns false and Err reports that failure.
 func (d *Dictionary) Iterator(rev bool, sgnd bool) (*DictIterator, error) {
+	return d.IteratorWithBudget(nil, rev, sgnd)
+}
+
+// IteratorWithBudget charges each visited node to budget, including visits
+// after Reset. A nil budget selects an unrestricted lazy iterator.
+func (d *Dictionary) IteratorWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) (*DictIterator, error) {
 	if d == nil {
-		return newDictIterator(nil, 0, rev, sgnd, dictWalk{})
+		return newDictIterator(nil, 0, rev, sgnd, dictWalk{}, budget)
 	}
-	return newDictIterator(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace})
+	return newDictIterator(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace}, budget)
 }
 
 // IteratorAt creates a lazy iterator positioned at the nearest key to `key`
@@ -31,7 +40,7 @@ func (d *Dictionary) Iterator(rev bool, sgnd bool) (*DictIterator, error) {
 // Reset rewinds to the full range, not to the seek position.
 func (d *Dictionary) IteratorAt(key *Cell, rev bool, sgnd bool, allowEq bool) (*DictIterator, error) {
 	if d == nil {
-		return newDictIterator(nil, 0, rev, sgnd, dictWalk{})
+		return newDictIterator(nil, 0, rev, sgnd, dictWalk{}, nil)
 	}
 	return newDictIteratorAt(d.root, d.keySz, key, rev, sgnd, allowEq, dictWalk{trace: d.trace})
 }
@@ -232,7 +241,7 @@ func (d *Dictionary) CheckForEach(fn DictForeachFunc, invertFirst bool, shuffle 
 		}
 		return true, nil
 	}
-	items, err := fixedDictRange(d.tracedRoot(), d.keySz, false, invertFirst, dictWalk{})
+	items, err := d.Range(false, invertFirst)
 	if err != nil {
 		return false, err
 	}

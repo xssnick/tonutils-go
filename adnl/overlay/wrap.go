@@ -6,7 +6,10 @@ import (
 
 func UnwrapMessage(data tl.Serializable) (tl.Serializable, []byte) {
 	if arr, ok := data.([]tl.Serializable); ok && len(arr) > 1 {
-		if q, isQuery := arr[0].(Message); isQuery {
+		switch q := arr[0].(type) {
+		case Message:
+			return arr[1], q.Overlay
+		case MessageWithExtra:
 			return arr[1], q.Overlay
 		}
 	}
@@ -15,7 +18,10 @@ func UnwrapMessage(data tl.Serializable) (tl.Serializable, []byte) {
 
 func UnwrapQuery(data tl.Serializable) (tl.Serializable, []byte) {
 	if arr, ok := data.([]tl.Serializable); ok && len(arr) > 1 {
-		if q, isQuery := arr[0].(Query); isQuery {
+		switch q := arr[0].(type) {
+		case Query:
+			return arr[1], q.Overlay
+		case QueryWithExtra:
 			return arr[1], q.Overlay
 		}
 	}

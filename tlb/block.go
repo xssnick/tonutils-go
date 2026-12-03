@@ -87,8 +87,14 @@ type Block struct {
 	Extra       *BlockExtra `tlb:"^"`
 }
 
-// ListTransactions returns all transactions stored in this block.
+// ListTransactions returns all transactions in the block using cell.DefaultDictWalkBudget.
 func (b *Block) ListTransactions() ([]*Transaction, error) {
+	budget := cell.DefaultDictWalkBudget
+	return b.ListTransactionsWithBudget(&budget)
+}
+
+// ListTransactionsWithBudget shares the visit budget across account blocks and their transaction dictionaries.
+func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Transaction, error) {
 	if b == nil {
 		return nil, fmt.Errorf("block is nil")
 	}
@@ -114,7 +120,7 @@ func (b *Block) ListTransactions() ([]*Transaction, error) {
 		return nil, fmt.Errorf("failed to load shard account blocks root: %w", err)
 	}
 
-	accountList, err := root.AsDict(256).LoadAll()
+	accountList, err := root.AsDict(256).LoadAllWithBudget(budget)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load account blocks: %w", err)
 	}
@@ -135,7 +141,7 @@ func (b *Block) ListTransactions() ([]*Transaction, error) {
 		}
 
 		txRoot := accountBlock.Transactions.AsCell()
-		txKVList, err := txRoot.AsDict(64).LoadAll()
+		txKVList, err := txRoot.AsDict(64).LoadAllWithBudget(budget)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load account transactions: %w", err)
 		}

@@ -12,10 +12,7 @@ import (
 // value to always finalize sequentially.
 var ParallelBOCMinCells = 16384
 
-const (
-	bocFinalizeWaveMinParallel = 1024
-	bocFinalizeChunkSize       = 1024
-)
+const bocFinalizeMinCellsPerWorker = 128
 
 func finalizeParsedCells(cells []Cell, rootsIndex []uint32, stored []storedHashesDepths, options BOCParseOptions) ([]*Cell, []Cell, error) {
 	prewireParsedExtraHashes(cells)
@@ -111,13 +108,13 @@ func (c *Cell) extraHashSlots() int {
 	return c.getLevelMask().getHashIndex()
 }
 
-func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCParseOptions) error {
+func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCParseOptions, buf *cellHashBuf) error {
 	if options.TrustedHashes && storedMeta != nil {
 		if err := applyTrustedStoredHashesDepths(c, *storedMeta); err != nil {
 			return err
 		}
 	} else {
-		if err := c.calculateHashes(); err != nil {
+		if err := c.calculateHashesWith(buf); err != nil {
 			return err
 		}
 		if storedMeta != nil {
@@ -130,6 +127,7 @@ func finalizeParsedCell(c *Cell, storedMeta *storedHashesDepths, options BOCPars
 }
 
 func finalizeCellsSequential(cells []Cell, stored []storedHashesDepths, options BOCParseOptions) error {
+	var buf cellHashBuf
 	storedIdx := len(stored) - 1
 	for idx := len(cells) - 1; idx >= 0; idx-- {
 		var storedMeta *storedHashesDepths
@@ -137,7 +135,7 @@ func finalizeCellsSequential(cells []Cell, stored []storedHashesDepths, options 
 			storedMeta = &stored[storedIdx]
 			storedIdx--
 		}
-		if err := finalizeParsedCell(&cells[idx], storedMeta, options); err != nil {
+		if err := finalizeParsedCell(&cells[idx], storedMeta, options, &buf); err != nil {
 			return fmt.Errorf("invalid cell #%d: %w", idx, err)
 		}
 	}
@@ -174,8 +172,8 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 
 	return runCellWavesParallel(len(cells), int(maxHeight), runtime.GOMAXPROCS(0),
 		func(i int) uint16 { return cells[i].depth0 },
-		func(idx int) error {
-			if err := finalizeParsedCell(&cells[idx], storedMetaFor(stored, idx), options); err != nil {
+		func(idx int, buf *cellHashBuf) error {
+			if err := finalizeParsedCell(&cells[idx], storedMetaFor(stored, idx), options, buf); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", idx, err)
 			}
 			return nil
@@ -185,14 +183,17 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 // runCellWavesParallel runs fn for every index in [0, n) wave by wave in
 // increasing height order: indexes of the same height run concurrently while
 // all lower waves are guaranteed to be finished. heightAt is fully consumed
-// before the first fn call.
-func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16, fn func(idx int) error) error {
+// before the first fn call. Every worker passes fn its own hash preimage
+// scratch, reused across the cells it processes.
+func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16, fn func(idx int, buf *cellHashBuf) error) error {
 	// counting sort of cell indexes into height waves
 	waveEnds := make([]uint32, maxHeight+2)
 	for i := 0; i < n; i++ {
 		waveEnds[int(heightAt(i))+1]++
 	}
+	var widest int
 	for h := 1; h < len(waveEnds); h++ {
+		widest = max(widest, int(waveEnds[h]))
 		waveEnds[h] += waveEnds[h-1]
 	}
 	order := make([]uint32, n)
@@ -203,56 +204,74 @@ func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16
 		fill[h]++
 	}
 
+	workers = min(workers, widest/bocFinalizeMinCellsPerWorker)
+	if workers < 2 {
+		var buf cellHashBuf
+		for _, idx := range order {
+			if err := fn(int(idx), &buf); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	// Each worker keeps its hash buffer across heights. Finish a whole wave
+	// before starting any of its parents, even when the first error races
+	// another worker. The caller processes one batch itself.
+	bufs := make([]cellHashBuf, workers)
 	var failed atomic.Bool
-	var errOnce sync.Once
 	var firstErr error
+	process := func(batch []uint32, buf *cellHashBuf) {
+		for _, idx := range batch {
+			if failed.Load() {
+				return
+			}
+			if err := fn(int(idx), buf); err != nil {
+				if failed.CompareAndSwap(false, true) {
+					firstErr = err
+				}
+				return
+			}
+		}
+	}
+
+	batches := make(chan []uint32, workers-1)
+	var waveDone, workersDone sync.WaitGroup
+	workersDone.Add(workers - 1)
+	for i := 1; i < workers; i++ {
+		go func() {
+			defer workersDone.Done()
+			for batch := range batches {
+				process(batch, &bufs[i])
+				waveDone.Done()
+			}
+		}()
+	}
+	defer func() {
+		close(batches)
+		workersDone.Wait()
+	}()
 
 	for h := 0; h <= maxHeight; h++ {
 		wave := order[waveEnds[h]:waveEnds[h+1]]
-		if len(wave) < bocFinalizeWaveMinParallel {
-			for _, ci := range wave {
-				if err := fn(int(ci)); err != nil {
+		chunks := min(workers, len(wave)/bocFinalizeMinCellsPerWorker)
+		if chunks < 2 {
+			for _, idx := range wave {
+				if err := fn(int(idx), &bufs[0]); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 
-		chunks := (len(wave) + bocFinalizeChunkSize - 1) / bocFinalizeChunkSize
-		waveWorkers := workers
-		if waveWorkers > chunks {
-			waveWorkers = chunks
+		waveDone.Add(chunks - 1)
+		for ; chunks > 1; chunks-- {
+			size := len(wave) / chunks
+			batches <- wave[:size]
+			wave = wave[size:]
 		}
-
-		var cursor atomic.Int64
-		var wg sync.WaitGroup
-		wg.Add(waveWorkers)
-		for w := 0; w < waveWorkers; w++ {
-			go func() {
-				defer wg.Done()
-				for !failed.Load() {
-					ck := int(cursor.Add(1) - 1)
-					if ck >= chunks {
-						return
-					}
-					lo := ck * bocFinalizeChunkSize
-					hi := lo + bocFinalizeChunkSize
-					if hi > len(wave) {
-						hi = len(wave)
-					}
-					for _, ci := range wave[lo:hi] {
-						if err := fn(int(ci)); err != nil {
-							errOnce.Do(func() {
-								firstErr = err
-							})
-							failed.Store(true)
-							return
-						}
-					}
-				}
-			}()
-		}
-		wg.Wait()
+		process(wave, &bufs[0])
+		waveDone.Wait()
 		if failed.Load() {
 			return firstErr
 		}

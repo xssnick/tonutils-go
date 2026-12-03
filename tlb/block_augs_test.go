@@ -87,7 +87,7 @@ func boundedAugmentationView(src *cell.Slice) (cell.Slice, error) {
 	return view, nil
 }
 
-func loadMainnetBlock(t *testing.T) *Block {
+func loadMainnetBlock(t testing.TB) *Block {
 	t.Helper()
 
 	c, err := cell.FromBOC(mainnetBlockBOC)
@@ -221,6 +221,21 @@ func TestAugOutMsgDescrRebuildFromMainnetBlock(t *testing.T) {
 	}
 	rebuildAugDictAndCompare(t, "OutMsgDescr", original.AugmentedDictionary, rebuilt.AugmentedDictionary,
 		AugOutMsgDescr{GlobalVersion: legacyMsgDescrGlobalVersion})
+}
+
+func BenchmarkShardAccountBlocksValidateAll(b *testing.B) {
+	block := loadMainnetBlock(b)
+	var dict ShardAccountBlocksAugDict
+	if err := LoadFromCell(&dict, block.Extra.ShardAccountBlocks.MustBeginParse()); err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		if !dict.ValidateAll() {
+			b.Fatal("invalid ShardAccountBlocks")
+		}
+	}
 }
 
 func TestAugShardAccountBlocksRebuildFromMainnetBlock(t *testing.T) {

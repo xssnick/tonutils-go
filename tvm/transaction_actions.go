@@ -31,6 +31,7 @@ type transactionSendActionResult struct {
 	msgCell         *cell.Cell
 	msg             *tlb.Message
 	usage           transactionUsage
+	scanned         transactionUsage
 	debit           *transactionCurrencyBalance
 	totalFwdFees    *big.Int
 	totalActionFees *big.Int
@@ -58,6 +59,7 @@ type transactionChangeLibraryActionResult struct {
 }
 
 type transactionActionEntry struct {
+	node   *cell.Cell // v18 defers typed validation to action execution
 	action any
 	// nonCanonical marks an action that passed scheme validation but carries a
 	// non-canonical VarUInteger encoding, which the reference rejects with
@@ -161,7 +163,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 
 	actions := loadedActions.actions
 	outMsgs := make([]OutMessage, 0, len(actions))
-	totalUsage := transactionUsage{}
+	var totalUsage, allSendUsage transactionUsage
 	totalFwdFees := bigint.FromInt64(0)
 	totalActionFees := bigint.FromInt64(0)
 	actionFine := bigint.FromInt64(0)
@@ -263,13 +265,26 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 			continue
 		}
 		lastProcessedActionIdx = i
+		if action.node != nil {
+			var list tlb.OutList
+			if err := transactionParseCellExact(&list, action.node); err == nil {
+				action.action = list.Out
+				if reserve, ok := list.Out.(tlb.ActionReserveCurrency); ok && transactionExtraDictAbsent(reserve.Currency.ExtraCurrencies) {
+					action.nonCanonical = !transactionReserveCurrencyCanonical(action.node)
+				}
+			} else if mode, send := transactionMalformedSendMode(action.node); send {
+				// SENDMSG exposes its skip/bounce mode even if its reference is missing.
+				action.action = tlb.ActionSendMsg{Mode: mode}
+			}
+		}
 		switch act := action.action.(type) {
 		case tlb.ActionSendMsg:
-			sendRes, err := transactionProcessSendAction(acc, act, startLT+1+uint64(len(outMsgs)), now, cfg, globalVersion, remainingBalance, msgBalanceRemaining, gasFees, actionFine)
+			sendRes, err := transactionProcessSendAction(allSendUsage, acc, act, startLT+1+uint64(len(outMsgs)), now, cfg, globalVersion, remainingBalance, msgBalanceRemaining, gasFees, actionFine)
 			if err != nil {
 				return nil, err
 			}
-			if globalVersion >= 15 && !sendRes.skipped && !sendRes.ignored && sendRes.resultCode == 0 {
+			allSendUsage = transactionAddUsage(allSendUsage, sendRes.scanned)
+			if globalVersion >= 15 && globalVersion < 18 && !sendRes.skipped && !sendRes.ignored && sendRes.resultCode == 0 {
 				limits := transactionGetSizeLimits(cfg)
 				projectedUsage := transactionAddUsage(totalUsage, sendRes.usage)
 				if projectedUsage.bits > limits.maxTotalMsgBits || projectedUsage.cells > limits.maxTotalMsgCells {
@@ -368,7 +383,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 			}
 			specActions++
 		default:
-			failAction(34, i, false, false, false)
+			failAction(34, i, false, false, globalVersion >= 18)
 			if err != nil {
 				return nil, err
 			}
@@ -515,6 +530,16 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 	actionIdx := 0
 	for i := nodesNum - 1; i >= 0; i-- {
 		node := nodes[i]
+		if globalVersion >= 18 {
+			if node.BitsSize() < 32 {
+				out.resultCode = 34
+				out.resultArg = transactionActionResultArg(actionIdx)
+				return out, nil
+			}
+			actions[actionIdx].node = node
+			actionIdx++
+			continue
+		}
 		var list tlb.OutList
 		if err := transactionParseCellExact(&list, node); err != nil {
 			mode, isSend := transactionMalformedSendMode(node)
@@ -624,7 +649,7 @@ func transactionOutboundActionMessageStructureValid(msgCell *cell.Cell, historic
 	if err := transactionValidateActionMessageBudget(msgCell, &msg, historicalActionLibraryValidation); err != nil {
 		return false
 	}
-	if _, err := transactionValidateRelaxedActionMessageCurrencies(msgCell); err != nil {
+	if _, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true); err != nil {
 		return false
 	}
 	switch msg.MsgType {
@@ -675,7 +700,7 @@ func transactionMalformedSendMode(node *cell.Cell) (uint8, bool) {
 	return uint8(mode), true
 }
 
-func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.ActionSendMsg, createdLT uint64, now uint32, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, error) {
+func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRuntimeAccount, act tlb.ActionSendMsg, createdLT uint64, now uint32, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, error) {
 	out := &transactionSendActionResult{
 		debit:           transactionZeroCurrencyBalance(),
 		totalFwdFees:    bigint.FromInt64(0),
@@ -698,7 +723,7 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		return out, nil
 	}
 
-	msgValidation, err := transactionValidateRelaxedActionMessageCurrencies(act.Msg)
+	msgValidation, err := transactionValidateRelaxedActionMessageCurrencies(act.Msg, globalVersion < 18)
 	if err != nil {
 		if errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			return transactionSendPrepassInvalid(out, mode, globalVersion), nil
@@ -706,7 +731,7 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		out.resultCode = 34
 		return out, nil
 	}
-	if !msgValidation.valueCanonical || (globalVersion < 8 && (!msgValidation.extraFlagsCanonical || !msgValidation.fwdFeeCanonical)) {
+	if (!msgValidation.valueCanonical && globalVersion < 18) || (globalVersion < 8 && (!msgValidation.extraFlagsCanonical || !msgValidation.fwdFeeCanonical)) {
 		out.resultCode = 34
 		return out, nil
 	}
@@ -715,7 +740,11 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 	if err := transactionParseCell(&suggestedMsg, act.Msg); err != nil {
 		return transactionSendPrepassInvalid(out, mode, globalVersion), nil
 	}
-	if err = transactionValidateMessageStateInitLibs(&suggestedMsg); err != nil {
+	if globalVersion >= 18 {
+		if init := transactionMessageStateInit(&suggestedMsg); init != nil && init.Lib != nil && init.Lib.AsCell() != nil {
+			return transactionSendResultCode(out, mode, 34, globalVersion), nil
+		}
+	} else if err = transactionValidateMessageStateInitLibs(&suggestedMsg); err != nil {
 		return transactionSendPrepassInvalidV13(out, mode, globalVersion), nil
 	}
 	var normalizedInternalDst *address.Address
@@ -768,7 +797,15 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		}
 	}
 
-	normalized, err := transactionPrepareNormalizedOutboundMessage(act.Msg, &suggestedMsg, layout, normalizedInternalDst, sourceAddr, createdLT, now, cfg)
+	var normalized transactionNormalizedOutboundMessage
+	var scan *transactionMessageScan
+	if globalVersion >= 18 {
+		normalized.msg, err = transactionNormalizeParsedOutboundMessageFields(&suggestedMsg, normalizedInternalDst, sourceAddr, createdLT, now, cfg)
+		normalized.layout = layout
+		scan = new(transactionMessageScan)
+	} else {
+		normalized, err = transactionPrepareNormalizedOutboundMessage(act.Msg, &suggestedMsg, layout, normalizedInternalDst, sourceAddr, createdLT, now, cfg)
+	}
 	if err != nil {
 		if errors.Is(err, errTransactionInvalidDestination) {
 			return transactionSendInvalidDestination(out, mode, globalVersion), nil
@@ -789,11 +826,18 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		currentLayout := layout
 		for {
 			stats := normalized.stats
-			stats.usage, err = transactionOutboundExternalMessageFeeUsage(extMsg, currentLayout)
+			var fine *big.Int
+			var sizeCode int32
+			if scan != nil {
+				stats, fine, sizeCode, err = scan.check(allUsage, cfg, acc, extMsg.DstAddr, remainingBalance.grams, extMsg.StateInit, extMsg.Body, currentLayout)
+				out.scanned = scan.usage
+			} else {
+				stats.usage, err = transactionOutboundExternalMessageFeeUsage(extMsg, currentLayout)
+				sizeCode, fine = transactionCheckOutboundMessageStatsSize(cfg, acc.addr, extMsg.DstAddr, stats, remainingBalance.grams, acc.isSpecial, actionFineEnabled)
+			}
 			if err != nil {
 				return nil, err
 			}
-			sizeCode, fine := transactionCheckOutboundMessageStatsSize(cfg, acc.addr, extMsg.DstAddr, stats, remainingBalance.grams, acc.isSpecial, actionFineEnabled)
 			if sizeCode != 0 {
 				if actionFineEnabled {
 					out.actionFine = fine
@@ -839,13 +883,9 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 			if globalVersion >= 15 && !acc.isSpecial {
 				out.failActionFine = transactionComputeActionFineForUsage(cfg, acc.addr, extMsg.DstAddr, stats.usage, remainingBalance.grams)
 			}
-			packedStats, err := transactionMessageStats(packed)
-			if err != nil {
-				return nil, err
-			}
 			out.msgCell = packed
 			out.msg = &msg
-			out.usage = packedStats.totalUsage
+			out.usage = transactionAddUsage(stats.usage, transactionUsage{cells: 1, bits: uint64(packed.BitsSize())})
 			out.debit.grams = fwdFee
 			out.totalFwdFees = fwdFee
 			out.totalActionFees = fwdFee
@@ -858,11 +898,28 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		}
 		extraFlags := suggestedExtraFlags
 
-		req, err := transactionCurrencyFromOwnedParts(bigint.Set(intMsg.Amount.NanoRef()), intMsg.ExtraCurrencies)
-		if err != nil {
-			return transactionSendResultCode(out, mode, 37, globalVersion), nil
+		var req *transactionCurrencyBalance
+		if globalVersion >= 18 {
+			if !msgValidation.valueCanonical {
+				return transactionSendResultCode(out, mode, 34, globalVersion), nil
+			}
+			extra, err := transactionNormalizeSendCurrencies(&intMsg, transactionGetSizeLimits(cfg).maxMsgExtraCurrencies)
+			if err != nil {
+				return transactionSendResultCode(out, mode, 44, globalVersion), nil
+			}
+			req = &transactionCurrencyBalance{grams: bigint.Set(intMsg.Amount.NanoRef()), extra: extra}
+			// CurrencyCollection.validate_csr spends one operation per typed
+			// dictionary node. A binary trie of n entries has 2*n-1 nodes.
+			if !acc.isSpecial && mode&0x81 == 0 && len(extra) > 512 {
+				return transactionSendResultCode(out, mode, 37, globalVersion), nil
+			}
+		} else {
+			req, err = transactionCurrencyFromOwnedParts(bigint.Set(intMsg.Amount.NanoRef()), intMsg.ExtraCurrencies)
+			if err != nil {
+				return transactionSendResultCode(out, mode, 37, globalVersion), nil
+			}
 		}
-		if globalVersion >= 10 {
+		if globalVersion >= 10 && globalVersion < 18 {
 			req.removeZeroExtra()
 			if transactionExtraCount(req.extra) > transactionGetSizeLimits(cfg).maxMsgExtraCurrencies {
 				return transactionSendResultCode(out, mode, 44, globalVersion), nil
@@ -879,7 +936,7 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 		layoutForFees := normalized.layout
 		for attempt := 0; attempt < 3; attempt++ {
 			prepared, usedLayout, err := transactionPrepareInternalSendAction(
-				out, acc, &intMsg, layoutForFees, normalized.stats.merkleDepth, sendMode, extraFlags, cfg,
+				scan, allUsage, out, acc, &intMsg, layoutForFees, normalized.stats.merkleDepth, sendMode, extraFlags, cfg,
 				globalVersion, remainingBalance, msgBalanceRemaining, baseReq, gasFees, currentActionFine,
 			)
 			if err != nil {
@@ -901,7 +958,7 @@ func transactionProcessSendAction(acc *transactionRuntimeAccount, act tlb.Action
 	}
 }
 
-func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell) (transactionRelaxedActionMessageValidation, error) {
+func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validateExtra bool) (transactionRelaxedActionMessageValidation, error) {
 	out := transactionRelaxedActionMessageValidation{
 		valueCanonical:      true,
 		extraFlagsCanonical: true,
@@ -916,6 +973,9 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell) (transac
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 	}
 	sl := &parsed
+	if !validateExtra && sl.IsSpecial() {
+		return out, fmt.Errorf("%w: special message root", errTransactionInvalidRelaxedActionMessage)
+	}
 
 	isExternal, err := sl.LoadBoolBit()
 	if err != nil {
@@ -935,7 +995,7 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell) (transac
 		if err = validateBuiltMessageAddress(sl, builtAddressExt, builtAddressStructural); err != nil {
 			return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 		}
-		layout, err := transactionValidateRelaxedActionMessageTail(sl)
+		layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra)
 		if err != nil {
 			return out, err
 		}
@@ -958,11 +1018,23 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell) (transac
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 	}
-	extraCanonical, err := transactionValidateCanonicalExtraCurrencyCollection(sl)
-	if err != nil {
-		return out, err
+	if validateExtra {
+		extraCanonical, err := transactionValidateCanonicalExtraCurrencyCollection(sl)
+		if err != nil {
+			return out, err
+		}
+		out.valueCanonical = out.valueCanonical && extraCanonical
+	} else {
+		other, err := sl.LoadBoolBit()
+		if err != nil {
+			return out, fmt.Errorf("%w: extra currency reference: %v", errTransactionInvalidRelaxedActionMessage, err)
+		}
+		if other {
+			if _, err = sl.LoadRefCell(); err != nil {
+				return out, fmt.Errorf("%w: extra currency reference: %v", errTransactionInvalidRelaxedActionMessage, err)
+			}
+		}
 	}
-	out.valueCanonical = out.valueCanonical && extraCanonical
 	out.extraFlagsCanonical, err = transactionLoadRelaxedVarUIntCanonical(sl, 16, false)
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
@@ -971,7 +1043,7 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell) (transac
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 	}
-	layout, err := transactionValidateRelaxedActionMessageTail(sl)
+	layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra)
 	if err != nil {
 		return out, err
 	}
@@ -1046,7 +1118,7 @@ func transactionLoadRelaxedVarUIntCanonical(sl *cell.Slice, size uint, positive 
 	return true, nil
 }
 
-func transactionValidateRelaxedActionMessageTail(sl *cell.Slice) (transactionOutboundLayout, error) {
+func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool) (transactionOutboundLayout, error) {
 	var layout transactionOutboundLayout
 	if err := sl.SkipBitsAndRefs(96, 0); err != nil {
 		return layout, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
@@ -1083,8 +1155,15 @@ func transactionValidateRelaxedActionMessageTail(sl *cell.Slice) (transactionOut
 	}
 	layout.bodyInRef = bodyInRef
 	if bodyInRef {
-		if _, err = sl.LoadRefCell(); err != nil {
+		ref, err := sl.LoadRefCell()
+		if err != nil {
 			return layout, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
+		}
+		if lite {
+			var body cell.Slice
+			if err := ref.BeginParseInto(&body); err != nil || body.IsSpecial() {
+				return layout, fmt.Errorf("%w: invalid referenced body", errTransactionInvalidRelaxedActionMessage)
+			}
 		}
 		if sl.BitsLeft() != 0 || sl.RefsNum() != 0 {
 			return layout, fmt.Errorf("%w: trailing data after body reference", errTransactionInvalidRelaxedActionMessage)
@@ -1093,7 +1172,7 @@ func transactionValidateRelaxedActionMessageTail(sl *cell.Slice) (transactionOut
 	return layout, nil
 }
 
-func transactionPrepareInternalSendAction(out *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
+func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage transactionUsage, out *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
 	res := &transactionSendActionResult{
 		debit:           transactionZeroCurrencyBalance(),
 		totalFwdFees:    bigint.FromInt64(0),
@@ -1103,20 +1182,44 @@ func transactionPrepareInternalSendAction(out *transactionSendActionResult, acc 
 		bounceOnFail:    out.bounceOnFail,
 	}
 
-	feeUsage, err := transactionOutboundInternalMessageFeeUsage(cfg, intMsg, layout)
-	if err != nil {
-		return nil, layout, err
-	}
+	var feeUsage transactionUsage
+	var err error
 	actionFine := bigint.FromInt64(0)
 	maxFineCells := transactionGetSizeLimits(cfg).maxMsgCells
 	fineLimitedByFunds := false
-	if globalVersion >= 4 && !acc.isSpecial {
-		actionFine, maxFineCells, fineLimitedByFunds = transactionComputeSendActionFineForUsage(cfg, acc.addr, intMsg.DstAddr, feeUsage, remainingBalance.grams, msgBalanceRemaining.grams, baseReq.grams, gasFees, currentActionFine, sendMode)
+	if scan != nil {
+		funds := remainingBalance.grams
+		if !acc.isSpecial {
+			funds, _ = transactionSendActionFineFunds(funds, msgBalanceRemaining.grams, baseReq.grams, gasFees, currentActionFine, sendMode)
+		}
+		stats, fine, code, err := scan.check(allUsage, cfg, acc, intMsg.DstAddr, funds, intMsg.StateInit, intMsg.Body, layout)
+		if err != nil {
+			return nil, layout, err
+		}
+		res.scanned = scan.usage
+		feeUsage = stats.usage
+		actionFine = fine
+		if code != 0 {
+			res.actionFine = fine
+			return transactionSendResultCode(res, sendMode, code, globalVersion), layout, nil
+		}
+	} else {
+		feeUsage, err = transactionOutboundInternalMessageFeeUsage(cfg, intMsg, layout)
+		if err != nil {
+			return nil, layout, err
+		}
+		if globalVersion >= 4 && !acc.isSpecial {
+			actionFine, maxFineCells, fineLimitedByFunds = transactionComputeSendActionFineForUsage(cfg, acc.addr, intMsg.DstAddr, feeUsage, remainingBalance.grams, msgBalanceRemaining.grams, baseReq.grams, gasFees, currentActionFine, sendMode)
+		}
+		limits := transactionGetSizeLimits(cfg)
+		if feeUsage.bits > limits.maxMsgBits || feeUsage.cells > limits.maxMsgCells || merkleDepth > 2 {
+			res.actionFine = actionFine
+			return transactionSendResultCode(res, sendMode, 40, globalVersion), layout, nil
+		}
 	}
-	limits := transactionGetSizeLimits(cfg)
-	if feeUsage.bits > limits.maxMsgBits || feeUsage.cells > limits.maxMsgCells || merkleDepth > 2 {
+	if scan != nil && len(baseReq.extra) > 512 {
 		res.actionFine = actionFine
-		return transactionSendResultCode(res, sendMode, 40, globalVersion), layout, nil
+		return transactionSendResultCode(res, sendMode, 37, globalVersion), layout, nil
 	}
 	computedFwdFee := transactionComputeForwardFeeForUsage(cfg, acc.addr, intMsg.DstAddr, feeUsage)
 	computedIHRFee := transactionComputeIHRFee(cfg, acc.addr, intMsg.DstAddr, computedFwdFee, intMsg.IHRDisabled)
@@ -1142,7 +1245,7 @@ func transactionPrepareInternalSendAction(out *transactionSendActionResult, acc 
 	req := baseReq.copy()
 	mode := sendMode
 	clearMsgBalance := false
-	extraRewritten := globalVersion >= 10
+	extraRewritten := globalVersion >= 10 && globalVersion < 18
 	if mode&128 != 0 {
 		if globalVersion >= 10 {
 			req.grams = bigint.Set(remainingBalance.grams)
@@ -1235,6 +1338,14 @@ func transactionPrepareInternalSendAction(out *transactionSendActionResult, acc 
 		return nil, layout, fmt.Errorf("failed to serialize outbound internal message: %w", err)
 	}
 
+	// Strong validation of the packed Message charges its root and each
+	// typed reference. At 512 currencies the trie alone spends 1023 of
+	// the 1024 operations; any referenced StateInit or body goes over.
+	if scan != nil && len(req.extra) == 512 && (layout.stateInitInRef || layout.bodyInRef) {
+		res.resultCode = 34
+		res.actionFine = actionFine
+		return res, layout, nil
+	}
 	res.msgCell = msgCell
 	res.msg = &tlb.Message{MsgType: tlb.MsgTypeInternal, Msg: &outMsg}
 	// The reference computes the message size stat from the original relaxed
@@ -1243,9 +1354,13 @@ func transactionPrepareInternalSendAction(out *transactionSendActionResult, acc 
 	// currencies rather than the merged set.
 	usageMsg := outMsg
 	usageMsg.ExtraCurrencies = intMsg.ExtraCurrencies
-	res.usage, err = transactionOutboundInternalMessageActionUsage(cfg, &usageMsg, msgCell, layout)
-	if err != nil {
-		return nil, layout, err
+	if scan != nil {
+		res.usage = transactionAddUsage(feeUsage, transactionUsage{cells: 1, bits: uint64(msgCell.BitsSize())})
+	} else {
+		res.usage, err = transactionOutboundInternalMessageActionUsage(cfg, &usageMsg, msgCell, layout)
+		if err != nil {
+			return nil, layout, err
+		}
 	}
 	res.debit = debit
 	res.totalFwdFees = totalFees
@@ -1320,7 +1435,7 @@ func transactionSendPrepassInvalid(out *transactionSendActionResult, mode uint8,
 		return out
 	}
 	out.resultCode = 34
-	out.invalid = true
+	out.invalid = globalVersion < 18
 	return out
 }
 
@@ -1349,12 +1464,12 @@ func transactionProcessReserveAction(act tlb.ActionReserveCurrency, nonCanonical
 		return out, nil
 	}
 
-	reserve, err := transactionCurrencyFromCollection(act.Currency)
-	if err != nil {
+	if globalVersion >= 10 && !transactionExtraDictAbsent(act.Currency.ExtraCurrencies) {
 		out.resultCode = 34
 		return out, nil
 	}
-	if globalVersion >= 10 && act.Currency.ExtraCurrencies != nil && !act.Currency.ExtraCurrencies.IsEmpty() {
+	reserve, err := transactionCurrencyFromCollection(act.Currency)
+	if err != nil {
 		out.resultCode = 34
 		return out, nil
 	}

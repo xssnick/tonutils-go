@@ -27,6 +27,9 @@ func TestDefaultLimitsAreValid(t *testing.T) {
 	if limits.OutboundPathReserve != DefaultOutboundPathReserve {
 		t.Fatalf("OutboundPathReserve = %d, want %d", limits.OutboundPathReserve, DefaultOutboundPathReserve)
 	}
+	if limits.ReservedIncomingBytes != 0 {
+		t.Fatal("default limits changed the released receive admission policy")
+	}
 	// The per-connection cap is the gate that actually backpressures a peer, so
 	// it is what must stay below the advertised QUIC credit. The receiver-wide
 	// number is a burst pool layered on top of the per-connection guarantee and
@@ -141,6 +144,18 @@ func TestLimitsRejectInvalidFields(t *testing.T) {
 			},
 		},
 		{
+			name:   "negative reserved incoming bytes",
+			mutate: func(l *Limits) { l.ReservedIncomingBytes = -1 },
+		},
+		{
+			name:   "reserved pool smaller than maximum object",
+			mutate: func(l *Limits) { l.ReservedIncomingBytes = l.MaxObjectSize - 1 },
+		},
+		{
+			name:   "ordinary pool smaller than maximum object",
+			mutate: func(l *Limits) { l.ReservedIncomingBytes = l.MaxBufferedIncomingBytes - l.MaxObjectSize + 1 },
+		},
+		{
 			name:   "stream read timeout",
 			mutate: func(l *Limits) { l.StreamReadTimeout = 0 },
 		},
@@ -186,5 +201,15 @@ func TestLimitsRejectInvalidFields(t *testing.T) {
 				t.Fatal("invalid limits were accepted")
 			}
 		})
+	}
+}
+
+func TestReceivePartitionFitsMaximumObjectInBothPools(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxBufferedIncomingBytes = 2 * limits.MaxObjectSize
+	limits.MaxBufferedIncomingBytesPerConnection = limits.MaxObjectSize
+	limits.ReservedIncomingBytes = limits.MaxObjectSize
+	if err := limits.validate(); err != nil {
+		t.Fatal(err)
 	}
 }

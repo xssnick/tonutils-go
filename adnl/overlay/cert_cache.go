@@ -24,7 +24,7 @@ var (
 // cache key concatenation is unambiguous: issuer and signature have fixed
 // lengths, only toSign varies.
 func verifyCertSignatureCached(issuer ed25519.PublicKey, toSign []byte, signature []byte) bool {
-	if len(issuer) != ed25519.PublicKeySize {
+	if len(issuer) != ed25519.PublicKeySize || len(signature) != ed25519.SignatureSize {
 		return false
 	}
 

@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"encoding/binary"
 	"math/bits"
 )
 
@@ -47,6 +48,43 @@ func loadUnaryLength(loader *Slice) (uint, error) {
 		ln += chunk
 		chunkSize = 64
 	}
+}
+
+// dictDataWord returns the 64 bits of data starting at bit; bits past the end
+// of data read as zero. Callers bound every bit they use by the cell's bit size
+// themselves, since the last data byte may carry bits beyond it. It is kept
+// within the inlining budget, since the lookup walk decodes label headers with
+// it at every node that is not an empty-label fork.
+func dictDataWord(data []byte, bit uint) uint64 {
+	data = data[bit/8:]
+	var word uint64
+	if len(data) >= 8 {
+		word = binary.BigEndian.Uint64(data)
+	} else {
+		for j, b := range data {
+			word |= uint64(b) << (56 - 8*uint(j))
+		}
+	}
+
+	if shift := bit % 8; shift != 0 {
+		word <<= shift
+		if len(data) > 8 {
+			word |= uint64(data[8]) >> (8 - shift)
+		}
+	}
+	return word
+}
+
+// readLabelView has validated the label length against the remaining key.
+func dictLabelMatchesKey(label, key *Slice, size uint) bool {
+	if size > maxDictKeyBits {
+		// Raw byte lookups can supply oversized keys. Only hml_same can encode
+		// a label longer than a cell, so compare its repeated bit directly.
+		prefix := *key
+		prefix.bitEnd = prefix.bitStart + uint16(size)
+		return prefix.CountLeading(label.cell == dictSameOnesCell) == int(size)
+	}
+	return label.bitsEqualAt(key, 0, 0, size)
 }
 
 func loadLabel(sz uint, loader *Slice, key *Builder) (uint, *Builder, error) {

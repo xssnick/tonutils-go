@@ -41,14 +41,16 @@ type LiteServerQuery struct {
 }
 
 func (q *LiteServerQuery) Parse(data []byte) ([]byte, error) {
-	var err error
-	q.Data, data, err = parseBoxedPayload(data, false)
-	return data, err
+	return q.ParseWithContext(data, tl.ParseContext{})
 }
 
 func (q *LiteServerQuery) ParseNoCopy(data []byte) ([]byte, error) {
+	return q.ParseWithContext(data, tl.ParseContext{NoCopy: true})
+}
+
+func (q *LiteServerQuery) ParseWithContext(data []byte, context tl.ParseContext) ([]byte, error) {
 	var err error
-	q.Data, data, err = parseBoxedPayload(data, true)
+	q.Data, data, err = parseBoxedPayload(data, context)
 	return data, err
 }
 
@@ -129,7 +131,7 @@ func serializeBoxedPayload(buf *bytes.Buffer, v tl.Serializable) error {
 	return nil
 }
 
-func parseBoxedPayload(data []byte, noCopy bool) (tl.Serializable, []byte, error) {
+func parseBoxedPayload(data []byte, context tl.ParseContext) (tl.Serializable, []byte, error) {
 	source, rest, err := tl.FromBytesNoCopy(data)
 	if err != nil {
 		return nil, nil, err
@@ -138,11 +140,7 @@ func parseBoxedPayload(data []byte, noCopy bool) (tl.Serializable, []byte, error
 	list := make([]tl.Serializable, 0, 2)
 	for len(source) > 0 {
 		var obj any
-		if noCopy {
-			source, err = tl.ParseNoCopy(&obj, source, true)
-		} else {
-			source, err = tl.Parse(&obj, source, true)
-		}
+		source, err = context.Parse(&obj, source, true)
 		if err != nil {
 			return nil, nil, err
 		}

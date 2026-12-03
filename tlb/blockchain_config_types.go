@@ -48,6 +48,7 @@ const (
 	ConfigParamSizeLimits                  uint32 = 43
 	ConfigParamSuspendedAddressList        uint32 = 44
 	ConfigParamPrecompiledContracts        uint32 = 45
+	ConfigParamValidatorRegistry           uint32 = 46
 )
 
 const (

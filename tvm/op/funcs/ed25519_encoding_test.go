@@ -74,3 +74,30 @@ func TestSignatureCheckCanonicalREncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestRepeatedSignatureCheckChargesGas(t *testing.T) {
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x71}, ed25519.SeedSize))
+	pub := private.Public().(ed25519.PublicKey)
+	msg := make([]byte, 32)
+	sig := ed25519.Sign(private, msg)
+	state := newFuncTestState(t, nil)
+	op := CHKSIGNU()
+	run := func() {
+		t.Helper()
+		pushFuncTestStack(t, state, new(big.Int).SetBytes(msg), cell.BeginCell().MustStoreSlice(sig, 512).ToSlice(), new(big.Int).SetBytes(pub))
+		if err := op.Interpret(state); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := state.Stack.PopBool(); err != nil || !ok {
+			t.Fatalf("signature checked as %t, err %v", ok, err)
+		}
+	}
+	for range vm.SignatureCheckFreeCount {
+		run()
+	}
+	before := state.Gas.Used()
+	run()
+	if state.SignatureCheckCounter != vm.SignatureCheckFreeCount+1 || state.Gas.Used()-before != vm.SignatureCheckGasPrice {
+		t.Fatalf("signature check counter %d gas %d", state.SignatureCheckCounter, state.Gas.Used()-before)
+	}
+}

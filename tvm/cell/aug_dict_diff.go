@@ -237,7 +237,7 @@ const scanDiffFrontierBits = 38
 
 type augDictDiffWalk struct {
 	keySz   uint
-	key     Builder
+	key     dictDiffKey
 	keyCell Cell
 	newAug  Augmentation
 
@@ -303,10 +303,10 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 	}
 
 	depth := w.keySz - remaining
-	if !w.keyMatchesSkippedLabel(&oldLabel, depth, skipOld) || !w.keyMatchesSkippedLabel(&newLabel, depth, skipNew) {
+	if !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
 		return fmt.Errorf("invalid dictionary diff prefix")
 	}
-	w.storeLabel(&oldLabel, depth-skipOld)
+	w.key.storeLabel(&oldLabel, depth-skipOld)
 
 	oldLen := oldNode.labelLen - skipOld
 	newLen := newNode.labelLen - skipNew
@@ -316,7 +316,7 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 	}
 
 	if common < oldLen && common < newLen {
-		w.storeLabel(&newLabel, depth-skipNew)
+		w.key.storeLabel(&newLabel, depth-skipNew)
 		if oldEffective.bitAt(common) == 0 {
 			if err = w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0); err != nil {
 				return err
@@ -379,7 +379,7 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 			return w.parallelSharedFork(oldChildren, oldChildTraces, newChildren, newChildTraces, nextRemaining, depth+common)
 		}
 		for child := range 2 {
-			w.setKeyBit(depth+common, byte(child))
+			w.key.setBit(depth+common, byte(child))
 			if err = w.node(oldChildren[child], oldChildTraces[child], newChildren[child], newChildTraces[child], nextRemaining, 0, 0); err != nil {
 				return err
 			}
@@ -388,7 +388,7 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 	}
 
 	if common == oldLen {
-		w.storeLabel(&newLabel, depth-skipNew)
+		w.key.storeLabel(&newLabel, depth-skipNew)
 		oldLeft, oldLeftTrace, err := oldNode.refAndTrace(0)
 		if err != nil {
 			return fmt.Errorf("failed to load old dictionary left child: %w", err)
@@ -400,19 +400,19 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 
 		nextRemaining := remaining - common - 1
 		branch := int(newEffective.bitAt(common))
-		w.setKeyBit(depth+common, byte(branch))
+		w.key.setBit(depth+common, byte(branch))
 		if branch == 0 {
 			if err = w.node(oldLeft, oldLeftTrace, new, newTrace, nextRemaining, 0, skipNew+common+1); err != nil {
 				return err
 			}
-			w.setKeyBit(depth+common, 1)
+			w.key.setBit(depth+common, 1)
 			return w.node(oldRight, oldRightTrace, nil, nil, nextRemaining, 0, 0)
 		}
-		w.setKeyBit(depth+common, 0)
+		w.key.setBit(depth+common, 0)
 		if err = w.node(oldLeft, oldLeftTrace, nil, nil, nextRemaining, 0, 0); err != nil {
 			return err
 		}
-		w.setKeyBit(depth+common, 1)
+		w.key.setBit(depth+common, 1)
 		return w.node(oldRight, oldRightTrace, new, newTrace, nextRemaining, 0, skipNew+common+1)
 	}
 
@@ -437,18 +437,18 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 	nextRemaining := remaining - common - 1
 	branch := int(oldEffective.bitAt(common))
 	if branch == 0 {
-		w.setKeyBit(depth+common, 0)
+		w.key.setBit(depth+common, 0)
 		if err = w.node(old, oldTrace, newLeft, newLeftTrace, nextRemaining, skipOld+common+1, 0); err != nil {
 			return err
 		}
-		w.setKeyBit(depth+common, 1)
+		w.key.setBit(depth+common, 1)
 		return w.node(nil, nil, newRight, newRightTrace, nextRemaining, 0, 0)
 	}
-	w.setKeyBit(depth+common, 0)
+	w.key.setBit(depth+common, 0)
 	if err = w.node(nil, nil, newLeft, newLeftTrace, nextRemaining, 0, 0); err != nil {
 		return err
 	}
-	w.setKeyBit(depth+common, 1)
+	w.key.setBit(depth+common, 1)
 	return w.node(old, oldTrace, newRight, newRightTrace, nextRemaining, skipOld+common+1, 0)
 }
 
@@ -490,11 +490,10 @@ func (w *augDictDiffWalk) parallelSharedFork(
 
 func (w *augDictDiffWalk) childWalk(keyBit uint, value byte, parallelism int) augDictDiffWalk {
 	child := *w
-	child.key = w.key
 	child.keyCell = Cell{}
 	child.checker = augmentedNodeChecker{warm: w.checker.warm}
 	child.parallelism = parallelism
-	child.setKeyBit(keyBit, value)
+	child.key.setBit(keyBit, value)
 	return child
 }
 
@@ -506,7 +505,7 @@ func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, ol
 
 	depth := w.keySz - remaining
 	label := node.labelSlice()
-	w.storeLabel(&label, depth)
+	w.key.storeLabel(&label, depth)
 	if node.isLeaf(remaining) {
 		if !oldOnly && w.checkNew {
 			if err = w.checker.leaf(node, w.newAug); err != nil {
@@ -530,7 +529,7 @@ func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, ol
 
 	nextRemaining := remaining - node.labelLen - 1
 	for child := 0; child < 2; child++ {
-		w.setKeyBit(depth+node.labelLen, byte(child))
+		w.key.setBit(depth+node.labelLen, byte(child))
 		ref, childTrace, err := node.refAndTrace(child)
 		if err != nil {
 			return fmt.Errorf("failed to load dictionary child: %w", err)
@@ -669,10 +668,10 @@ func (c *augmentedNodeChecker) child(node fixedDictNode, i int) (*Cell, *Trace, 
 }
 
 func (w *augDictDiffWalk) emit(oldValueExtra Slice, hasOld bool, newValueExtra Slice, hasNew bool) error {
-	w.key.bitsSz = w.keySz
+	key := w.key[:(w.keySz+7)/8]
 	if w.rawFn != nil {
 		return w.rawFn(AugDictDiffRawView{
-			Key:           w.key.data[:w.key.usedBytes()],
+			Key:           key,
 			KeyBits:       w.keySz,
 			OldValueExtra: oldValueExtra,
 			NewValueExtra: newValueExtra,
@@ -681,10 +680,11 @@ func (w *augDictDiffWalk) emit(oldValueExtra Slice, hasOld bool, newValueExtra S
 		})
 	}
 	w.keyCell = Cell{
-		data:   w.key.data[:w.key.usedBytes()],
+		data:   key,
 		bitsSz: uint16(w.keySz),
 	}
-	if err := w.keyCell.calculateHashesOrdinary(); err != nil {
+	var hashBuf cellHashBuf
+	if err := w.keyCell.calculateHashesOrdinary(&hashBuf); err != nil {
 		return err
 	}
 	view := AugDictDiffView{
@@ -699,38 +699,6 @@ func (w *augDictDiffWalk) emit(oldValueExtra Slice, hasOld bool, newValueExtra S
 		HasNew:        hasNew,
 	}
 	return w.viewFn(view)
-}
-
-func (w *augDictDiffWalk) keyMatchesSkippedLabel(label *Slice, depth, skip uint) bool {
-	if skip == 0 {
-		return true
-	}
-	start := depth - skip
-	for bit := uint(0); bit < skip; bit++ {
-		if w.keyBit(start+bit) != label.bitAt(bit) {
-			return false
-		}
-	}
-	return true
-}
-
-func (w *augDictDiffWalk) storeLabel(label *Slice, start uint) {
-	for bit := uint(0); bit < label.BitsLeft(); bit++ {
-		w.setKeyBit(start+bit, label.bitAt(bit))
-	}
-}
-
-func (w *augDictDiffWalk) keyBit(bit uint) byte {
-	return (w.key.data[bit/8] >> (7 - bit%8)) & 1
-}
-
-func (w *augDictDiffWalk) setKeyBit(bit uint, value byte) {
-	mask := byte(1 << (7 - bit%8))
-	if value != 0 {
-		w.key.data[bit/8] |= mask
-		return
-	}
-	w.key.data[bit/8] &^= mask
 }
 
 func equalSliceContents(a, b *Slice) bool {

@@ -437,6 +437,30 @@ func (c BlockchainConfig) GetPrecompiledContractsConfig() (PrecompiledContractsC
 	return blockchainConfigLoadParamOrDefault(c, ConfigParamPrecompiledContracts, PrecompiledContractsConfig{})
 }
 
+// GetValidatorRegistryConfig reads either constructor of masterchain parameter
+// 46. The role dictionary remains lazy for consumers that only need the address.
+func (c BlockchainConfig) GetValidatorRegistryConfig() (*ValidatorRegistryConfig, error) {
+	root, err := c.GetParam(ConfigParamValidatorRegistry)
+	if err != nil {
+		return nil, err
+	}
+	var s cell.Slice
+	if err := root.BeginParseInto(&s); err != nil {
+		return nil, err
+	}
+	var cfg ValidatorRegistryConfig
+	if err := LoadFromCell(&cfg, &s); err != nil {
+		return nil, err
+	}
+	if s.BitsLeft() != 0 || s.RefsNum() != 0 {
+		return nil, errors.New("trailing data in validator registry config")
+	}
+	if current, ok := cfg.Config.(ValidatorRegistryConfigV2); ok && current.NodeUpdatePeriod < 2 {
+		return nil, fmt.Errorf("invalid validator registry node_update_period %d", current.NodeUpdatePeriod)
+	}
+	return &cfg, nil
+}
+
 func (c BlockchainConfig) getAddressParam(id uint32) ([]byte, error) {
 	addr, err := blockchainConfigLoadParam[ConfigParamAddress](c, id)
 	if err != nil {

@@ -170,7 +170,7 @@ func signBroadcastFECPart(key ed25519.PrivateKey, partHash []byte, date uint32) 
 
 func verifyBroadcastFECPartSignature(source any, partHash []byte, date uint32, signature []byte) error {
 	sourceKey, ok := source.(keys.PublicKeyED25519)
-	if !ok {
+	if !ok || len(sourceKey.Key) != ed25519.PublicKeySize {
 		return fmt.Errorf("invalid signer key format")
 	}
 

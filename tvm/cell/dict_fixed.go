@@ -38,15 +38,16 @@ type DictIterator struct {
 	// of as a whole dictWalk: an iterator resolves special nodes through its
 	// trace only, and a stored resolver would grow every iterator by a word.
 	lenientForkShape bool
+	hasView          bool
+	popNext          bool
 	trace            *Trace
+	budget           *DictWalkBudget
 
 	stack   []dictIteratorFrame
 	prefix  Builder
 	current DictItem
 	view    DictItemView
 	keyCell Cell
-	hasView bool
-	popNext bool
 	err     error
 }
 
@@ -80,7 +81,7 @@ const (
 
 type DictFilterFunc func(value *Slice, key *Cell) (DictFilterAction, error)
 
-func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk) (*DictIterator, error) {
+func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget) (*DictIterator, error) {
 	it := &DictIterator{
 		root:             root,
 		keySz:            keySz,
@@ -88,6 +89,7 @@ func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWal
 		invertFirst:      invertFirst,
 		lenientForkShape: walk.lenient,
 		trace:            CombineTraces(root.Trace(), walk.trace),
+		budget:           budget,
 	}
 	if root == nil {
 		return it, nil
@@ -253,9 +255,8 @@ func (it *DictIterator) Reset() {
 	}
 }
 
-// Err reports a malformed/lazy-cell error discovered after iterator
-// construction. Next remains source compatible with the historical bool-only
-// API; callers that consume untrusted dictionaries can inspect Err afterwards.
+// Err reports traversal errors discovered after iterator construction,
+// including exhaustion of a supplied budget.
 func (it *DictIterator) Err() error {
 	if it == nil {
 		return nil
@@ -264,6 +265,12 @@ func (it *DictIterator) Err() error {
 }
 
 func (it *DictIterator) push(root *Cell, remaining uint, rootLevel bool, trace *Trace) error {
+	if it.budget != nil {
+		if err := it.budget.Visit(); err != nil {
+			return err
+		}
+	}
+
 	node, err := parseFixedDictNodeWithTrace(root, remaining, trace)
 	if err != nil {
 		return err
@@ -579,9 +586,12 @@ func fixedDictHasCommonPrefix(root *Cell, keySz uint, prefix *Cell, walk dictWal
 	return cellHasPrefix(common, prefix)
 }
 
-func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefix *Builder, rev bool, invertFirst bool, rootLevel bool, walk dictWalk) error {
+func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefix *Builder, rev bool, invertFirst bool, rootLevel bool, walk dictWalk, budget *DictWalkBudget) error {
 	if root == nil {
 		return nil
+	}
+	if err := budget.Visit(); err != nil {
+		return err
 	}
 
 	node, err := parseFixedDictNodeWithTrace(root, remaining, root.Trace())
@@ -631,7 +641,7 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 	if err != nil {
 		return err
 	}
-	if err = appendFixedDictEntries(items, firstRef, nextRemaining, prefix.MustStoreUInt(uint64(first), 1), rev, invertFirst, false, walk); err != nil {
+	if err = appendFixedDictEntries(items, firstRef, nextRemaining, prefix.MustStoreUInt(uint64(first), 1), rev, invertFirst, false, walk, budget); err != nil {
 		return err
 	}
 	prefix.truncateBits(afterLabel)
@@ -640,16 +650,16 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 	if err != nil {
 		return err
 	}
-	return appendFixedDictEntries(items, secondRef, nextRemaining, prefix.MustStoreUInt(uint64(second), 1), rev, invertFirst, false, walk)
+	return appendFixedDictEntries(items, secondRef, nextRemaining, prefix.MustStoreUInt(uint64(second), 1), rev, invertFirst, false, walk, budget)
 }
 
-func fixedDictRange(root *Cell, keySz uint, rev bool, invertFirst bool, walk dictWalk) ([]DictItem, error) {
+func fixedDictRange(root *Cell, keySz uint, rev bool, invertFirst bool, walk dictWalk, budget *DictWalkBudget) ([]DictItem, error) {
 	if root == nil {
 		return []DictItem{}, nil
 	}
 
 	items := make([]DictItem, 0)
-	if err := appendFixedDictEntries(&items, root, keySz, BeginCell(), rev, invertFirst, true, walk); err != nil {
+	if err := appendFixedDictEntries(&items, root, keySz, BeginCell(), rev, invertFirst, true, walk, budget); err != nil {
 		return nil, err
 	}
 	return items, nil

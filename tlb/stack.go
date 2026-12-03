@@ -13,7 +13,41 @@ import (
 
 var ErrStackEmpty = errors.New("stack is empty")
 
-const maxStackDepth = 1024
+// ErrStackDecodeLimit marks a stack with more than 1024 entries, nesting beyond
+// 1024 levels, or a decode requiring more than 262144 logical items in total.
+// Items include stack and tuple slots, saved register values, and continuations.
+var ErrStackDecodeLimit = errors.New("TVM stack decoding limit exceeded")
+
+const (
+	maxStackDepth   = 1024 // Maximum number of entries in a single serialized stack.
+	maxStackNesting = 1024 // Maximum recursive descent through values and continuations.
+	// Count logical slots and continuations across the whole decode, including
+	// repeated references. The wire format can represent far more than this.
+	maxStackDecodeItems = 1 << 18
+)
+
+type stackDecoder struct {
+	remaining uint64
+}
+
+func (d *stackDecoder) reserve(count uint64) error {
+	if count > d.remaining {
+		return ErrStackDecodeLimit
+	}
+	d.remaining -= count
+	return nil
+}
+
+// Keep a resource-limit error short as it returns through nested values.
+func wrapStackDecodeError(err error, context string, args ...any) error {
+	if errors.Is(err, ErrStackDecodeLimit) {
+		return err
+	}
+	if len(args) != 0 {
+		context = fmt.Sprintf(context, args...)
+	}
+	return fmt.Errorf("%s: %w", context, err)
+}
 
 type Stack struct {
 	top *StackElement
@@ -131,7 +165,14 @@ func (s *Stack) toCell(encoder *continuationEncoder) (*cell.Cell, error) {
 	return root.EndCell(), nil
 }
 
+// LoadFromCell replaces the stack with the decoded values. It leaves the stack
+// empty on failure and returns an error matching ErrStackDecodeLimit on exhaustion.
 func (s *Stack) LoadFromCell(loader *cell.Slice) error {
+	d := stackDecoder{remaining: maxStackDecodeItems}
+	return d.loadStack(s, loader, maxStackNesting)
+}
+
+func (d *stackDecoder) loadStack(s *Stack, loader *cell.Slice, depthLeft int) error {
 	// Stack::deserialize clears the destination before attempting to read it and
 	// leaves it empty on every failure.
 	s.top = nil
@@ -142,7 +183,10 @@ func (s *Stack) LoadFromCell(loader *cell.Slice) error {
 	}
 
 	if depth > maxStackDepth {
-		return fmt.Errorf("stack depth exceeds %d", maxStackDepth)
+		return fmt.Errorf("stack depth exceeds %d: %w", maxStackDepth, ErrStackDecodeLimit)
+	}
+	if err = d.reserve(depth); err != nil {
+		return err
 	}
 
 	var loaded Stack
@@ -155,9 +199,9 @@ func (s *Stack) LoadFromCell(loader *cell.Slice) error {
 			return fmt.Errorf("failed to load stack next ref, err: %w", err)
 		}
 
-		val, err := ParseStackValue(current)
+		val, err := d.parseValue(current, depthLeft)
 		if err != nil {
-			return fmt.Errorf("failed to parse stack value, err: %w", err)
+			return wrapStackDecodeError(err, "failed to parse stack value, err")
 		}
 
 		if i > 0 && (current.BitsLeft() != 0 || current.RefsNum() != 0) {
@@ -374,7 +418,19 @@ func serializeStackValue(b *cell.Builder, val any, encoder *continuationEncoder)
 	return nil
 }
 
+// ParseStackValue decodes one value with the same limits as Stack.LoadFromCell.
 func ParseStackValue(slice *cell.Slice) (any, error) {
+	// The standalone value occupies the first slot. Stacks and tuples reserve
+	// all of their child slots together before materializing any of them.
+	d := stackDecoder{remaining: maxStackDecodeItems - 1}
+	return d.parseValue(slice, maxStackNesting)
+}
+
+func (d *stackDecoder) parseValue(slice *cell.Slice, depthLeft int) (any, error) {
+	if depthLeft < 0 {
+		return nil, ErrStackDecodeLimit
+	}
+
 	typ, err := slice.PreloadUInt(8)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load stack value type, err: %w", err)
@@ -461,7 +517,7 @@ func ParseStackValue(slice *cell.Slice) (any, error) {
 		if err = slice.SkipBits(8); err != nil {
 			return nil, fmt.Errorf("failed to load continuation stack value type, err: %w", err)
 		}
-		return parseContinuation(slice)
+		return d.parseContinuation(slice, depthLeft-1)
 	case 0x07:
 		if err = slice.SkipBits(8); err != nil {
 			return nil, fmt.Errorf("failed to load tuple stack value type, err: %w", err)
@@ -471,15 +527,18 @@ func ParseStackValue(slice *cell.Slice) (any, error) {
 			return nil, fmt.Errorf("failed to load tuple stack value's len, err: %w", err)
 		}
 
+		if err = d.reserve(ln); err != nil {
+			return nil, err
+		}
 		values := make([]any, int(ln))
 		loadValue := func(i int, value *cell.Cell) error {
 			valueSlice, err := loadOrdinaryStackCell(value)
 			if err != nil {
 				return fmt.Errorf("failed to load tuple's %d value cell: %w", i, err)
 			}
-			val, err := ParseStackValue(valueSlice)
+			val, err := d.parseValue(valueSlice, depthLeft-1)
 			if err != nil {
-				return fmt.Errorf("failed to parse tuple's %d value, err: %w", i, err)
+				return wrapStackDecodeError(err, "failed to parse tuple's %d value, err", i)
 			}
 			if valueSlice.BitsLeft() != 0 || valueSlice.RefsNum() != 0 {
 				return fmt.Errorf("tuple's %d value has trailing data", i)
@@ -498,7 +557,7 @@ func ParseStackValue(slice *cell.Slice) (any, error) {
 				return nil, fmt.Errorf("failed to load tuple's 0 ref, err: %w", err)
 			}
 			if err = loadValue(0, value); err != nil {
-				return nil, fmt.Errorf("failed to load tuple, err: %w", err)
+				return nil, wrapStackDecodeError(err, "failed to load tuple, err")
 			}
 			return values, nil
 		}
@@ -512,7 +571,7 @@ func ParseStackValue(slice *cell.Slice) (any, error) {
 			return nil, fmt.Errorf("failed to load tuple's %d ref, err: %w", ln-1, err)
 		}
 		if err = loadValue(int(ln)-1, tail); err != nil {
-			return nil, fmt.Errorf("failed to load tuple, err: %w", err)
+			return nil, wrapStackDecodeError(err, "failed to load tuple, err")
 		}
 
 		for i := int(ln) - 2; i > 0; i-- {
@@ -532,12 +591,12 @@ func ParseStackValue(slice *cell.Slice) (any, error) {
 				return nil, fmt.Errorf("failed to load tuple, err: tuple's %d pair has trailing data", i)
 			}
 			if err = loadValue(i, tail); err != nil {
-				return nil, fmt.Errorf("failed to load tuple, err: %w", err)
+				return nil, wrapStackDecodeError(err, "failed to load tuple, err")
 			}
 		}
 
 		if err = loadValue(0, head); err != nil {
-			return nil, fmt.Errorf("failed to load tuple, err: %w", err)
+			return nil, wrapStackDecodeError(err, "failed to load tuple, err")
 		}
 		return values, nil
 	}

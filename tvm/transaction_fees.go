@@ -506,6 +506,7 @@ func transactionMessageTailUsage(root *cell.Cell) (transactionUsage, error) {
 type transactionMessageStatsResult struct {
 	usage       transactionUsage
 	totalUsage  transactionUsage
+	totalRefs   uint64
 	merkleDepth uint16
 }
 
@@ -515,69 +516,24 @@ func transactionMessageStats(root *cell.Cell) (transactionMessageStatsResult, er
 		return stats, nil
 	}
 
-	seenUsage := make(map[cell.Hash]struct{})
-	var rootBits uint64
-	rootSeen := false
-	var walk func(c *cell.Cell, depth uint16, isRoot bool) error
-	walk = func(c *cell.Cell, depth uint16, isRoot bool) error {
-		if c == nil {
-			return nil
-		}
-
-		// CellStorageStat in the reference uses NoVm here, which avoids gas but
-		// still notifies UsageCell while traversing reused message subtrees.
-		var sl cell.Slice
-		if err := c.BeginParseInto(&sl); err != nil {
-			return err
-		}
-
-		loaded := sl.BaseCell()
-		if isRoot {
-			rootBits = uint64(loaded.BitsSize())
-		}
-		switch loaded.GetType() {
-		case cell.MerkleProofCellType, cell.MerkleUpdateCellType:
-			depth++
-			if depth > stats.merkleDepth {
-				stats.merkleDepth = depth
-			}
-		}
-
-		key := loaded.HashKey()
-		if _, ok := seenUsage[key]; !ok {
-			seenUsage[key] = struct{}{}
-			stats.totalUsage.cells++
-			stats.totalUsage.bits += uint64(loaded.BitsSize())
-			if isRoot {
-				rootSeen = true
-			}
-		}
-
-		for sl.RefsNum() > 0 {
-			ref, err := sl.LoadRefCell()
-			if err != nil {
-				return err
-			}
-
-			if err := walk(ref, depth, false); err != nil {
-				return err
-			}
-		}
-		return nil
+	scan := transactionMessageScan{limit: transactionUsage{cells: math.MaxUint64, bits: math.MaxUint64}}
+	var sl cell.Slice
+	if err := root.BeginParseInto(&sl); err != nil {
+		return stats, err
 	}
-	if err := walk(root, 0, true); err != nil {
-		return transactionMessageStatsResult{}, err
+	rootBits, rootRefs := uint64(sl.BitsLeft()), uint64(sl.RefsNum())
+	kind := sl.RawCell().GetType()
+	depth, err := scan.children(&sl)
+	if err != nil {
+		return stats, err
 	}
-
-	stats.usage = stats.totalUsage
-	if rootSeen && stats.usage.cells > 0 {
-		stats.usage.cells--
-		if stats.usage.bits >= rootBits {
-			stats.usage.bits -= rootBits
-		} else {
-			stats.usage.bits = 0
-		}
+	if kind == cell.MerkleProofCellType || kind == cell.MerkleUpdateCellType {
+		depth++
 	}
+	stats.usage = scan.usage
+	stats.totalUsage = transactionUsage{cells: scan.usage.cells + 1, bits: scan.usage.bits + rootBits}
+	stats.totalRefs = scan.refs + rootRefs
+	stats.merkleDepth = depth
 	return stats, nil
 }
 
@@ -590,25 +546,42 @@ func transactionComputeGasFee(cfg *PreparedBlockchainConfig, addr *address.Addre
 	return prices.ComputeGasPrice(gasUsed)
 }
 
-// transactionComputeImportFee returns nil for an internal message: no import
-// fee applies, and the caller treats nil as zero rather than paying an
-// allocation per internal transaction for a value that is never read.
-func transactionComputeImportFee(cfg *PreparedBlockchainConfig, addr *address.Address, msg *tlb.Message, msgCell *cell.Cell) (*big.Int, error) {
-	if msg.MsgType != tlb.MsgTypeExternalIn {
+// ExternalMessageTooLargeError describes a received external BOC that exceeds
+// the node's size bound for its reachable cells.
+type ExternalMessageTooLargeError struct {
+	Size  uint64
+	Limit uint64
+}
+
+func (e *ExternalMessageTooLargeError) Error() string {
+	return fmt.Sprintf("serialized external message has %d bytes, limit %d", e.Size, e.Limit)
+}
+
+func (msg *PreparedMessage) prepareImport(cfg *PreparedBlockchainConfig, acc *transactionRuntimeAccount, wireSize uint64) (*big.Int, error) {
+	if msg.externalStats == nil {
 		return nil, nil
 	}
-
-	prices := cfg.msgForwardPricesFor(transactionIsMasterchain(addr))
-	if prices == nil {
-		return bigint.FromInt64(0), nil
-	}
-
-	usage, err := transactionMessageTailUsage(msgCell)
-	if err != nil {
+	if err := msg.validateExternal(cfg); err != nil {
 		return nil, err
 	}
-
-	return transactionComputeForwardFeeWithPrices(prices, usage.cells, usage.bits), nil
+	var fee *big.Int
+	if !acc.isSpecial {
+		prices := cfg.msgForwardPricesFor(transactionIsMasterchain(acc.addr))
+		if prices != nil {
+			usage := msg.externalStats.usage
+			fee = transactionComputeForwardFeeWithPrices(prices, usage.cells, usage.bits)
+			if acc.balance.Cmp(fee) < 0 {
+				return nil, errors.New("external import fees exceed account balance")
+			}
+		}
+	}
+	if wireSize != 0 {
+		limit := msg.externalMessageSizeLimit()
+		if wireSize > limit {
+			return nil, &ExternalMessageTooLargeError{Size: wireSize, Limit: limit}
+		}
+	}
+	return fee, nil
 }
 
 func transactionComputeStorageFee(cfg *PreparedBlockchainConfig, acc *transactionRuntimeAccount, now uint32, historical bool) (*big.Int, error) {
@@ -670,25 +643,26 @@ func transactionCheckOutboundMessageStatsSize(cfg *PreparedBlockchainConfig, src
 	return 40, fine
 }
 
-func transactionValidateInboundExternalMessage(msgCell *cell.Cell, msg *tlb.Message, cfg *PreparedBlockchainConfig) error {
-	if msg == nil || msg.MsgType != tlb.MsgTypeExternalIn {
+func (p *PreparedMessage) validateExternal(cfg *PreparedBlockchainConfig) error {
+	if p.externalStats == nil {
 		return nil
 	}
 
-	dst := msg.AsExternalIn().DstAddr
+	msg := p.msg.AsExternalIn()
+	if cfg.globalVersion() >= 18 && msg.StateInit != nil && msg.StateInit.Lib != nil && msg.StateInit.Lib.AsCell() != nil {
+		return errors.New("inbound external StateInit carries libraries")
+	}
+	dst := msg.DstAddr
 	if cfg.globalVersion() >= 10 && (dst == nil || dst.Type() != address.StdAddress || dst.Anycast() != nil) {
 		return errors.New("invalid inbound external message destination")
 	}
 
 	limits := transactionGetSizeLimits(cfg)
-	if msgCell != nil && msgCell.Depth() > limits.maxExtMsgDepth {
+	if p.cell.Depth() > limits.maxExtMsgDepth {
 		return errors.New("inbound external message depth exceeds limit")
 	}
 
-	stats, err := transactionMessageStats(msgCell)
-	if err != nil {
-		return err
-	}
+	stats := p.externalStats
 	if stats.usage.bits > limits.maxMsgBits || stats.usage.cells > limits.maxMsgCells {
 		return errors.New("inbound external message size exceeds limit")
 	}

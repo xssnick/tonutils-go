@@ -9,6 +9,63 @@ import (
 	"testing"
 )
 
+func TestDictDiffKeyOverwritesOnlyLabelBits(t *testing.T) {
+	rnd := rand.New(rand.NewSource(735))
+	var initial dictDiffKey
+	rnd.Read(initial[:])
+	var data [maxCellDataBytes]byte
+	rnd.Read(data[:])
+	source := BeginCell().MustStoreSlice(data[:], maxDictKeyBits).EndCell()
+
+	for start := uint(0); start < 8; start++ {
+		for src := uint(0); src < 8; src++ {
+			for _, size := range []uint{0, 1, 7, 8, 9, 63, 64, 65, maxDictKeyBits - max(start, src)} {
+				label := Slice{cell: source, bitStart: uint16(src), bitEnd: uint16(src + size)}
+				got, want := initial, initial
+				for bit := uint(0); bit < size; bit++ {
+					want.setBit(start+bit, label.bitAt(bit))
+				}
+
+				got.storeLabel(&label, start)
+				if got != want {
+					t.Fatalf("label at source bit %d, key bit %d, size %d: got %x, want %x", src, start, size, got, want)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkDictionaryScanDiffRaw256(b *testing.B) {
+	const entries = 2048
+	rnd := rand.New(rand.NewSource(735))
+	old := NewDict(256)
+	var keys [entries][32]byte
+	for i := range keys {
+		rnd.Read(keys[i][:])
+		if err := old.SetBuilderByBytesKey(keys[i][:], BeginCell().MustStoreUInt(uint64(i), 32)); err != nil {
+			b.Fatal(err)
+		}
+	}
+	next := old.Copy()
+	for i := 0; i < entries; i += 8 {
+		if err := next.SetBuilderByBytesKey(keys[i][:], BeginCell().MustStoreUInt(uint64(i+entries), 32)); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		count := 0
+		err := old.ScanDiffRaw(next, func(DictDiffRawView) error {
+			count++
+			return nil
+		})
+		if err != nil || count != entries/8 {
+			b.Fatalf("diff reported %d changes: %v", count, err)
+		}
+	}
+}
+
 func mustPlainDiffDict(t *testing.T, entries map[uint64]uint64) *Dictionary {
 	t.Helper()
 	dict := NewDict(16)

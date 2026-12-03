@@ -29,6 +29,9 @@ type TransactionOptions struct {
 	// it overrides LogicalTime; zero leaves the legacy value in effect. Use it
 	// for protocol values above MaxInt64.
 	LogicalTimeUint64 uint64
+	// ExternalMessageSerializedSize is the received inbound external BOC byte length.
+	// A nonzero value enables the node's serialized-size admission rule.
+	ExternalMessageSerializedSize uint64
 	// RandSeed is the per-account random seed (c7[6]) as raw bytes. When
 	// empty, it is derived from the block rand seed and the account address
 	// (see BlockContext.AccountRandSeed).
@@ -160,8 +163,20 @@ func (r *TransactionExecutionResult) ParseTransaction() (*tlb.Transaction, error
 // PreparedMessage is an inbound message parsed once and reused by the
 // executor without re-parsing.
 type PreparedMessage struct {
-	cell *cell.Cell
-	msg  tlb.Message
+	cell          *cell.Cell
+	msg           tlb.Message
+	externalStats *transactionMessageStatsResult
+}
+
+// externalMessageSizeLimit returns the maximum wire BOC size for a prepared
+// inbound external message, including header and serialization overhead.
+// It returns zero for an internal message.
+func (p *PreparedMessage) externalMessageSizeLimit() uint64 {
+	if p.externalStats == nil {
+		return 0
+	}
+	s := p.externalStats
+	return (s.totalUsage.bits/8 + 3*s.totalUsage.cells + 3*s.totalRefs + 22) * 4 / 3
 }
 
 // PrepareMessage parses an inbound message cell once and validates that it can
@@ -233,7 +248,15 @@ func prepareParsedMessage(msgCell *cell.Cell, msg tlb.Message, verify bool) (*Pr
 	if err = transactionValidateMessageStateInitLibs(&msg); err != nil {
 		return nil, err
 	}
-	return &PreparedMessage{cell: msgCell, msg: msg}, nil
+	prepared := &PreparedMessage{cell: msgCell, msg: msg}
+	if msg.MsgType == tlb.MsgTypeExternalIn {
+		stats, err := transactionMessageStats(msgCell)
+		if err != nil {
+			return nil, err
+		}
+		prepared.externalStats = &stats
+	}
+	return prepared, nil
 }
 
 // transactionMessageMatchesCell rebuilds msg with the layout observed in
@@ -610,27 +633,17 @@ func (tvm *TVM) EmulateTransaction(block *BlockContext, acc *PreparedAccount, ms
 	}
 
 	now := block.now
-	if err = transactionValidateInboundExternalMessage(msg.cell, &msg.msg, blockchainCfg); err != nil {
-		return nil, err
-	}
 	isSpecial := block.isSpecialAccount(runtimeAcc.addr)
 	runtimeAcc.isSpecial = isSpecial
-
-	storageDueLimits := blockchainCfg.storageDueLimitsFor(transactionIsMasterchain(runtimeAcc.addr))
-
-	storageFee, err := transactionComputeStorageFee(blockchainCfg, runtimeAcc, now, opts.HistoricalStorageFee)
+	importFee, err := msg.prepareImport(blockchainCfg, runtimeAcc, opts.ExternalMessageSerializedSize)
 	if err != nil {
 		return nil, err
 	}
-	// importFee is nil when no import fee applies (an internal message, or a
-	// special account): the readers below treat nil as zero, so the common path
-	// does not allocate a zero it would immediately discard.
-	var importFee *big.Int
-	if !isSpecial {
-		importFee, err = transactionComputeImportFee(blockchainCfg, runtimeAcc.addr, &msg.msg, msg.cell)
-		if err != nil {
-			return nil, err
-		}
+
+	storageDueLimits := blockchainCfg.storageDueLimitsFor(transactionIsMasterchain(runtimeAcc.addr))
+	storageFee, err := transactionComputeStorageFee(blockchainCfg, runtimeAcc, now, opts.HistoricalStorageFee)
+	if err != nil {
+		return nil, err
 	}
 	prepared, err := transactionPrepareInitialPhases(runtimeAcc, &msg.msg, storageFee, importFee, now, blockchainCfg, storageDueLimits, opts.HistoricalMessageGas)
 	if err != nil {

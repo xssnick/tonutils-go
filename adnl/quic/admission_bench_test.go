@@ -44,7 +44,7 @@ func BenchmarkReadBoxedObjectHeaderRejection(b *testing.B) {
 			if !admission.tryAcquireSlot() {
 				b.Fatal("slot was refused")
 			}
-			lease := streamAdmissionLease{admission: admission, globalSlot: true}
+			lease := streamAdmissionLease{admission: admission, byteAdmission: admission, globalSlot: true}
 
 			_, payload, readErr := readBoxedObjectAdmitted(
 				bytes.NewReader(header[:headerLen]),

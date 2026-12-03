@@ -22,8 +22,7 @@ func (rs *ReadSet) Proof() (*Cell, error) {
 	state := merkleProofPruneBuildState{
 		readSet: rs,
 		arena:   &proofCellArena{},
-		// The proof keeps exactly the recorded cells, so the record's own size
-		// is not an estimate of the memo's population — it is the population.
+		// Unread children can also enter the memo as pruning boundaries.
 		memoHint: rs.Size(),
 	}
 	body, _, err := state.build(rs.source, 0)

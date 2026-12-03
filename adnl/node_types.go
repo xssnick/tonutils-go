@@ -12,8 +12,19 @@ import (
 
 func init() {
 	tl.Register(Node{}, "adnl.node id:PublicKey addr_list:adnl.addressList version:int signature:bytes = adnl.Node")
+	// Keep the historical Go allowlist name signed-only. The registry constructor
+	// uses its upstream wire ID and a distinct local name for restricted fields.
+	tl.Register(NodeInfo{}, "adnl.nodeInfo#6b561285 id:PublicKey addr_list:adnl.addressList = adnl.Node")
 }
 
+// NodeInfo is the node address record stored in the validator registry.
+// Authentication is supplied by the enclosing signed registry request.
+type NodeInfo struct {
+	ID       any           `tl:"struct boxed [pub.ed25519,pub.aes]"`
+	AddrList *address.List `tl:"struct"`
+}
+
+// Node is the signed descriptor used by older tonutils-go callers.
 type Node struct {
 	ID        any           `tl:"struct boxed [pub.ed25519,pub.aes]"`
 	AddrList  *address.List `tl:"struct"`
