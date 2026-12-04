@@ -8,7 +8,9 @@ func init() {
 	tl.Register(ShardID{}, "tonNode.shardId workchain:int shard:long = tonNode.ShardId")
 	tl.Register(PrivateBlockOverlayID{}, "tonNode.privateBlockOverlayId zero_state_file_hash:int256 nodes:(vector int256) = tonNode.PrivateBlockOverlayId")
 	tl.Register(CustomOverlayID{}, "tonNode.customOverlayId zero_state_file_hash:int256 name:string nodes:(vector int256) = tonNode.CustomOverlayId")
-	tl.Register(FastSyncOverlayID{}, "tonNode.fastSyncOverlayId zero_state_file_hash:int256 shard:tonNode.shardId = tonNode.FastSyncOverlayId")
+	// Preserve earlier boxed field registrations under the original name.
+	tl.Register(FastSyncOverlayID{}, "tonNode.fastSyncOverlayId#1af10554 zero_state_file_hash:int256 shard:tonNode.shardId = tonNode.FastSyncOverlayId")
+	tl.RegisterAllowedGroup("tonNode.protectedOverlayId", "tonNode.fastSyncOverlayId")
 	tl.Register(ConsensusOverlayID{}, "consensus.overlayId session_id:int256 nodes:(vector int256) = consensus.OverlayId")
 }
 
@@ -41,6 +43,7 @@ type CustomOverlayID struct {
 	Nodes             [][]byte `tl:"vector int256"`
 }
 
+// FastSyncOverlayID represents tonNode.protectedOverlayId#1af10554.
 type FastSyncOverlayID struct {
 	ZeroStateFileHash []byte  `tl:"int256"`
 	Shard             ShardID `tl:"struct"`

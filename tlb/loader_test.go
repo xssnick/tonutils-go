@@ -3,6 +3,7 @@ package tlb
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"os"
@@ -413,6 +414,45 @@ func TestMappedDictSignedKeysRoundTrip(t *testing.T) {
 	}
 	if _, err = ToCell(signedMap{Values: map[string]uint8{"16": 1}}); err == nil {
 		t.Fatal("expected signed map key overflow to fail")
+	}
+}
+
+func TestMappedDictSharesBudgetWithNestedValues(t *testing.T) {
+	type group struct {
+		Items map[string]uint8 `tlb:"dict 8 -> ## 8"`
+	}
+	type entry struct {
+		Groups []group `tlb:"array ^"`
+	}
+	type catalog struct {
+		Entries map[string]entry `tlb:"dict 8 -> ^"`
+	}
+
+	src := catalog{Entries: map[string]entry{
+		"0": {Groups: []group{{Items: map[string]uint8{"2": 10}}}},
+		"1": {Groups: []group{{Items: map[string]uint8{"3": 20}}}},
+	}}
+	root, err := ToCell(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The outer dictionary has a fork and two leaves. Each inner map adds one leaf.
+	var dst catalog
+	budget := cell.DictWalkBudget(4)
+	if err = LoadFromCellWithDictBudget(&dst, root.MustBeginParse(), &budget); !errors.Is(err, cell.ErrDictWalkLimit) {
+		t.Fatalf("expected shared dictionary limit, got %v", err)
+	}
+	if dst.Entries != nil {
+		t.Fatal("partially decoded map was published")
+	}
+
+	budget = 5
+	if err = LoadFromCellWithDictBudget(&dst, root.MustBeginParse(), &budget); err != nil {
+		t.Fatal(err)
+	}
+	if budget != 0 || !reflect.DeepEqual(dst, src) {
+		t.Fatalf("remaining budget %d, decoded %+v", budget, dst)
 	}
 }
 

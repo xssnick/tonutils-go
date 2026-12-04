@@ -11,7 +11,7 @@ import (
 	"strings"
 )
 
-func prepareMap(settings []string, structField reflect.StructField, dict *cell.Dictionary, sz uint64, skipProofBranches bool) (reflect.Value, error) {
+func prepareMap(settings []string, structField reflect.StructField, dict *cell.Dictionary, sz uint64, skipProofBranches bool, budget *cell.DictWalkBudget) (reflect.Value, error) {
 	if structField.Type.Kind() != reflect.Map {
 		return reflect.Value{}, fmt.Errorf("can map dictionary only into the map")
 	}
@@ -26,7 +26,7 @@ func prepareMap(settings []string, structField reflect.StructField, dict *cell.D
 		Tag:  reflect.StructTag(fmt.Sprintf("tlb:%q", strings.Join(settings[3:], " "))),
 	}})
 
-	values, err := dict.LoadAll(skipProofBranches)
+	values, err := dict.LoadAllWithBudget(budget, skipProofBranches)
 	if err != nil {
 		return reflect.Value{}, fmt.Errorf("failed to load dict values for %v: %w", structField.Name, err)
 	}
@@ -38,7 +38,7 @@ func prepareMap(settings []string, structField reflect.StructField, dict *cell.D
 		}
 
 		dictV := reflect.New(dictVT).Interface()
-		if err = loadFromCell(dictV, kv.Value, skipProofBranches, false); err != nil {
+		if err = loadFromCell(dictV, kv.Value, skipProofBranches, false, budget); err != nil {
 			return reflect.Value{}, fmt.Errorf("failed to parse dict value for %v: %w", structField.Name, err)
 		}
 

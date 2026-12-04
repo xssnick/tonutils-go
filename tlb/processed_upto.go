@@ -69,7 +69,8 @@ func LoadProcessedUptoRecords(dict *cell.Dictionary, ownerShard uint64) ([]Proce
 	// LoadAll historically accepted payload after a fork label because it also
 	// served raw HashmapAug callers. Use the raw augmented iterator to retain that
 	// lenient fork-shape behavior; raw iteration never consults augmentation.
-	it, err := dict.AsCell().AsAugDict(processedUptoKeyBits, nil).Iterator(false, false)
+	budget := cell.DefaultDictWalkBudget
+	it, err := dict.AsCell().AsAugDict(processedUptoKeyBits, nil).IteratorWithBudget(&budget, false, false)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load processed info: %w", err)
 	}

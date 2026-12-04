@@ -286,6 +286,12 @@ func ParseAddr(addr string) (*Address, error) {
 		return nil, errors.New("invalid address")
 	}
 
+	// user-friendly address tag is 0x11 (bounceable) or 0x51 (non-bounceable),
+	// optionally with the 0x80 testnet-only bit set
+	if tag := data[0] &^ 0x80; tag != 0x11 && tag != 0x51 {
+		return nil, errors.New("unknown address tag " + addr)
+	}
+
 	a := NewAddress(data[0], data[1], data[2:len(data)-2])
 	return a, nil
 }

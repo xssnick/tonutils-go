@@ -105,3 +105,30 @@ func TestGlobalRateRejectionDoesNotGrowSourceTable(t *testing.T) {
 		t.Fatalf("source entries after global rejection = %d, want 1", len(limiter.perIP))
 	}
 }
+
+func TestDiscouragedSourceRetainsSpacedHandshakeOpportunities(t *testing.T) {
+	limits := DefaultLimits()
+	l := newConnectionRateLimits(limits)
+	now := time.Unix(100, 0)
+	ip := remoteAddressKey{fallback: "192.0.2.1"}
+	l.discourageKeyAt(ip, now, 5*time.Minute)
+	if err := l.allowKeyAt(ip, now.Add(4*time.Second)); !errors.Is(err, errNewConnectionRateLimited) {
+		t.Fatalf("early handshake = %v", err)
+	}
+	if err := l.allowKeyAt(ip, now.Add(5*time.Second)); err != nil {
+		t.Fatalf("shared-IP handshake = %v", err)
+	}
+	if err := l.allowAt("192.0.2.2", now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	l.discourageKeyAt(ip, now.Add(6*time.Second), 3*time.Second)
+	if err := l.allowKeyAt(ip, now.Add(10*time.Second)); !errors.Is(err, errNewConnectionRateLimited) {
+		t.Fatalf("shorter verdict cleared prior discouragement: %v", err)
+	}
+	if err := l.allowKeyAt(ip, now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.allowKeyAt(ip, now.Add(5*time.Minute)); err != nil {
+		t.Fatalf("expired cooldown still shaped burst: %v", err)
+	}
+}

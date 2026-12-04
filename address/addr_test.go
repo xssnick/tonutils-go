@@ -1,9 +1,13 @@
 package address
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"reflect"
 	"testing"
+
+	"github.com/xssnick/tonutils-go/crc16"
 )
 
 func TestAddress_Checksum(t *testing.T) {
@@ -768,5 +772,34 @@ func TestAddress_UnmarshalJSON_ValidStillWorks(t *testing.T) {
 	}
 	if !got.Equals(orig) {
 		t.Errorf("round-trip mismatch: got %s want %s", got.String(), orig.String())
+	}
+}
+
+func TestParseAddr_Tag(t *testing.T) {
+	// user-friendly form: tag | workchain | 32 bytes hash | crc16 (XMODEM)
+	build := func(tag byte) string {
+		raw := make([]byte, 36)
+		raw[0] = tag
+		for i := 2; i < 34; i++ {
+			raw[i] = byte(i)
+		}
+		binary.BigEndian.PutUint16(raw[34:], crc16.ChecksumXMODEM(raw[:34]))
+		return base64.RawURLEncoding.EncodeToString(raw)
+	}
+
+	for _, tag := range []byte{0x11, 0x51, 0x91, 0xD1} {
+		a, err := ParseAddr(build(tag))
+		if err != nil {
+			t.Fatalf("tag %#x: unexpected error: %v", tag, err)
+		}
+		if a.FlagsToByte() != tag {
+			t.Errorf("tag %#x: round-trip gives tag %#x", tag, a.FlagsToByte())
+		}
+	}
+
+	for _, tag := range []byte{0x00, 0x01, 0x10, 0x12, 0x41, 0x50, 0x80, 0xFF} {
+		if _, err := ParseAddr(build(tag)); err == nil {
+			t.Errorf("tag %#x: expected error, got nil", tag)
+		}
 	}
 }

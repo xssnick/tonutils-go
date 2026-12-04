@@ -83,6 +83,11 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 
 	if cfg.IsolateGas {
 		if err := s.FlushFreeGas(); err != nil {
+			// Before v18 RUNVM moved the library history to its child
+			// before settling isolated gas. The discarded child owned it.
+			if s.effectiveGlobalVersion() < 18 && s.libraryLoads != nil {
+				clear(s.libraryLoads.loadedLibraries)
+			}
 			return err
 		}
 		s.SignatureCheckCounter = 0

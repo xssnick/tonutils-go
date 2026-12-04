@@ -3,6 +3,7 @@ package cell
 import (
 	"bytes"
 	"fmt"
+	"sort"
 	"sync"
 )
 
@@ -243,6 +244,10 @@ func (d *AugmentedDictionary) setManyEntries(
 		if err := entry.Key.BeginParseInto(&items[i].key); err != nil {
 			return nil, fmt.Errorf("failed to load key at entry %d: %w", i, err)
 		}
+		// A lazy placeholder can have a different bit length from its body.
+		if items[i].key.BitsLeft() != d.keySz {
+			return nil, fmt.Errorf("invalid key size at entry %d", i)
+		}
 		items[i].value = entry.Value
 		items[i].mode = normalizedAugmentedEntryMode(entry.Mode)
 	}
@@ -275,8 +280,12 @@ func (d *AugmentedDictionary) setManyItems(
 		parallelism:  parallelism,
 		captureDiff:  captureDiff,
 	}
-	if d.bornEmpty && len(items) >= augBulkArenaMinItems {
-		state.arena = newAugBulkArena(items, d.keySz)
+	if d.bornEmpty && len(items) >= dictBulkMutationArenaMinItems {
+		valueBits := uint64(0)
+		for i := range items {
+			valueBits += uint64(items[i].value.BitsSize())
+		}
+		state.arena = newAugBulkArena(len(items), valueBits, d.keySz)
 	}
 	root, rootExtra, replay, err := d.setMany(d.root, d.root.Trace(), items, d.keySz, &state, nil)
 	if err != nil {
@@ -450,11 +459,6 @@ func augmentedBulkParallelism(values []int) (int, error) {
 	return values[0], nil
 }
 
-// augBulkArenaMinItems is the batch size below which a bulk write does not arm
-// a node arena: a tiny batch builds a handful of nodes, and the two slab
-// allocations would cost as much as they save.
-const augBulkArenaMinItems = 8
-
 // augBulkArenaNodesPerKey bounds the nodes a batched key rebuilds: its own leaf
 // and fork plus its share of the rebuilt path above, whose per-key cost grows
 // as the batch thins out against the tree it lands in. Running past the
@@ -468,18 +472,14 @@ const augBulkArenaMinItems = 8
 // not capacity: nine nodes per key bought 0.7% more for another megabyte.
 const augBulkArenaNodesPerKey = 4
 
-// newAugBulkArena sizes node slabs for a bulk write over items. The data bound
-// mirrors dictBulkArenaDataBytes: every key contributes its bits to the labels
-// along its path exactly once, values are stored inline in their leaves, and
-// each node gets an allowance for its label header and augmentation extra.
-func newAugBulkArena(items []augBulkItem, keySz uint) *dictBuildArena {
-	bits := uint64(len(items)) * uint64(keySz)
-	for i := range items {
-		if items[i].value != nil {
-			bits += uint64(items[i].value.BitsSize())
-		}
-	}
-	nodes := augBulkArenaNodesPerKey * len(items)
+// newAugBulkArena sizes node slabs for a bulk write of keys values holding
+// valueBits bits in total. The data bound mirrors dictBulkArenaDataBytes: every
+// key contributes its bits to the labels along its path exactly once, values
+// are stored inline in their leaves, and each node gets an allowance for its
+// label header and augmentation extra.
+func newAugBulkArena(keys int, valueBits uint64, keySz uint) *dictBuildArena {
+	bits := uint64(keys)*uint64(keySz) + valueBits
+	nodes := augBulkArenaNodesPerKey * keys
 	dataBytes := int(bits/8) + nodes*16 + 128
 	return newDictBuildArena(nodes, dataBytes)
 }
@@ -556,8 +556,6 @@ func runAugmentedBranches(
 }
 
 type augBulkItem struct {
-	// key is the not yet consumed suffix. Every item in a batch carries the
-	// same number of remaining bits, which is the recursion's keyOffset.
 	key   Slice
 	value *Cell
 	mode  DictSetMode
@@ -618,10 +616,10 @@ func compareKeySlices(a, b *Slice) int {
 	}
 }
 
-// setMany writes a non-empty, sorted, distinct batch into branch. Every item
-// holds exactly keyOffset key bits. It returns the new subtree and a view of
-// its augmentation, which lives inside the returned cell and so survives the
-// sibling recursion that follows.
+// setMany writes a non-empty, sorted, distinct batch into branch. Each key
+// stays whole; keyOffset is the number of bits left for this subtree.
+// Its augmentation view points into the returned cell and survives the next
+// sibling recursion.
 // The trace travels beside branch instead of on it: the descent reaches a
 // child through its parent's Slice, which already holds the child trace, and
 // attaching that trace to the child cell would allocate a copy of the cell per
@@ -661,14 +659,17 @@ func (d *AugmentedDictionary) setMany(
 	// The batch follows the label only as far as its least-matching member:
 	// past that bit the node has to fork, and the rest of the label moves down
 	// into the old child.
-	labelView, firstKey := label, items[0].key
-	matched, err := commonSlicePrefix(&labelView, &firstKey, sz)
+	pos := d.keySz - keyOffset
+	firstKey := items[0].key
+	firstKey.bitStart += uint16(pos)
+	matched, err := commonSlicePrefix(&label, &firstKey, sz)
 	if err != nil {
 		return nil, Slice{}, nil, fmt.Errorf("failed to match key prefix: %w", err)
 	}
 	if matched != 0 && len(items) > 1 {
-		labelView, lastKey := label, items[len(items)-1].key
-		lastMatched, err := commonSlicePrefix(&labelView, &lastKey, matched)
+		lastKey := items[len(items)-1].key
+		lastKey.bitStart += uint16(pos)
+		lastMatched, err := commonSlicePrefix(&label, &lastKey, matched)
 		if err != nil {
 			return nil, Slice{}, nil, fmt.Errorf("failed to match key prefix: %w", err)
 		}
@@ -676,18 +677,12 @@ func (d *AugmentedDictionary) setMany(
 	}
 
 	if matched == sz {
-		for i := range items {
-			if err = items[i].key.SkipBits(sz); err != nil {
-				return nil, Slice{}, nil, err
-			}
-		}
 		if keyOffset == sz {
 			// The whole key is spent, so the batch is the single key living here.
 			if err = items[0].checkMode(true); err != nil {
 				return nil, Slice{}, nil, err
 			}
-			labelView := label
-			leaf, extra, replay, err := d.storeManyLeaf(&labelView, &items[0], keyOffset, state)
+			leaf, extra, replay, err := d.storeManyLeaf(&label, &items[0], keyOffset, state)
 			if err != nil {
 				return nil, Slice{}, nil, err
 			}
@@ -697,10 +692,7 @@ func (d *AugmentedDictionary) setMany(
 			return leaf, extra, replay, nil
 		}
 
-		left, right, err := splitBulkOnNextBit(items, augBulkItemKey)
-		if err != nil {
-			return nil, Slice{}, nil, err
-		}
+		left, right := splitAugBulkItems(items, pos+sz)
 		childOffset := keyOffset - sz - 1
 		var leftCell, rightCell *Cell
 		var leftExtra, rightExtra Slice
@@ -736,9 +728,8 @@ func (d *AugmentedDictionary) setMany(
 				return nil, Slice{}, nil, err
 			}
 		}
-		labelView := label
 		fork, forkExtra, err := d.storeForkWithExtraSlices(
-			&labelView, leftCell, &leftExtra, rightCell, &rightExtra, keyOffset, state)
+			&label, leftCell, &leftExtra, rightCell, &rightExtra, keyOffset, state)
 		if err != nil {
 			return nil, Slice{}, nil, err
 		}
@@ -782,15 +773,7 @@ func (d *AugmentedDictionary) setMany(
 		oldReplay = relabeledAugDiffReplay(oldChildCell, childOffset, node.loader.trace, prior)
 	}
 
-	for i := range items {
-		if err = items[i].key.SkipBits(matched); err != nil {
-			return nil, Slice{}, nil, err
-		}
-	}
-	left, right, err := splitBulkOnNextBit(items, augBulkItemKey)
-	if err != nil {
-		return nil, Slice{}, nil, err
-	}
+	left, right := splitAugBulkItems(items, pos+matched)
 
 	var children [2]*Cell
 	var extras [2]Slice
@@ -943,32 +926,27 @@ func (d *AugmentedDictionary) buildMany(
 	keyOffset uint,
 	state *augmentedMutationState,
 ) (*Cell, Slice, *augDiffReplayNode, error) {
+	pos := d.keySz - keyOffset
+	first := items[0].key
+	first.bitStart += uint16(pos)
 	if len(items) == 1 {
 		if err := items[0].checkMode(false); err != nil {
 			return nil, Slice{}, nil, err
 		}
-		return d.storeManyLeaf(&items[0].key, &items[0], keyOffset, state)
+		return d.storeManyLeaf(&first, &items[0], keyOffset, state)
 	}
 
 	// Distinct keys share less than the whole remaining space, so the common
 	// prefix always leaves a bit to fork on and both sides come out non-empty.
-	first, last := items[0].key, items[len(items)-1].key
+	last := items[len(items)-1].key
+	last.bitStart += uint16(pos)
 	shared, err := commonSlicePrefix(&first, &last, keyOffset)
 	if err != nil {
 		return nil, Slice{}, nil, fmt.Errorf("failed to match batch prefix: %w", err)
 	}
 
-	label := items[0].key
-	label.bitEnd = label.bitStart + uint16(shared)
-	for i := range items {
-		if err := items[i].key.SkipBits(shared); err != nil {
-			return nil, Slice{}, nil, err
-		}
-	}
-	left, right, err := splitBulkOnNextBit(items, augBulkItemKey)
-	if err != nil {
-		return nil, Slice{}, nil, err
-	}
+	first.bitEnd = first.bitStart + uint16(shared)
+	left, right := splitAugBulkItems(items, pos+shared)
 
 	childOffset := keyOffset - shared - 1
 	var leftCell, rightCell *Cell
@@ -996,7 +974,7 @@ func (d *AugmentedDictionary) buildMany(
 		}
 	}
 	fork, forkExtra, err := d.storeForkWithExtraSlices(
-		&label, leftCell, &leftExtra, rightCell, &rightExtra, keyOffset, state)
+		&first, leftCell, &leftExtra, rightCell, &rightExtra, keyOffset, state)
 	if err != nil {
 		return nil, Slice{}, nil, err
 	}
@@ -1037,23 +1015,11 @@ func (d *AugmentedDictionary) storeManyLeaf(
 	return leaf, extra, computedAugDiffReplay(leaf, keyOffset, nil, nil), nil
 }
 
-// splitBulkOnNextBit consumes the edge bit of every item and partitions the
-// batch. Sorted input keeps the zero side a prefix of the slice, so the split
-// is a single index and neither side is copied.
-func splitBulkOnNextBit[T any](items []T, key func(*T) *Slice) ([]T, []T, error) {
-	split := len(items)
-	for i := range items {
-		bit, err := key(&items[i]).LoadUInt(1)
-		if err != nil {
-			return nil, nil, fmt.Errorf("failed to consume edge bit: %w", err)
-		}
-		if bit != 0 && i < split {
-			split = i
-		}
-	}
-	return items[:split], items[split:], nil
-}
-
-func augBulkItemKey(item *augBulkItem) *Slice {
-	return &item.key
+// The sorted keys share every bit before at, so all zero edges precede all one edges.
+func splitAugBulkItems(items []augBulkItem, at uint) ([]augBulkItem, []augBulkItem) {
+	mid := sort.Search(len(items), func(i int) bool {
+		key := &items[i].key
+		return keyBitAt(key.cell.data, uint(key.bitStart)+at) != 0
+	})
+	return items[:mid], items[mid:]
 }

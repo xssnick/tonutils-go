@@ -28,10 +28,14 @@ func (b *BinTree) LoadFromCell(loader *cell.Slice) error {
 	return nil
 }
 
-func (b *BinTree) walk(node *cell.Cell, key *cell.Builder, fn func(key *cell.Cell, value *cell.Cell) error) error {
+func (b *BinTree) walk(node *cell.Cell, key *cell.Builder, budget *cell.DictWalkBudget, fn func(key *cell.Cell, value *cell.Cell) error) error {
 	if node == nil {
 		return fmt.Errorf("failed to walk BinTree: nil node")
 	}
+	if err := budget.Visit(); err != nil {
+		return err
+	}
+
 	loaded, err := node.Prewarm()
 	if err != nil {
 		return fmt.Errorf("failed to load BinTree node: %w", err)
@@ -71,7 +75,7 @@ func (b *BinTree) walk(node *cell.Cell, key *cell.Builder, fn func(key *cell.Cel
 	if err = leftKey.StoreUInt(0, 1); err != nil {
 		return fmt.Errorf("failed to build BinTree left key: %w", err)
 	}
-	if err = b.walk(node.MustPeekRef(0), leftKey, fn); err != nil {
+	if err = b.walk(node.MustPeekRef(0), leftKey, budget, fn); err != nil {
 		return err
 	}
 
@@ -79,17 +83,24 @@ func (b *BinTree) walk(node *cell.Cell, key *cell.Builder, fn func(key *cell.Cel
 	if err = rightKey.StoreUInt(1, 1); err != nil {
 		return fmt.Errorf("failed to build BinTree right key: %w", err)
 	}
-	return b.walk(node.MustPeekRef(1), rightKey, fn)
+	return b.walk(node.MustPeekRef(1), rightKey, budget, fn)
 }
 
+// Walk visits each leaf in key order using cell.DefaultDictWalkBudget.
 func (b *BinTree) Walk(fn func(key *cell.Cell, value *cell.Cell) error) error {
+	budget := cell.DefaultDictWalkBudget
+	return b.WalkWithBudget(&budget, fn)
+}
+
+// WalkWithBudget charges one visit for each fork, leaf, or pruned branch.
+func (b *BinTree) WalkWithBudget(budget *cell.DictWalkBudget, fn func(key *cell.Cell, value *cell.Cell) error) error {
 	if b == nil || b.root == nil {
 		return nil
 	}
 	if fn == nil {
 		return nil
 	}
-	return b.walk(b.root, cell.BeginCell(), fn)
+	return b.walk(b.root, cell.BeginCell(), budget, fn)
 }
 
 func (b *BinTree) Get(key *cell.Cell) *cell.Cell {

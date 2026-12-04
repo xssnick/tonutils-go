@@ -7,10 +7,31 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 )
 
+var idFECRaptorQ, idFECRoundRobin uint32
+
 func init() {
-	tl.Register(FECRaptorQ{}, "fec.raptorQ data_size:int symbol_size:int symbols_count:int = fec.Type")
-	tl.Register(FECRoundRobin{}, "fec.roundRobin data_size:int symbol_size:int symbols_count:int = fec.Type")
+	idFECRaptorQ = tl.Register(FECRaptorQ{}, "fec.raptorQ data_size:int symbol_size:int symbols_count:int = fec.Type")
+	idFECRoundRobin = tl.Register(FECRoundRobin{}, "fec.roundRobin data_size:int symbol_size:int symbols_count:int = fec.Type")
 	tl.Register(FECOnline{}, "fec.online data_size:int symbol_size:int symbols_count:int = fec.Type")
+}
+
+// Supported FECs are fixed-size leaf constructors. Check the constructor
+// before TL dispatch so malformed fields cannot recursively decode envelopes.
+func parseFEC(data []byte) (FEC, []byte, error) {
+	if len(data) < 4 {
+		return nil, nil, fmt.Errorf("fec type is too short")
+	}
+	switch binary.LittleEndian.Uint32(data) {
+	case idFECRaptorQ, idFECRoundRobin:
+	default:
+		return nil, nil, fmt.Errorf("invalid fec type")
+	}
+	var value any
+	rest, err := tl.ParseNoCopy(&value, data, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return value.(FEC), rest, nil
 }
 
 type FEC interface {

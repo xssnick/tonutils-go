@@ -31,7 +31,7 @@ func TestTransactionSendChecksFundsBeforeEachPackingRetry(t *testing.T) {
 		t.Fatal("initial inline layout", layout, err)
 	}
 
-	for _, version := range []uint32{4, 6, 8, 10, 15, 16} {
+	for _, version := range []uint32{4, 6, 8, 10, 15, 16, 18} {
 		cfg := transactionTestConfigWithParams(t, map[uint32]*cell.Cell{
 			tlb.ConfigParamGlobalVersion:               transactionTestGlobalVersionCell(t, version),
 			tlb.ConfigParamMsgForwardPricesBasechain:   prices,

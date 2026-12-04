@@ -10,7 +10,6 @@ import (
 	"errors"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/tl"
-	"math/big"
 	"sync/atomic"
 )
 
@@ -67,18 +66,18 @@ func (c *Channel) setup(theirKey ed25519.PublicKey) (err error) {
 		c.encKey[(len(c.decKey)-1)-i] = c.decKey[i]
 	}
 
-	theirID, err := tl.Hash(&keys.PublicKeyED25519{c.adnl.peerKey})
+	theirID, err := tl.Hash(&keys.PublicKeyED25519{Key: c.adnl.peerKey})
 	if err != nil {
 		return err
 	}
 
-	ourID, err := tl.Hash(&keys.PublicKeyED25519{c.adnl.ourKey.Public().(ed25519.PublicKey)})
+	ourID, err := tl.Hash(&keys.PublicKeyED25519{Key: c.adnl.ourKey.Public().(ed25519.PublicKey)})
 	if err != nil {
 		return err
 	}
 
 	// if serverID < ourID, swap keys. if same -> copy enc key
-	if eq := new(big.Int).SetBytes(theirID).Cmp(new(big.Int).SetBytes(ourID)); eq < 0 {
+	if eq := bytes.Compare(theirID, ourID); eq < 0 {
 		c.encKey, c.decKey = c.decKey, c.encKey
 	} else if eq == 0 {
 		c.encKey = c.decKey

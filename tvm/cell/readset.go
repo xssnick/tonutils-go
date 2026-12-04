@@ -229,6 +229,20 @@ func readSetSlotIndex(entry uint64) int {
 }
 
 func newReadSetTable(slots, entries int) *readSetTable {
+	if slots == readSetInitialSlots && entries == readSetInitialSlots/2 {
+		// The first generation of a small shard fits in one allocation.
+		first := new(struct {
+			table  readSetTable
+			slots  [readSetInitialSlots]atomic.Uint64
+			hashes [readSetInitialSlots / 2]Hash
+			cells  [readSetInitialSlots / 2]*Cell
+		})
+		first.table.slots = first.slots[:]
+		first.table.hashes = first.hashes[:]
+		first.table.cells = first.cells[:]
+		return &first.table
+	}
+
 	return &readSetTable{
 		slots:  make([]atomic.Uint64, slots),
 		hashes: make([]Hash, entries),
@@ -968,8 +982,8 @@ func referencedTableFor(upTo int64, expected int) (slots, entries int) {
 	return slots, entries
 }
 
-// Size returns how many distinct cells were read. It is the proof's cell count, and
-// the proof builders use it to size their tables.
+// Size returns how many distinct cells were read. A proof can also contain
+// boundaries for unread children of those cells.
 // During concurrent writes, it may include an entry whose publication is still
 // in progress; the count is exact once those writes have completed.
 func (rs *ReadSet) Size() int {

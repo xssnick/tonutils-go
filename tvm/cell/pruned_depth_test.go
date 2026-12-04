@@ -79,6 +79,39 @@ func TestPrunedBranchStoredDepthLimit(t *testing.T) {
 							}
 						})
 					}
+					for _, mode := range []struct {
+						name string
+						opts BOCViewOptions
+					}{
+						{name: "view", opts: BOCViewOptions{BuildIndex: true}},
+						{name: "view_trusted", opts: BOCViewOptions{BuildIndex: true, TrustedHashes: true}},
+					} {
+						t.Run(mode.name, func(t *testing.T) {
+							input := boc
+							if mode.opts.TrustedHashes {
+								input = withHashes
+							}
+							view, err := OpenBOCView(bytes.NewReader(input), int64(len(input)), mode.opts)
+							if depth > 1024 {
+								if err == nil {
+									t.Fatal("BOC view accepted a stored depth above 1024")
+								}
+								return
+							}
+							if err != nil {
+								t.Fatalf("open valid pruned branch: %v", err)
+							}
+							meta, err := view.CellMeta(view.Roots()[0])
+							if err != nil {
+								t.Fatal(err)
+							}
+							for level := 0; level <= 3; level++ {
+								if meta.DepthAtLevel(level) != built.Depth(level) || meta.HashAtLevel(level) != built.HashKey(level) {
+									t.Fatalf("level %d metadata differs from the built cell", level)
+								}
+							}
+						})
+					}
 				})
 			}
 		}

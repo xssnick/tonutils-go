@@ -406,13 +406,19 @@ func (n *fixedDictNode) cloneWithRef(i int, ref *Cell, trace *Trace) (*Cell, boo
 	var refsBuf [4]*Cell
 	refs := refsBuf[:n.refView.refCnt]
 	for j := range refs {
+		if j == i {
+			// The replaced slot never needs the old child, so it must not pay
+			// for that child's traced copy.
+			refs[j] = ref
+			continue
+		}
+
 		var err error
 		refs[j], err = n.ref(j)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	refs[i] = ref
 
 	// Unchanged siblings must be copied through the parsed node view. Its child
 	// traces retain predecessor proof edges even when the dictionary also has a

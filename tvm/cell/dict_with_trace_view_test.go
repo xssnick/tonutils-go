@@ -23,6 +23,25 @@ func dictionaryViewKey(value uint64, bits uint) *Cell {
 	return BeginCell().MustStoreUInt(value, bits).EndCell()
 }
 
+func TestDictionaryWideLookupHonorsChildTrace(t *testing.T) {
+	trace, loads := newDictionaryViewLoadTrace()
+	// Both leaves share a 64-bit zero suffix. Only the right one carries a trace.
+	leaf := BeginCell().MustStoreUInt(0b110, 3).MustStoreUInt(64, 7).MustStoreUInt(7, 8).EndCell()
+	d := BeginCell().MustStoreUInt(0, 2).MustStoreRef(leaf).MustStoreRef(leaf.WithTrace(trace)).EndCell().AsDict(65)
+	key := BeginCell().MustStoreUInt(0, 5).MustStoreUInt(1, 1).MustStoreUInt(0, 64).EndCell().MustBeginParse()
+	if err := key.SkipBits(5); err != nil {
+		t.Fatal(err)
+	}
+
+	var value Slice
+	if err := d.LoadValueBySliceKeyInto(key, &value); err != nil {
+		t.Fatal(err)
+	}
+	if got := value.MustLoadUInt(8); got != 7 || value.Trace() != trace || loads() != 1 || key.BitsLeft() != 65 {
+		t.Fatalf("value=%d trace=%p loads=%d key bits=%d", got, value.Trace(), loads(), key.BitsLeft())
+	}
+}
+
 func TestAsDictWithTraceLegacyPathsMatchSetTrace(t *testing.T) {
 	base := NewDict(8)
 	value := BeginCell().MustStoreUInt(5, 3).EndCell()

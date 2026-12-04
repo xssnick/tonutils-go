@@ -86,15 +86,9 @@ func parseMessagePartNoCopy(data []byte) (parsedMessagePart, []byte, error) {
 
 	transferID := data[:32:32]
 
-	var fecAny any
-	data, err := tl.ParseNoCopy(&fecAny, data[32:], true)
+	fec, data, err := parseFEC(data[32:])
 	if err != nil {
 		return parsedMessagePart{}, nil, err
-	}
-
-	fec, ok := fecAny.(FEC)
-	if !ok {
-		return parsedMessagePart{}, nil, errors.New("invalid fec type")
 	}
 
 	if len(data) < 20 {
@@ -128,15 +122,9 @@ func (m *MessagePart) Parse(data []byte) ([]byte, error) {
 	transfer := make([]byte, 32)
 	copy(transfer, data)
 
-	var fecAny any
-	data, err := tl.ParseNoCopy(&fecAny, data[32:], true)
+	fec, data, err := parseFEC(data[32:])
 	if err != nil {
 		return nil, err
-	}
-
-	fec, ok := fecAny.(FEC)
-	if !ok {
-		return nil, errors.New("invalid fec type")
 	}
 
 	if len(data) < 20 {
@@ -225,15 +213,9 @@ func (m *MessagePartV2) Parse(data []byte) ([]byte, error) {
 	transfer := make([]byte, 32)
 	copy(transfer, data)
 
-	var fecAny any
-	data, err := tl.ParseNoCopy(&fecAny, data[32:], true)
+	fec, data, err := parseFEC(data[32:])
 	if err != nil {
 		return nil, err
-	}
-
-	fec, ok := fecAny.(FEC)
-	if !ok {
-		return nil, errors.New("invalid fec type")
 	}
 
 	if len(data) < 20 {

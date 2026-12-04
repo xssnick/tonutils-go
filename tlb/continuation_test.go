@@ -234,7 +234,8 @@ func TestParseContinuationRefRejectsSpecialCell(t *testing.T) {
 	}
 
 	loader := cell.BeginCell().MustStoreRef(library).EndCell().MustBeginParse()
-	if _, err = parseContinuationRef(loader); err == nil {
+	d := stackDecoder{remaining: 1}
+	if _, err = d.parseContinuationRef(loader, maxStackNesting); err == nil {
 		t.Fatal("special continuation cell parsed successfully")
 	} else if !strings.Contains(err.Error(), "special cell") {
 		t.Fatalf("parse error = %v, want special-cell load failure", err)

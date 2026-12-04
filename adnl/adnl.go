@@ -41,7 +41,6 @@ const (
 
 const BasePayloadMTU = 1024
 const HugePacketMaxSz = 1024*8 + 128
-const maxIncompleteMultipartMessages = 512
 const packetReplayWindowSize = 1024
 const respondWithNopDelay = 1500 * time.Millisecond
 const idleReinitTimeout = 120 * time.Second
@@ -91,7 +90,7 @@ type ADNL struct {
 
 	channelPtr unsafe.Pointer
 
-	msgParts map[string]*partitionedMessage
+	multipart *multipartReceiver
 
 	reinitTime                   int32
 	seqno                        int64
@@ -150,7 +149,7 @@ func (g *Gateway) initADNL() *ADNL {
 		ourKey:        g.key,
 		closerCtx:     closerCtx,
 		closeFn:       closeFn,
-		msgParts:      make(map[string]*partitionedMessage, 128),
+		multipart:     &g.multipart,
 		activePings:   make(map[int64]chan MessagePong),
 		activeQueries: map[queryID]chan tl.Serializable{},
 		stats:         newPeerStats(now),
@@ -165,6 +164,7 @@ func (a *ADNL) Close() {
 	case <-a.closerCtx.Done():
 	default:
 		a.closeFn()
+		a.multipart.drop(a)
 
 		con := a.writer
 		if con != nil {
@@ -639,63 +639,29 @@ func (a *ADNL) processMessageWithState(state *inboundPacketState, message any) e
 		a.processAnswer(ms.ID, ms.Data)
 	case MessagePart:
 		a.tryRespondWithNop()
-		msgID := string(ms.Hash)
-		if ms.TotalSize <= 0 || ms.TotalSize > HugePacketMaxSz {
-			return fmt.Errorf("skip invalid partitioned message with len %d bytes", ms.TotalSize)
+		p, err := a.multipart.add(a, ms, time.Now())
+		if errors.Is(err, errMultipartIncomplete) {
+			return nil
 		}
-
-		a.mx.Lock()
-		p, ok := a.msgParts[msgID]
-		if !ok {
-			if len(a.msgParts) >= maxIncompleteMultipartMessages {
-				// cleanup old stuck messages
-				tm := time.Now().Add(-7 * time.Second)
-				for s, pt := range a.msgParts {
-					if tm.After(pt.startedAt) {
-						delete(a.msgParts, s)
-					}
-				}
-
-				if len(a.msgParts) >= maxIncompleteMultipartMessages {
-					a.mx.Unlock()
-					return fmt.Errorf("too many incomplete messages")
-				}
-			}
-
-			p = newPartitionedMessage(ms.TotalSize)
-			a.msgParts[msgID] = p
-		}
-		a.mx.Unlock()
-
-		ready, err := p.AddPart(ms.Offset, ms.Data)
 		if err != nil {
-			return fmt.Errorf("failed to add message part: %w", err)
+			return err
 		}
-
-		if ready {
-			a.mx.Lock()
-			delete(a.msgParts, msgID)
-			a.mx.Unlock()
-
-			data, err := p.Build(ms.Hash)
-			if err != nil {
-				return fmt.Errorf("failed to build final message from parts: %w", err)
-			}
-
-			msg, _, err := parseMessageNoCopy(data)
-			if err != nil {
-				return fmt.Errorf("failed to parse message answer from parts: %w", err)
-			}
-
-			switch msg.(type) {
-			case MessagePart:
-				return fmt.Errorf("message part cant be inside another part")
-			}
-
-			err = a.processMessageWithState(state, msg)
-			if err != nil {
-				return fmt.Errorf("failed to process message built from parts: %w", err)
-			}
+		data, err := p.Build(ms.Hash)
+		if err != nil {
+			return fmt.Errorf("failed to build final message from parts: %w", err)
+		}
+		msg, rest, err := parseMessageNoCopy(data)
+		if err != nil {
+			return fmt.Errorf("failed to parse message from parts: %w", err)
+		}
+		if len(rest) != 0 {
+			return fmt.Errorf("trailing data after multipart message")
+		}
+		if _, nested := msg.(MessagePart); nested {
+			return fmt.Errorf("message part cannot be inside another part")
+		}
+		if err = a.processMessageWithState(state, msg); err != nil {
+			return fmt.Errorf("failed to process message built from parts: %w", err)
 		}
 	case MessageCustom:
 		a.tryRespondWithNop()
@@ -1040,6 +1006,10 @@ func (a *ADNL) Ping(ctx context.Context) (time.Duration, error) {
 			cancel()
 			return time.Since(time.Unix(0, val)), nil
 		case <-try.Done():
+			cancel()
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			continue
 		}
 	}
@@ -1323,8 +1293,9 @@ func (a *ADNL) send(buf []byte) error {
 
 	if n, err := a.writer.Write(buf, time.Time{}); err != nil {
 		a.stats.noteOutboundError(time.Now())
-		// not close on io timeout because it can be triggered by network overload
-		if !strings.Contains(err.Error(), "i/o timeout") {
+		// A missing UDP endpoint can later be learned for a QUIC-only identity.
+		// Similarly, a write timeout can be transient during network overload.
+		if !errors.Is(err, ErrNoUDPAddress) && !strings.Contains(err.Error(), "i/o timeout") {
 			// it should trigger disconnect handler in read routine
 			a.Close()
 		}

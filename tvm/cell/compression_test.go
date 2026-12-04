@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"math/big"
+	"strings"
 	"testing"
 )
 
@@ -196,12 +198,13 @@ func TestExtractBalanceFromDepthBalanceCellAcceptsEmptyExtraDict(t *testing.T) {
 		MustStoreRef(right).
 		EndCell()
 
-	got := extractBalanceFromDepthBalanceCell(depthBalance)
-	if got == nil {
+	var scratch balanceDiffScratch
+	var got big.Int
+	if !scratch.extractBalance(depthBalance, &got) {
 		t.Fatal("failed to extract grams from depth-balance cell with empty extra currencies")
 	}
 	if got.Cmp(grams) != 0 {
-		t.Fatalf("unexpected grams, got %s want %s", got, grams)
+		t.Fatalf("unexpected grams, got %s want %s", &got, grams)
 	}
 }
 
@@ -218,32 +221,12 @@ func mustDepthBalanceCell(tb testing.TB, grams int64, refs ...*Cell) *Cell {
 	return b.EndCell()
 }
 
-func TestCompressBOC_ImprovedStructureLZ4WithState_DepthBalanceRoundTrip(t *testing.T) {
-	oldLeft := mustDepthBalanceCell(t, 10)
-	oldRight := mustDepthBalanceCell(t, 20)
-	oldState := mustDepthBalanceCell(t, 30, oldLeft, oldRight)
-
-	newLeft := mustDepthBalanceCell(t, 14)
-	newRight := mustDepthBalanceCell(t, 26)
-	newState := mustDepthBalanceCell(t, 40, newLeft, newRight)
-
-	mu := mustMerkleUpdateCell(t, oldState, newState)
-	root := BeginCell().
-		MustStoreRef(BeginCell().MustStoreUInt(1, 1).EndCell()).
-		MustStoreRef(BeginCell().MustStoreUInt(0, 1).EndCell()).
-		MustStoreRef(mu).
-		EndCell()
-	wantBOC := root.ToBOCWithOptions(mode31Options())
-
-	compressed, err := CompressBOC([]*Cell{root}, CompressionImprovedStructureLZ4WithState, oldState)
-	if err != nil {
-		t.Fatalf("failed to compress depth-balance fixture: %v", err)
-	}
-
+func depthBalanceNodeCount(t *testing.T, compressed []byte) int {
+	t.Helper()
 	// Inspect the metadata header to prove that the fixture reaches the compact
 	// depth-balance representation instead of merely round-tripping ordinary
 	// cells through the same codec.
-	serialized, err := decompressWithSizeHeader(compressed[1:], len(wantBOC)+4096)
+	serialized, err := decompressWithSizeHeader(compressed[1:], 1<<20)
 	if err != nil {
 		t.Fatalf("failed to inspect compressed fixture: %v", err)
 	}
@@ -282,7 +265,32 @@ func TestCompressBOC_ImprovedStructureLZ4WithState_DepthBalanceRoundTrip(t *test
 			t.Fatal(err)
 		}
 	}
-	if depthBalanceNodes == 0 {
+	return depthBalanceNodes
+}
+
+func TestCompressBOC_ImprovedStructureLZ4WithState_DepthBalanceRoundTrip(t *testing.T) {
+	oldLeft := mustDepthBalanceCell(t, 10)
+	oldRight := mustDepthBalanceCell(t, 20)
+	oldState := mustDepthBalanceCell(t, 30, oldLeft, oldRight)
+
+	newLeft := mustDepthBalanceCell(t, 14)
+	newRight := mustDepthBalanceCell(t, 26)
+	newState := mustDepthBalanceCell(t, 40, newLeft, newRight)
+
+	mu := mustMerkleUpdateCell(t, oldState, newState)
+	root := BeginCell().
+		MustStoreRef(BeginCell().MustStoreUInt(1, 1).EndCell()).
+		MustStoreRef(BeginCell().MustStoreUInt(0, 1).EndCell()).
+		MustStoreRef(mu).
+		EndCell()
+	wantBOC := root.ToBOCWithOptions(mode31Options())
+
+	compressed, err := CompressBOC([]*Cell{root}, CompressionImprovedStructureLZ4WithState, oldState)
+	if err != nil {
+		t.Fatalf("failed to compress depth-balance fixture: %v", err)
+	}
+
+	if depthBalanceNodeCount(t, compressed) == 0 {
 		t.Fatal("fixture produced no compact depth-balance node")
 	}
 
@@ -389,5 +397,197 @@ func TestCompressBOC_ImprovedStructureLZ4WithState_RoundTrip(t *testing.T) {
 
 	if got := roots[0].ToBOCWithOptions(mode31Options()); !bytes.Equal(got, wantBOC) {
 		t.Fatal("state-aware compression roundtrip changed the boc")
+	}
+}
+
+func TestImprovedCompressionSharedBalanceEdges(t *testing.T) {
+	tail := BeginCell().MustStoreUInt(0x77000003, 32).EndCell()
+	for _, tc := range []struct {
+		name                 string
+		oldChildren          []int64
+		oldParent, newParent int64
+		elisions             int
+	}{
+		{"two equal edges keep explicit sum", []int64{0, 0}, 100, 105, 0},
+		{"two equal edges reconstruct", []int64{0, 0}, 100, 110, 1},
+		{"two distinct left cells keep explicit sum", []int64{0, 2}, 100, 105, 0},
+		{"two distinct left cells reconstruct", []int64{0, 2}, 100, 108, 1},
+		{"negative deltas across Grams byte boundary", []int64{10, 10}, 260, 250, 1},
+		{"four edges", []int64{0, 0, 0, 0}, 100, 120, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := mustDepthBalanceCell(t, 5, tail)
+			var oldRefs, newRefs []*Cell
+			for _, grams := range tc.oldChildren {
+				oldRefs = append(oldRefs, mustDepthBalanceCell(t, grams, tail))
+				newRefs = append(newRefs, shared)
+			}
+			testImprovedBalanceUpdate(t, mustDepthBalanceCell(t, tc.oldParent, oldRefs...), mustDepthBalanceCell(t, tc.newParent, newRefs...), tc.elisions)
+		})
+	}
+}
+
+func TestImprovedCompressionPreservesNoncanonicalGrams(t *testing.T) {
+	tail := BeginCell().MustStoreUInt(0x7700000c, 32).EndCell()
+	parent := func(grams uint64, child *Cell) *Cell {
+		// Two bytes for a one-byte amount: valid cell bits, which a
+		// type-9 balance marker could not reconstruct byte for byte.
+		return BeginCell().MustStoreUInt(0, 7).MustStoreUInt(2, 4).
+			MustStoreUInt(grams, 16).MustStoreDict(nil).MustStoreRef(child).EndCell()
+	}
+	testImprovedBalanceUpdate(t, parent(100, mustDepthBalanceCell(t, 0, tail)), parent(105, mustDepthBalanceCell(t, 5, tail)), 0)
+}
+
+func testImprovedBalanceUpdate(t *testing.T, left, right *Cell, elisions int) {
+	t.Helper()
+
+	update, err := CreateMerkleUpdate(left, right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateMerkleUpdate(update); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := ApplyMerkleUpdate(left, update)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied.HashKey() != right.HashKey() {
+		t.Fatal("Merkle update changed the expected state")
+	}
+
+	first := BeginCell().MustStoreUInt(1, 32).EndCell()
+	second := BeginCell().MustStoreUInt(2, 32).EndCell()
+	block := BeginCell().MustStoreRef(first).MustStoreRef(second).MustStoreRef(update).EndCell()
+	compressed, err := CompressBOC([]*Cell{block}, CompressionImprovedStructureLZ4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := depthBalanceNodeCount(t, compressed); got != elisions {
+		t.Fatalf("compact balances = %d, want %d", got, elisions)
+	}
+	roots, serialized, err := DecompressBOCSerialized(compressed, 1<<20, nil, mode31Options())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(roots) != 1 || roots[0].HashKey() != block.HashKey() || !bytes.Equal(serialized, block.ToBOCWithOptions(mode31Options())) {
+		t.Fatal("compressed block changed canonical BOC")
+	}
+}
+
+func TestImprovedCompressionCellLimit(t *testing.T) {
+	leaf := BeginCell().MustStoreUInt(7, 8).EndCell()
+	root := BeginCell().MustStoreRef(leaf).MustStoreRef(leaf).EndCell()
+	roots := []*Cell{root, root}
+	if _, err := compressImprovedStructureLZ4(roots, false, 2, 0); err != nil {
+		t.Fatalf("exact limit with shared references and roots: %v", err)
+	}
+	if _, err := compressImprovedStructureLZ4(roots, false, 1, 0); err == nil {
+		t.Fatal("compressed more unique cells than allowed")
+	}
+
+	header := make([]byte, 12)
+	binary.BigEndian.PutUint32(header, 1)
+	binary.BigEndian.PutUint32(header[8:], maxImprovedStructureCells+1)
+	payload, err := compressWithSizeHeader(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := append([]byte{byte(CompressionImprovedStructureLZ4)}, payload...)
+	oldLimit := MaxBOCCells
+	t.Cleanup(func() { MaxBOCCells = oldLimit })
+	for _, limit := range []int{2 * maxImprovedStructureCells, 0} {
+		MaxBOCCells = limit
+		if _, err := DecompressBOC(wire, 64, nil); err == nil || !strings.Contains(err.Error(), "too many nodes") {
+			t.Fatalf("parser limit %d: expected improved format cell limit, got %v", limit, err)
+		}
+	}
+	valid, err := CompressBOC(roots, CompressionImprovedStructureLZ4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	MaxBOCCells = 1
+	if _, err := DecompressBOC(valid, 1024, nil); err == nil {
+		t.Fatal("ignored smaller caller limit")
+	}
+}
+
+// IndependentWireGoldens in TON tests records the structure before LZ4,
+// allowing different valid choices of LZ4 block encoding.
+func TestImprovedCompressionWireGoldens(t *testing.T) {
+	empty := BeginCell().EndCell()
+	shared := BeginCell().MustStoreRef(empty).MustStoreRef(empty).EndCell()
+	for _, tc := range []struct {
+		name  string
+		roots []*Cell
+		wire  string
+	}{
+		{"empty", []*Cell{empty}, "0000000100000000000000010080"},
+		{"one bit", []*Cell{BeginCell().MustStoreUInt(1, 1).EndCell()}, "000000010000000000000001008180"},
+		{"shared refs", []*Cell{shared}, "00000001000000000000000202800080c0"},
+		{"duplicate roots", []*Cell{empty, empty}, "000000020000000000000000000000010080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := hex.DecodeString(tc.wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, hint := range []int{-1, 0, 64} {
+				wire, err := CompressBOCWithCellHint(tc.roots, CompressionImprovedStructureLZ4, nil, hint)
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := decompressWithSizeHeader(wire[1:], 1024)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(data, want) {
+					t.Fatalf("hint %d: got %x want %x", hint, data, want)
+				}
+			}
+		})
+	}
+}
+
+func TestImprovedCompressionLoadsLazyCells(t *testing.T) {
+	tail := BeginCell().MustStoreUInt(7, 8).EndCell()
+	child := mustDepthBalanceCell(t, 5, tail)
+	left := mustDepthBalanceCell(t, 100, mustDepthBalanceCell(t, 0, tail), mustDepthBalanceCell(t, 2, tail))
+	right := mustDepthBalanceCell(t, 108, child, child)
+	update := mustMerkleUpdateCell(t, left, right)
+	block := BeginCell().MustStoreRef(tail).MustStoreRef(child).MustStoreRef(update).EndCell()
+	want, err := CompressBOC([]*Cell{block}, CompressionImprovedStructureLZ4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	loader := &testLazyLoader{cells: map[Hash]*Cell{}}
+	var store func(*Cell)
+	store = func(c *Cell) {
+		key := c.HashKey()
+		if _, ok := loader.cells[key]; ok {
+			return
+		}
+		loader.cells[key] = cellWithLazyRefsFromCell(c, loader.LoadCell)
+		for _, child := range c.rawRefs() {
+			store(child)
+		}
+	}
+	store(block)
+	lazyBlock := mustCreateLazyPrunedRef(t, lazyRefFromCell(block), loader.LoadCell)
+	got, err := CompressBOC([]*Cell{lazyBlock}, CompressionImprovedStructureLZ4, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("lazy source changed the compressed block")
+	}
+	if loader.calls != len(loader.cells) {
+		t.Fatalf("loaded %d cells for %d unique cells", loader.calls, len(loader.cells))
+	}
+
+	unavailable := mustCreateLazyPrunedRef(t, lazyRefFromCell(tail))
+	if _, err := CompressBOC([]*Cell{unavailable}, CompressionImprovedStructureLZ4, nil); err != ErrLazyLoaderNotSet {
+		t.Fatalf("expected unavailable loader error, got %v", err)
 	}
 }

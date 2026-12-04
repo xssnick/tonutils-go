@@ -2275,7 +2275,7 @@ func FuzzTransactionVersionedNonCanonicalForwardFee(f *testing.F) {
 			}
 		})
 
-		validation, err := transactionValidateRelaxedActionMessageCurrencies(msgCell)
+		validation, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true)
 		if err != nil || validation.fwdFeeCanonical {
 			return
 		}
@@ -3491,6 +3491,14 @@ func FuzzTransactionVersionedMalformedActionLoading(f *testing.F) {
 				continue
 			}
 
+			if version >= 18 {
+				// These fixtures all have at least the action tag and preceding link.
+				// v18 defers their typed fields to execution.
+				if loaded.resultCode != 0 || loaded.skippedActions != 0 || loaded.bounce || len(loaded.actions) != totalActions || loaded.actions[malformedIndex].node == nil {
+					t.Fatalf("v%d action prepass: %+v", version, loaded)
+				}
+				continue
+			}
 			isMalformedSend := kind <= 1
 			if isMalformedSend && version >= 8 && rawMode&2 != 0 {
 				if loaded.resultCode != 0 || loaded.totalActions != uint16(totalActions) || loaded.skippedActions != 1 || loaded.bounce {
@@ -4064,7 +4072,12 @@ func FuzzTransactionVersionedInboundExternalValidation(f *testing.F) {
 			}
 		}
 
-		err := transactionValidateInboundExternalMessage(msgCell, msg, v9Cfg)
+		stats, err := transactionMessageStats(msgCell)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared := &PreparedMessage{cell: msgCell, msg: *msg, externalStats: &stats}
+		err = prepared.validateExternal(v9Cfg)
 		if wantV9Err && err == nil {
 			t.Fatal("v9 inbound external validation succeeded, want error")
 		}
@@ -4072,7 +4085,7 @@ func FuzzTransactionVersionedInboundExternalValidation(f *testing.F) {
 			t.Fatalf("v9 inbound external validation error = %v, want nil", err)
 		}
 
-		err = transactionValidateInboundExternalMessage(msgCell, msg, cfg)
+		err = prepared.validateExternal(cfg)
 		if wantV10Err && err == nil {
 			t.Fatal("v10 inbound external validation succeeded, want error")
 		}
@@ -4931,7 +4944,7 @@ func FuzzTransactionVersionedStateInitLibraryValidation(f *testing.F) {
 			t.Fatalf("v%d missing action phase", version)
 		}
 
-		if wantValid {
+		if wantValid && version < 18 {
 			if !res.phase.Success || !res.phase.Valid || res.phase.ResultCode != 0 || res.phase.SkippedActions != 0 || res.phase.MessagesCreated != 1 {
 				t.Fatalf("v%d valid library action phase = %+v", version, res.phase)
 			}

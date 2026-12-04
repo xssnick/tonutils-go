@@ -142,7 +142,7 @@ func (c *APIClient) RunGetMethodByID(ctx context.Context, blockInfo *BlockIDExt,
 
 		var result []any
 
-		for resStack.Depth() > 0 {
+		for depth := resStack.Depth(); depth > 0; depth-- {
 			v, err := resStack.Pop()
 			if err != nil {
 				return nil, err

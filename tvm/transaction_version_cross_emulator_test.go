@@ -49,7 +49,7 @@ func TestTVMCrossEmulatorTransactionVersionAuditShardSelection(t *testing.T) {
 	t.Setenv("TVM_TRANSACTION_VERSION_AUDIT_SHARDS", "4")
 	t.Setenv("TVM_TRANSACTION_VERSION_AUDIT_SHARD", "2")
 	got := transactionVersionCrossEmulatorVersions(t)
-	want := []uint32{2, 6, 10, 14}
+	want := []uint32{2, 6, 10, 14, 18}
 	if len(got) != len(want) {
 		t.Fatalf("sharded version selection = %v, want %v", got, want)
 	}
@@ -609,7 +609,9 @@ func transactionMalformedActionsCase(t *testing.T, version uint32, rawCase uint8
 		}
 		return buildTransactionMalformedSendAction(2), transactionActionPhaseExpectation{resultCode: 34}
 	default:
-		return buildTransactionMalformedSendAction(16), transactionActionPhaseExpectation{resultCode: 34}
+		// v18 validates the action tag and link in the prepass. Its message
+		// fields can still fail later, after the phase was marked valid.
+		return buildTransactionMalformedSendAction(16), transactionActionPhaseExpectation{valid: version >= 18, resultCode: 34}
 	}
 }
 
@@ -3225,7 +3227,7 @@ func assertTransactionSendMsgCustomFwdFeeVersionParity(t *testing.T, version uin
 
 	fwdFeeBytes := uint(rawLen%4) + 1
 	outMsg := transactionSendMsgCustomFwdFeeOutMsg(t, fwdFeeBytes)
-	validation, err := transactionValidateRelaxedActionMessageCurrencies(outMsg)
+	validation, err := transactionValidateRelaxedActionMessageCurrencies(outMsg, true)
 	if err != nil {
 		t.Fatalf("failed to validate relaxed action message: %v", err)
 	}

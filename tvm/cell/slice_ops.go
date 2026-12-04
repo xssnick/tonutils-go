@@ -99,22 +99,20 @@ func (c *Slice) bitsEqualAt(other *Slice, offset, otherOffset, bits uint) bool {
 		)
 	}
 
-	for done := uint(0); done < bits; {
-		chunk := min(uint(64), bits-done)
-		a, err := preloadSliceUIntAt(c, offset+done, chunk)
-		if err != nil {
+	// Both ranges have already been bounded by the caller.
+	for bits >= 64 {
+		if dictDataWord(c.cell.data, start) != dictDataWord(other.cell.data, otherStart) {
 			return false
 		}
-		b, err := preloadSliceUIntAt(other, otherOffset+done, chunk)
-		if err != nil {
-			return false
-		}
-		if a != b {
-			return false
-		}
-		done += chunk
+		start += 64
+		otherStart += 64
+		bits -= 64
 	}
-	return true
+	if bits == 0 {
+		return true
+	}
+	diff := dictDataWord(c.cell.data, start) ^ dictDataWord(other.cell.data, otherStart)
+	return diff>>(64-bits) == 0
 }
 
 func bitsEqualSameOffset(left, right []byte, offset, bits uint) bool {

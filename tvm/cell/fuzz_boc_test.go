@@ -1,6 +1,9 @@
 package cell
 
-import "testing"
+import (
+	"bytes"
+	"testing"
+)
 
 func FuzzFromBOCMultiRoot(f *testing.F) {
 	valid := BeginCell().
@@ -65,5 +68,48 @@ func FuzzFromBOCMultiRoot(f *testing.F) {
 		if len(reparsed) == 0 {
 			t.Fatal("expected reparsed canonical boc to contain at least one root")
 		}
+	})
+}
+
+func FuzzOpenBOCView(f *testing.F) {
+	source := testBOCViewCellTree()
+	pruned, err := CreatePrunedBranch(source, 1, 0)
+	if err != nil {
+		f.Fatalf("create pruned branch: %v", err)
+	}
+	proof, err := CreateMerkleProof(BeginCell().MustStoreUInt(0x5A, 8).MustStoreRef(pruned).MustStoreRef(source).EndCell())
+	if err != nil {
+		f.Fatalf("create merkle proof: %v", err)
+	}
+
+	f.Add(source.ToBOC())
+	f.Add(proof.ToBOC())
+	f.Add(proof.ToBOCWithOptions(BOCSerializeOptions{
+		WithCRC32C:    true,
+		WithIndex:     true,
+		WithCacheBits: true,
+		WithTopHash:   true,
+		WithIntHashes: true,
+	}))
+	f.Add(testPrunedBOC(0b001, 0b001, 1, source))
+	f.Add(testPrunedBOC(0b111, 0b001, 1, source))
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		for _, opts := range []BOCViewOptions{
+			{BuildIndex: true, ValidateCRC: true},
+			{BuildIndex: true, TrustedHashes: true},
+		} {
+			view, err := OpenBOCView(bytes.NewReader(data), int64(len(data)), opts)
+			if err != nil {
+				continue
+			}
+			for idx := uint32(0); idx < view.Cells(); idx++ {
+				if _, err = view.Cell(idx); err != nil {
+					t.Fatalf("read cell #%d of an opened view: %v", idx, err)
+				}
+			}
+		}
+
+		_, _ = FromBOCWithOptions(data, BOCParseOptions{Lazy: true, AllowNonZeroLevelRoot: true})
 	})
 }

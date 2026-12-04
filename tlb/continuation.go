@@ -302,7 +302,14 @@ func (e *continuationEncoder) serializeControlRegisters(b *cell.Builder, registe
 	return nil
 }
 
-func parseContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
+	if depthLeft < 0 {
+		return nil, ErrStackDecodeLimit
+	}
+	if err := d.reserve(1); err != nil {
+		return nil, err
+	}
+
 	// VmCont is stored inline after stack tag #06. Only its recursive
 	// next/body/condition fields are stored in referenced cells.
 	prefix, err := slice.PreloadUInt(2)
@@ -312,9 +319,9 @@ func parseContinuation(slice *cell.Slice) (vm.Continuation, error) {
 
 	switch prefix {
 	case 0:
-		return parseOrdinaryContinuation(slice)
+		return d.parseOrdinaryContinuation(slice, depthLeft)
 	case 1:
-		return parseArgExtContinuation(slice)
+		return d.parseArgExtContinuation(slice, depthLeft)
 	case 2:
 		prefix, err = slice.PreloadUInt(4)
 		if err != nil {
@@ -328,7 +335,7 @@ func parseContinuation(slice *cell.Slice) (vm.Continuation, error) {
 		}
 		prefix, err = slice.PreloadUInt(5)
 		if err == nil && prefix == 0x14 {
-			return parseRepeatContinuation(slice)
+			return d.parseRepeatContinuation(slice, depthLeft)
 		}
 	case 3:
 		prefix, err = slice.PreloadUInt(4)
@@ -336,17 +343,17 @@ func parseContinuation(slice *cell.Slice) (vm.Continuation, error) {
 			return nil, fmt.Errorf("failed to load continuation prefix: %w", err)
 		}
 		if prefix == 0x0f {
-			return parsePushIntContinuation(slice)
+			return d.parsePushIntContinuation(slice, depthLeft)
 		}
 		prefix, err = slice.PreloadUInt(6)
 		if err == nil {
 			switch prefix {
 			case 0x30:
-				return parseUntilContinuation(slice)
+				return d.parseUntilContinuation(slice, depthLeft)
 			case 0x31:
-				return parseAgainContinuation(slice)
+				return d.parseAgainContinuation(slice, depthLeft)
 			case 0x32, 0x33:
-				return parseWhileContinuation(slice)
+				return d.parseWhileContinuation(slice, depthLeft)
 			}
 		}
 	}
@@ -357,13 +364,13 @@ func parseContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	return nil, fmt.Errorf("unknown continuation prefix")
 }
 
-func parseOrdinaryContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseOrdinaryContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(2); err != nil {
 		return nil, fmt.Errorf("failed to load ordinary continuation tag: %w", err)
 	}
-	data, err := parseControlData(slice)
+	data, err := d.parseControlData(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse ordinary continuation control data: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse ordinary continuation control data")
 	}
 	code, err := parseStackSlice(slice)
 	if err != nil {
@@ -373,17 +380,17 @@ func parseOrdinaryContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	return &vm.OrdinaryContinuation{Data: data, Code: code}, nil
 }
 
-func parseArgExtContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseArgExtContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(2); err != nil {
 		return nil, fmt.Errorf("failed to load envelope continuation tag: %w", err)
 	}
-	data, err := parseControlData(slice)
+	data, err := d.parseControlData(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse envelope continuation control data: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse envelope continuation control data")
 	}
-	next, err := parseContinuationRef(slice)
+	next, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse envelope continuation next: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse envelope continuation next")
 	}
 
 	return &vm.ArgExtContinuation{Data: data, Ext: next}, nil
@@ -408,7 +415,7 @@ func parseExcQuitContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	return &vm.ExcQuitContinuation{}, nil
 }
 
-func parseRepeatContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseRepeatContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(5); err != nil {
 		return nil, fmt.Errorf("failed to load repeat continuation tag: %w", err)
 	}
@@ -416,62 +423,62 @@ func parseRepeatContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load repeat continuation count: %w", err)
 	}
-	body, err := parseContinuationRef(slice)
+	body, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse repeat continuation body: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse repeat continuation body")
 	}
-	after, err := parseContinuationRef(slice)
+	after, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse repeat continuation after: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse repeat continuation after")
 	}
 
 	return &vm.RepeatContinuation{Count: int64(count), Body: body, After: after}, nil
 }
 
-func parseUntilContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseUntilContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(6); err != nil {
 		return nil, fmt.Errorf("failed to load until continuation tag: %w", err)
 	}
-	body, err := parseContinuationRef(slice)
+	body, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse until continuation body: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse until continuation body")
 	}
-	after, err := parseContinuationRef(slice)
+	after, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse until continuation after: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse until continuation after")
 	}
 
 	return &vm.UntilContinuation{Body: body, After: after}, nil
 }
 
-func parseAgainContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseAgainContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(6); err != nil {
 		return nil, fmt.Errorf("failed to load again continuation tag: %w", err)
 	}
-	body, err := parseContinuationRef(slice)
+	body, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse again continuation body: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse again continuation body")
 	}
 
 	return &vm.AgainContinuation{Body: body}, nil
 }
 
-func parseWhileContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseWhileContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	tag, err := slice.LoadUInt(6)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load while continuation tag: %w", err)
 	}
-	cond, err := parseContinuationRef(slice)
+	cond, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse while continuation condition: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse while continuation condition")
 	}
-	body, err := parseContinuationRef(slice)
+	body, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse while continuation body: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse while continuation body")
 	}
-	after, err := parseContinuationRef(slice)
+	after, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse while continuation after: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse while continuation after")
 	}
 
 	return &vm.WhileContinuation{
@@ -482,7 +489,7 @@ func parseWhileContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	}, nil
 }
 
-func parsePushIntContinuation(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parsePushIntContinuation(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	if _, err := slice.LoadUInt(4); err != nil {
 		return nil, fmt.Errorf("failed to load push-int continuation tag: %w", err)
 	}
@@ -490,15 +497,15 @@ func parsePushIntContinuation(slice *cell.Slice) (vm.Continuation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load push-int continuation value: %w", err)
 	}
-	next, err := parseContinuationRef(slice)
+	next, err := d.parseContinuationRef(slice, depthLeft)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse push-int continuation next: %w", err)
+		return nil, wrapStackDecodeError(err, "failed to parse push-int continuation next")
 	}
 
 	return &vm.PushIntContinuation{Int: value, Next: next}, nil
 }
 
-func parseContinuationRef(slice *cell.Slice) (vm.Continuation, error) {
+func (d *stackDecoder) parseContinuationRef(slice *cell.Slice, depthLeft int) (vm.Continuation, error) {
 	base, err := slice.LoadRefCell()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load continuation ref: %w", err)
@@ -507,7 +514,7 @@ func parseContinuationRef(slice *cell.Slice) (vm.Continuation, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load continuation ref cell: %w", err)
 	}
-	cont, err := parseContinuation(ref)
+	cont, err := d.parseContinuation(ref, depthLeft-1)
 	if err != nil {
 		return nil, err
 	}
@@ -518,7 +525,7 @@ func parseContinuationRef(slice *cell.Slice) (vm.Continuation, error) {
 	return cont, nil
 }
 
-func parseControlData(slice *cell.Slice) (vm.ControlData, error) {
+func (d *stackDecoder) parseControlData(slice *cell.Slice, depthLeft int) (vm.ControlData, error) {
 	data := vm.ControlData{NumArgs: vm.ControlDataAllArgs, CP: vm.CP}
 
 	hasArgs, err := slice.LoadBoolBit()
@@ -539,8 +546,8 @@ func parseControlData(slice *cell.Slice) (vm.ControlData, error) {
 	}
 	if hasStack {
 		serialized := NewStack()
-		if err = serialized.LoadFromCell(slice); err != nil {
-			return data, fmt.Errorf("failed to parse continuation stack: %w", err)
+		if err = d.loadStack(serialized, slice, depthLeft-1); err != nil {
+			return data, wrapStackDecodeError(err, "failed to parse continuation stack")
 		}
 		data.Stack, err = stackToVM(serialized)
 		if err != nil {
@@ -548,9 +555,9 @@ func parseControlData(slice *cell.Slice) (vm.ControlData, error) {
 		}
 	}
 
-	data.Save, err = parseControlRegisters(slice)
+	data.Save, err = d.parseControlRegisters(slice, depthLeft)
 	if err != nil {
-		return data, fmt.Errorf("failed to parse saved control registers: %w", err)
+		return data, wrapStackDecodeError(err, "failed to parse saved control registers")
 	}
 
 	hasCP, err := slice.LoadBoolBit()
@@ -571,7 +578,7 @@ func parseControlData(slice *cell.Slice) (vm.ControlData, error) {
 	return data, nil
 }
 
-func parseControlRegisters(slice *cell.Slice) (vm.Register, error) {
+func (d *stackDecoder) parseControlRegisters(slice *cell.Slice, depthLeft int) (vm.Register, error) {
 	var registers vm.Register
 	dict, err := slice.LoadDict(4)
 	if err != nil {
@@ -590,9 +597,12 @@ func parseControlRegisters(slice *cell.Slice) (vm.Register, error) {
 			return registers, fmt.Errorf("failed to load control register index: %w", err)
 		}
 		encoded := item.Value
-		value, err := ParseStackValue(&encoded)
+		if err = d.reserve(1); err != nil {
+			return registers, err
+		}
+		value, err := d.parseValue(&encoded, depthLeft-1)
 		if err != nil {
-			return registers, fmt.Errorf("failed to parse c%d: %w", index, err)
+			return registers, wrapStackDecodeError(err, "failed to parse c%d", index)
 		}
 		if encoded.BitsLeft() != 0 || encoded.RefsNum() != 0 {
 			return registers, fmt.Errorf("c%d has trailing data", index)

@@ -704,9 +704,6 @@ func transactionPrepareInitialPhases(acc *transactionRuntimeAccount, msg *tlb.Me
 	case tlb.MsgTypeExternalIn:
 		prepared.msgBalance = transactionZeroCurrencyBalance()
 		if importFee != nil && importFee.Sign() > 0 {
-			if prepared.balance.Cmp(importFee) < 0 {
-				return nil, errors.New("external import fees exceed account balance")
-			}
 			prepared.balance.Sub(prepared.balance, importFee)
 		}
 		prepared.applyStoragePhase(acc, storageFee, now, globalVersion, limits, false)
@@ -867,8 +864,12 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 	storageCell := storageBuilder.EndCell()
 
 	storageCellForStat := storageCell
-	extraCurrencyV2 := cfg.globalVersion() >= 10
-	if extraCurrencyV2 && extraCurrencies != nil && extraCurrencies.AsCell() != nil {
+	version := cfg.globalVersion()
+	extraCurrencyV2 := version >= 10
+	if version >= 18 && acc.isSpecial {
+		// Governance accounts record zero usage and have no stat root to carry.
+		storageCellForStat = nil
+	} else if extraCurrencyV2 && extraCurrencies != nil && extraCurrencies.AsCell() != nil {
 		// The stat form differs from storageCell only when an extra-currency
 		// dict is actually stored: with no dict both serializations store the
 		// same maybe-bit 0, so storageCell is reused as is.
@@ -953,6 +954,10 @@ func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellFo
 	// The flag describes this transaction only; the runtime copy it sits on
 	// can be a reused snapshot of the account.
 	acc.storageStatRecomputed = false
+	if storageCellForStat == nil {
+		return transactionUsage{}, tlb.StorageExtraNone{}, nil, nil, false, nil
+	}
+
 	version := cfg.globalVersion()
 	storeStorageDictHash := version >= 11 && !transactionIsMasterchain(acc.addr)
 
@@ -989,13 +994,17 @@ func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellFo
 	statAuthenticated := bindingMatches || hashMatches
 	useIncrementalStat := statAuthenticated
 
-	storageRefsUnchanged, err := transactionAccountStorageRefsUnchanged(oldStorageForStat, storageCellForStat)
-	if err != nil {
-		return transactionUsage{}, nil, nil, nil, false, err
+	oldCells := transactionStorageUsedUint64(acc.storageInfo.StorageUsed.CellsUsed)
+	recomputeStorage := oldCells == 0
+	if !recomputeStorage {
+		unchanged, err := transactionAccountStorageRefsUnchanged(oldStorageForStat, storageCellForStat)
+		if err != nil {
+			return transactionUsage{}, nil, nil, nil, false, err
+		}
+		recomputeStorage = !unchanged
 	}
-	storageRefsChanged := !storageRefsUnchanged
-	needMissingDict := storeStorageDictHash && oldDictHash == nil && transactionStorageUsedUint64(acc.storageInfo.StorageUsed.CellsUsed) > 25
-	if storageRefsChanged || needMissingDict {
+	needMissingDict := storeStorageDictHash && oldDictHash == nil && oldCells > 25
+	if recomputeStorage || needMissingDict {
 		stat, err := transactionInitAccountStorageStat(accountStorageStat, oldStorageForStat, acc.storageInfo.StorageUsed, oldDictHash, useIncrementalStat)
 		if err != nil {
 			return transactionUsage{}, nil, nil, nil, false, err

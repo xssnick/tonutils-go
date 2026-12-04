@@ -63,6 +63,23 @@ func TestBOCHashIndexZeroFingerprintSurvivesGrowth(t *testing.T) {
 	}
 }
 
+func TestBOCHashIndexResetAfterWrappedProbes(t *testing.T) {
+	index := newBOCHashIndex(4096)
+	for _, count := range []int{512, 1, 64, 0, 65, 31, 1} {
+		// The first slot is at the end of the table. All other insertions
+		// collide with it and wrap to slots whose position differs from fp.
+		for i := 0; i < count; i++ {
+			index.set(^uint32(0), uint32(i))
+		}
+		index.reset(0)
+		for slot, entry := range index.entries {
+			if entry != 0 {
+				t.Fatalf("reset of %d entries left slot %d occupied", count, slot)
+			}
+		}
+	}
+}
+
 func TestBOCHashIndexSerializationRoundTrip(t *testing.T) {
 	shared := BeginCell().MustStoreUInt(0xCAFE, 16).EndCell()
 	left := BeginCell().MustStoreUInt(0x11, 8).MustStoreRef(shared).EndCell()
@@ -79,8 +96,8 @@ func TestBOCHashIndexSerializationRoundTrip(t *testing.T) {
 	if bag.cellIndex != nil {
 		t.Fatal("serializer retained hash index after import")
 	}
-	if bag.cellList[bag.roots[0].idx].cell != root.rawCell() {
-		t.Fatal("in-place reorder did not preserve root remap")
+	if bag.cellList[bag.wireOrder[bag.cellCount-1-int(bag.roots[0].idx)]].cell != root.rawCell() {
+		t.Fatal("wire order did not preserve root remap")
 	}
 
 	for _, opts := range []BOCSerializeOptions{

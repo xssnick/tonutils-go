@@ -136,6 +136,10 @@ func remoteIPKey(addr net.Addr) remoteAddressKey {
 
 // defaultQUICConfig returns the default quic-go settings for TON connections.
 func defaultQUICConfig(limits Limits) *quicgo.Config {
+	uniLimit := int64(-1)
+	if limits.MessageUniStreams {
+		uniLimit = limits.MaxIncomingStreams
+	}
 	return &quicgo.Config{
 		Versions:                       []quicgo.Version{quicgo.Version1},
 		MaxIdleTimeout:                 15 * time.Second,
@@ -145,7 +149,7 @@ func defaultQUICConfig(limits Limits) *quicgo.Config {
 		InitialConnectionReceiveWindow: defaultInitialConnectionReceiveWindow,
 		MaxConnectionReceiveWindow:     defaultMaxConnectionReceiveWindow,
 		MaxIncomingStreams:             limits.MaxIncomingStreams,
-		MaxIncomingUniStreams:          -1,
+		MaxIncomingUniStreams:          uniLimit,
 	}
 }
 
@@ -162,6 +166,7 @@ type Server struct {
 	paths     *Gateway
 	limits    Limits
 	admission *streamAdmission
+	receive   *receiveAdmission
 
 	defaultID  Identity
 	identities *identityRegistry
@@ -223,11 +228,18 @@ func newServer(
 		)
 	}
 
+	var receive *receiveAdmission
+	if paths == nil {
+		receive = newReceiveAdmission(limits)
+	} else {
+		receive = paths.receive
+	}
 	s := &Server{
 		handler:         handler,
 		paths:           paths,
 		limits:          limits,
 		admission:       admission,
+		receive:         receive,
 		defaultID:       identities.defaultIdentity(),
 		identities:      identities,
 		quicConf:        defaultQUICConfig(limits),
@@ -238,6 +250,22 @@ func newServer(
 	}
 	s.tlsConf = s.buildTLSConfig()
 	return s
+}
+
+// SetPeerMTU changes the admission limit sampled at the start of each new
+// incoming stream. Nil restores the configured MaxObjectSize.
+func (s *Server) SetPeerMTU(classify PeerMTU) {
+	if classify == nil {
+		s.receive.peerMTU.Store(nil)
+		return
+	}
+	s.receive.peerMTU.Store(&classify)
+}
+
+// SetReceiveClassifier selects the egress class and, when configured, the
+// receive partition for authenticated peers. A nil classifier treats peers as ordinary.
+func (s *Server) SetReceiveClassifier(classifier ReceiveClassifier) {
+	s.receive.setClassifier(classifier)
 }
 
 // AddIdentity makes an Ed25519 identity available to new QUIC handshakes.
@@ -394,11 +422,23 @@ func (s *Server) serveConn(conn *quicgo.Conn) {
 		conn.CloseWithError(1, "local identity removed")
 		return
 	}
+	s.receive.addInbound(conn, [32]byte(peerKey), s.connRateLimiter)
+	defer s.receive.removeInbound(conn)
 	ctx := conn.Context()
+	receive := newReceiveConnection(s.limits, s.receive, [32]byte(peerKey))
+	receive.bindEgress(conn)
+	buffer := receive.trackInboundMemory()
+	defer buffer.close()
+	if s.receive.rejectOrdinaryInbound(conn) {
+		return
+	}
+
+	receive.idle = newInboundIdle(receive, conn, s.limits.OrdinaryInactivityTimeout)
+	defer receive.idle.stop()
 
 	var handler streamHandler
 	if s.paths != nil {
-		handler, err = s.paths.handlePath(ctx, local, peer, peerKey, conn)
+		handler, err = s.paths.handlePath(ctx, local, peer, peerKey, conn, receive)
 		if err != nil {
 			conn.CloseWithError(1, "path rejected")
 			return
@@ -407,7 +447,7 @@ func (s *Server) serveConn(conn *quicgo.Conn) {
 		handler = directStreamHandler{handler: s.handler, peerKey: peerKey}
 	}
 
-	serveConnStreams(ctx, conn, s.admission, s.limits, handler)
+	serveConnStreams(ctx, conn, s.admission, s.limits, handler, receive)
 }
 
 func (s *Server) localID(conn *quicgo.Conn) (adnlID, bool) {
@@ -441,55 +481,81 @@ func (h directStreamHandler) handleMessage(ctx context.Context, payload []byte) 
 	}
 }
 
-// The per-connection slot is taken BEFORE AcceptStream: quic-go returns
-// MAX_STREAMS credit only when an accepted stream completes, so not accepting is
-// QUIC-level backpressure, scoped to the one connection that is over budget.
-//
-// admission is the receiver-wide scope and is nil for connections we dialed:
-// outbound work must never be gated on inbound pressure, the same rule as
-// quic-server.cpp:653.
-func serveConnStreams(ctx context.Context, conn *quicgo.Conn, admission *streamAdmission, limits Limits, handler streamHandler) {
-	connection := newStreamAdmission(
-		limits.MaxConcurrentIncomingStreamsPerConnection,
-		limits.MaxBufferedIncomingBytesPerConnection,
-	)
-	guaranteed := limits.guaranteedStreamsPerConnection()
-
+// Accept at most one waiting stream of each kind. Both directions then compete
+// for the same connection and process budgets. An idle accept loop cannot
+// hold the only available handler slot.
+func serveConnStreams(ctx context.Context, conn *quicgo.Conn, admission *streamAdmission, limits Limits, handler streamHandler, receive *receiveConnection) {
+	if limits.MessageUniStreams {
+		go func() {
+			for {
+				st, err := conn.AcceptUniStream(ctx)
+				if err != nil || receive.admission.rejectOrdinaryInbound(conn) {
+					return
+				}
+				limit := receive.requestLimit(limits.MaxObjectSize)
+				lease := receive.acquireStream(ctx, admission, limits)
+				if lease == nil {
+					st.CancelRead(1)
+					continue
+				}
+				go func() {
+					defer receive.finishIncomingStream()
+					defer lease.release()
+					id, payload, err := readIncomingBoxedObject(st, limit, limits, lease)
+					if err != nil || id != idQuicMessage || !lease.dispatch() {
+						receive.admission.observeStreamReadError(conn, err)
+						st.CancelRead(1)
+						return
+					}
+					handler.handleMessage(ctx, payload)
+				}()
+			}
+		}()
+	}
 	for {
-		if !connection.acquireSlot(ctx.Done()) {
+		st, err := conn.AcceptStream(ctx)
+		if err != nil || receive.admission.rejectOrdinaryInbound(conn) {
 			return
 		}
-
-		st, err := conn.AcceptStream(ctx)
-		if err != nil {
-			connection.releaseSlot()
-			return // connection closed
+		requestLimits := limits
+		requestLimits.MaxObjectSize = receive.requestLimit(limits.MaxObjectSize)
+		lease := receive.acquireStream(ctx, admission, limits)
+		if lease == nil {
+			st.CancelRead(1)
+			st.CancelWrite(1)
+			continue
 		}
-
-		// A connection's first few concurrent streams never consult the shared pool,
-		// so no set of peers can starve another down to zero throughput.
-		// Reserve shared slots only for accepted streams: an idle accept loop must
-		// not hold shared capacity after its earlier handlers have finished.
-		lease := &streamAdmissionLease{connection: connection, admission: admission}
-		if admission != nil && connection.activeStreams() > guaranteed {
-			if !admission.acquireSlot(ctx.Done()) {
-				st.CancelRead(1)
-				st.CancelWrite(1)
-				connection.releaseSlot()
-				return
-			}
-			lease.globalSlot = true
-		}
-
 		go func() {
-			defer connection.releaseSlot()
-			serveAdmittedStream(ctx, st, lease, handler, limits)
+			defer receive.finishIncomingStream()
+			serveAdmittedStream(ctx, conn, st, lease, handler, requestLimits)
 		}()
 	}
 }
 
+func (c *receiveConnection) acquireStream(ctx context.Context, admission *streamAdmission, limits Limits) *streamAdmissionLease {
+	c.idle.touch()
+	lease := c.lease(admission)
+	if !c.connection.acquireSlot(ctx.Done(), lease.pendingUntil) {
+		return nil
+	}
+	if admission != nil && c.connection.activeStreams() > limits.guaranteedStreamsPerConnection() {
+		if !admission.acquireSlot(ctx.Done(), lease.pendingUntil) {
+			c.connection.releaseSlot()
+			return nil
+		}
+		lease.globalSlot = true
+	}
+	return lease
+}
+
+func (c *receiveConnection) finishIncomingStream() {
+	c.idle.touch()
+	c.connection.releaseSlot()
+}
+
 func serveAdmittedStream(
 	ctx context.Context,
+	conn *quicgo.Conn,
 	st *quicgo.Stream,
 	lease *streamAdmissionLease,
 	handler streamHandler,
@@ -499,6 +565,7 @@ func serveAdmittedStream(
 
 	id, payload, err := readIncomingBoxedObject(st, limits.MaxObjectSize, limits, lease)
 	if err != nil {
+		lease.peer.admission.observeStreamReadError(conn, err)
 		st.CancelRead(1)
 		st.Close()
 		return
@@ -506,16 +573,32 @@ func serveAdmittedStream(
 
 	switch id {
 	case idQuicQuery:
+		if !lease.dispatch() {
+			st.CancelWrite(1)
+			return
+		}
 		answer, herr := handler.handleQuery(st.Context(), payload)
+		lease.finishWork()
 		if herr != nil {
 			st.CancelWrite(1)
 			return
 		}
+		send, err := lease.peer.reserveSend(len(answer), false)
+		if err != nil {
+			st.CancelWrite(1)
+			return
+		}
+		defer send.release()
 		if err = writeAnswerWithIdleDeadline(st, answer, limits); err != nil {
 			st.CancelWrite(1)
 		}
 	case idQuicMessage:
+		if !lease.dispatch() {
+			st.CancelWrite(1)
+			return
+		}
 		handler.handleMessage(ctx, payload)
+		lease.finishWork()
 		// The C++ node replies with an empty, FIN-terminated stream.
 		_ = st.Close()
 	default:
@@ -528,7 +611,11 @@ func serveAdmittedStream(
 // flow-control credit is still cut off, a slow one that keeps draining is not.
 func writeAnswerWithIdleDeadline(st *quicgo.Stream, answer []byte, limits Limits) error {
 	w := &idleDeadlineWriter{st: st}
-	w.d.init(st.SetWriteDeadline, limits.StreamWriteTimeout(), limits.StreamTotalTimeout)
+	var hardStop time.Time
+	if limits.StreamTotalTimeout > 0 {
+		hardStop = time.Now().Add(limits.StreamTotalTimeout)
+	}
+	w.d.init(st.SetWriteDeadline, limits.StreamWriteTimeout(), hardStop)
 	defer func() { _ = st.SetWriteDeadline(time.Time{}) }()
 	return writeBoxedObjectVia(w, st, idQuicAnswer, answer)
 }
@@ -563,10 +650,12 @@ func (s *Server) Close() error {
 
 // Client is an outbound TON QUIC connection to a single peer.
 type Client struct {
-	conn          *quicgo.Conn
-	peerKey       ed25519.PublicKey
-	peer          adnlID
-	maxObjectSize int64
+	messageUniStreams bool
+	conn              *quicgo.Conn
+	peerKey           ed25519.PublicKey
+	peer              adnlID
+	maxObjectSize     int64
+	receive           *receiveConnection
 }
 
 // Dial establishes a TON QUIC connection to addr ("host:port"), authenticating
@@ -603,12 +692,18 @@ func dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer
 
 	// Before DialAddr opens its private UDP socket: passing the numeric endpoint
 	// keeps the fork's resolve-error path from leaking it.
-	conn, err := quicgo.DialAddr(ctx, remoteAddr.String(), tlsConf, defaultQUICConfig(limits))
+	conn, err := quicgo.DialAddr(ctx, remoteAddr.String(), tlsConf, dialQUICConfig(defaultQUICConfig(limits)))
 	if err != nil {
 		return nil, fmt.Errorf("quic: dial %s: %w", addr, err)
 	}
 
-	return authenticatedClient(conn, expectedPeerID, limits.MaxObjectSize)
+	client, err := authenticatedClient(conn, expectedPeerID, limits.MaxObjectSize, limits.MessageUniStreams)
+	if err != nil {
+		return nil, err
+	}
+	client.receive = newReceiveConnection(limits, newReceiveAdmission(limits), [32]byte(client.peerKey))
+	client.receive.bindEgress(conn)
+	return client, nil
 }
 
 func (s *Server) dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer ed25519.PublicKey) (*Client, error) {
@@ -646,11 +741,36 @@ func dialOn(
 		return nil, err
 	}
 
-	conn, err := tr.Dial(ctx, remoteAddr, tlsConf, conf)
+	conn, err := tr.Dial(ctx, remoteAddr, tlsConf, dialQUICConfig(conf))
 	if err != nil {
-		return nil, fmt.Errorf("quic: dial %s: %w", addr, err)
+		return nil, gatewayHandshakeError(ctx, addr, err)
 	}
-	return authenticatedClient(conn, expectedPeerID, maxObjectSize)
+	client, err := authenticatedClient(conn, expectedPeerID, maxObjectSize, conf.MaxIncomingUniStreams >= 0)
+	if err != nil {
+		return nil, gatewayHandshakeError(ctx, addr, err)
+	}
+	return client, nil
+}
+
+func gatewayHandshakeError(ctx context.Context, addr string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("quic: dial %s: %w: %w", addr, ctxErr, err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, quicgo.ErrTransportClosed) || errors.Is(err, quicgo.ErrServerClosed) || err == net.ErrClosed {
+		return fmt.Errorf("quic: dial %s: %w", addr, err)
+	}
+	return fmt.Errorf("%w for %s: %w", ErrHandshakeFailed, addr, err)
+}
+
+func dialQUICConfig(listener *quicgo.Config) *quicgo.Config {
+	if listener.MaxIncomingUniStreams < 0 {
+		return listener
+	}
+	dial := listener.Clone()
+	dial.MaxIncomingStreams = -1
+	dial.MaxIncomingUniStreams = -1
+	return dial
 }
 
 func clientTLSConfig(local Identity, expectedPeer ed25519.PublicKey) (*forktls.Config, adnlID, error) {
@@ -680,7 +800,7 @@ func clientTLSConfig(local Identity, expectedPeer ed25519.PublicKey) (*forktls.C
 	return tlsConf, expectedPeerID, nil
 }
 
-func authenticatedClient(conn *quicgo.Conn, expectedPeerID adnlID, maxObjectSize int64) (*Client, error) {
+func authenticatedClient(conn *quicgo.Conn, expectedPeerID adnlID, maxObjectSize int64, messageUniStreams bool) (*Client, error) {
 	peerKey, err := peerPublicKey(conn)
 	if err != nil {
 		conn.CloseWithError(1, "peer id")
@@ -692,7 +812,7 @@ func authenticatedClient(conn *quicgo.Conn, expectedPeerID adnlID, maxObjectSize
 		return nil, fmt.Errorf("quic: connected peer %s != expected %s", peer, expectedPeerID)
 	}
 
-	return &Client{conn: conn, peerKey: peerKey, peer: peer, maxObjectSize: maxObjectSize}, nil
+	return &Client{conn: conn, peerKey: peerKey, peer: peer, maxObjectSize: maxObjectSize, messageUniStreams: messageUniStreams}, nil
 }
 
 // PeerID returns a copy of the authenticated ADNL id of the remote endpoint.
@@ -703,6 +823,13 @@ func (c *Client) PeerKey() ed25519.PublicKey {
 	return append(ed25519.PublicKey(nil), c.peerKey...)
 }
 
+func (c *Client) localStreamDeadline(ctx context.Context) time.Time {
+	if deadline, ok := ctx.Deadline(); ok {
+		return deadline
+	}
+	return time.Now().Add(c.receive.admission.reservedTimeout)
+}
+
 // Query sends a quic.query and returns the quic.answer payload. A positive
 // maxAnswer is the whole boxed response stream cap and may exceed the default
 // object size.
@@ -710,6 +837,12 @@ func (c *Client) Query(ctx context.Context, payload []byte, maxAnswer int64) ([]
 	if err := validateBoxedObjectSize(payload, c.maxObjectSize); err != nil {
 		return nil, fmt.Errorf("quic: query: %w", err)
 	}
+
+	send, err := c.receive.reserveSend(len(payload), true)
+	if err != nil {
+		return nil, err
+	}
+	defer send.release()
 
 	// OpenStreamSync, not OpenStream: with the peer's MAX_STREAMS credit
 	// momentarily exhausted OpenStream turns ordinary backpressure into a hard
@@ -721,11 +854,10 @@ func (c *Client) Query(ctx context.Context, payload []byte, maxAnswer int64) ([]
 	stopCancel := cancelStreamOnContext(ctx, st)
 	defer stopCancel()
 
-	if dl, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(dl)
-	}
+	_ = st.SetDeadline(c.localStreamDeadline(ctx))
 
 	if err := writeBoxedObject(st, idQuicQuery, payload); err != nil {
+		st.CancelWrite(1)
 		st.CancelRead(1)
 		return nil, ctxErrOr(ctx, "write query", err)
 	}
@@ -734,7 +866,12 @@ func (c *Client) Query(ctx context.Context, payload []byte, maxAnswer int64) ([]
 	if limit <= 0 {
 		limit = c.maxObjectSize
 	}
-	id, ansPayload, err := readBoxedObject(st, limit)
+	var lease *streamAdmissionLease
+	if c.receive != nil && c.receive.admission.reserved != nil {
+		lease = c.receive.lease(nil)
+		defer lease.release()
+	}
+	id, ansPayload, err := readBoxedObjectAdmitted(st, limit, lease)
 	if err != nil {
 		st.CancelRead(1)
 		return nil, ctxErrOr(ctx, "read answer", err)
@@ -767,6 +904,35 @@ func (c *Client) sendMessageParts(ctx context.Context, prefix, body []byte) erro
 		return fmt.Errorf("quic: message: %w", err)
 	}
 
+	send, err := c.receive.reserveSend(payloadLen, true)
+	if err != nil {
+		return err
+	}
+	defer send.release()
+
+	if c.messageUniStreams {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		st, err := c.conn.OpenUniStream()
+		if err == nil {
+			cancel := context.AfterFunc(ctx, func() { st.CancelWrite(1) })
+			defer cancel()
+			_ = st.SetWriteDeadline(c.localStreamDeadline(ctx))
+			if err := writeBoxedObjectPartsVia(st, st, idQuicMessage, prefix, body); err != nil {
+				st.CancelWrite(1)
+				return ctxErrOr(ctx, "write one-way message", err)
+			}
+			return nil
+		}
+		// Older peers may grant only bidirectional credit. This is also the
+		// reference sender's policy when one-way credit has been exhausted.
+		var exhausted *quicgo.StreamLimitReachedError
+		if !errors.As(err, &exhausted) {
+			return ctxErrOr(ctx, "open one-way stream", err)
+		}
+	}
+
 	// See Query: waiting for stream credit under ctx beats failing the send.
 	st, err := c.conn.OpenStreamSync(ctx)
 	if err != nil {
@@ -775,10 +941,9 @@ func (c *Client) sendMessageParts(ctx context.Context, prefix, body []byte) erro
 	stopCancel := cancelStreamOnContext(ctx, st)
 	defer stopCancel()
 
-	if dl, ok := ctx.Deadline(); ok {
-		_ = st.SetDeadline(dl)
-	}
+	_ = st.SetWriteDeadline(c.localStreamDeadline(ctx))
 	if err := writeBoxedObjectParts(st, idQuicMessage, prefix, body); err != nil {
+		st.CancelWrite(1)
 		st.CancelRead(1)
 		return ctxErrOr(ctx, "write message", err)
 	}
@@ -806,6 +971,7 @@ func cancelStreamOnContext(ctx context.Context, st *quicgo.Stream) func() bool {
 
 // Close tears down the connection.
 func (c *Client) Close() error {
+	c.receive.closeEgress()
 	return c.conn.CloseWithError(0, "")
 }
 
@@ -837,7 +1003,7 @@ func writeBoxedObjectVia(w io.Writer, st *quicgo.Stream, id uint32, payload []by
 	return writeBoxedObjectPartsVia(w, st, id, nil, payload)
 }
 
-func writeBoxedObjectPartsVia(w io.Writer, st *quicgo.Stream, id uint32, prefix, body []byte) error {
+func writeBoxedObjectPartsVia(w io.Writer, st io.Closer, id uint32, prefix, body []byte) error {
 	payloadLen := len(prefix) + len(body)
 	if payloadLen < len(prefix) {
 		return fmt.Errorf("payload size overflow")
@@ -1048,9 +1214,7 @@ func releasePayloadReadBuffers(buffers []*[payloadReadChunk]byte) {
 	}
 }
 
-// Bounds a stream by how long it stays silent rather than by one absolute budget,
-// so a slow but progressing peer is never cut off while one that stops entirely
-// still is. total, when set, is the outer bound an idle window may not push past.
+// Idle windows can refresh on progress up to a fixed absolute deadline.
 type idleDeadline struct {
 	set  func(time.Time) error
 	idle time.Duration
@@ -1059,15 +1223,9 @@ type idleDeadline struct {
 	hardStop time.Time
 }
 
-func (d *idleDeadline) init(set func(time.Time) error, idle, total time.Duration) {
-	d.set = set
-	d.idle = idle
-
-	now := time.Now()
-	if total > 0 {
-		d.hardStop = now.Add(total)
-	}
-	d.arm(now)
+func (d *idleDeadline) init(set func(time.Time) error, idle time.Duration, hardStop time.Time) {
+	d.set, d.idle, d.hardStop = set, idle, hardStop
+	d.arm(time.Now())
 }
 
 func (d *idleDeadline) arm(now time.Time) {
@@ -1082,7 +1240,7 @@ func (d *idleDeadline) arm(now time.Time) {
 // Re-arms only once the window is more than half spent, so a large object does
 // not touch the deadline setter on every chunk.
 func (d *idleDeadline) progressed() {
-	if now := time.Now(); d.deadline.Sub(now) < d.idle/2 {
+	if now := time.Now(); d.deadline != d.hardStop && d.deadline.Sub(now) < d.idle/2 {
 		d.arm(now)
 	}
 }
@@ -1100,8 +1258,13 @@ func (w *idleDeadlineWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+type deadlineReader interface {
+	io.Reader
+	SetReadDeadline(time.Time) error
+}
+
 type idleDeadlineReader struct {
-	st *quicgo.Stream
+	st io.Reader
 	d  idleDeadline
 }
 
@@ -1113,14 +1276,11 @@ func (r *idleDeadlineReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Reads one object under an idle read deadline. An absolute budget would be an
-// implicit minimum bandwidth instead: at StreamReadTimeout=15s a 16 MiB broadcast
-// needed a sustained ~1.1 MB/s or it was killed mid-progress. The reference node
-// puts no timeout on inbound streams at all (quic-server.h), so an idle bound is
-// still stricter than C++.
-func readIncomingBoxedObject(st *quicgo.Stream, maxSize int64, limits Limits, lease *streamAdmissionLease) (uint32, []byte, error) {
+// A stream's class deadline starts at application acceptance and remains fixed
+// through slot acquisition and every read of the pending boxed object.
+func readIncomingBoxedObject(st deadlineReader, maxSize int64, limits Limits, lease *streamAdmissionLease) (uint32, []byte, error) {
 	r := &idleDeadlineReader{st: st}
-	r.d.init(st.SetReadDeadline, limits.StreamReadTimeout, limits.StreamTotalTimeout)
+	r.d.init(st.SetReadDeadline, limits.StreamReadTimeout, lease.pendingUntil)
 	id, payload, err := readBoxedObjectAdmitted(r, maxSize, lease)
 	if err == nil {
 		_ = st.SetReadDeadline(time.Time{})

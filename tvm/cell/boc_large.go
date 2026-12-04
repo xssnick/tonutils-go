@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/bits"
 )
 
 const (
@@ -689,10 +690,7 @@ func (s *largeBOCSerializer) computeSizes(mode int) (uint64, int, int) {
 		return 0, 0, 0
 	}
 
-	refByteSize := 0
-	for uint64(s.cellCount) >= (uint64(1) << uint(refByteSize*8)) {
-		refByteSize++
-	}
+	refByteSize := (bits.Len(uint(max(s.cellCount, len(s.roots)))) + 7) / 8
 
 	hashBytes := 0
 	if mode&bocModeWithTopHash != 0 {

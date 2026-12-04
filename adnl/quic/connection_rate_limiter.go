@@ -30,31 +30,47 @@ func (s *rateLimitState) full(now time.Time, capacity int, period time.Duration)
 	return s.readyAt.Before(now.Add(-emissionInterval))
 }
 
+type connectionSourceState struct {
+	rateLimitState
+	discouragedUntil time.Time
+	nextAllowed      time.Time
+}
+
 // newConnectionRateLimiter mirrors the C++ QUIC GCRA policy: a small burst
 // and sustained rate per source IP, followed by a high-capacity global guard.
 // Entries that have fully refilled are discarded periodically.
 type newConnectionRateLimiter struct {
 	mu sync.Mutex
 
-	perIPCapacity  int
-	perIPPeriod    time.Duration
-	globalCapacity int
-	globalPeriod   time.Duration
-	maxEntries     int
+	perIPCapacity       int
+	perIPPeriod         time.Duration
+	globalCapacity      int
+	globalPeriod        time.Duration
+	maxEntries          int
+	discouragedInterval time.Duration
+	forbiddenDuration   time.Duration
 
-	perIP     map[remoteAddressKey]rateLimitState
+	perIP     map[remoteAddressKey]connectionSourceState
 	global    rateLimitState
 	cleanupAt time.Time
 }
 
 func newConnectionRateLimits(limits Limits) *newConnectionRateLimiter {
+	interval, forbidden := limits.DiscouragedIPInterval, limits.ForbiddenIPCooldown
+	if interval == 0 {
+		interval = defaultDiscouragedIPInterval
+	}
+	if forbidden == 0 {
+		forbidden = defaultForbiddenIPCooldown
+	}
 	return &newConnectionRateLimiter{
+		discouragedInterval: interval, forbiddenDuration: forbidden,
 		perIPCapacity:  limits.NewConnectionRateLimitCapacity,
 		perIPPeriod:    limits.NewConnectionRateLimitPeriod,
 		globalCapacity: limits.GlobalNewConnectionRateLimitCapacity,
 		globalPeriod:   limits.GlobalNewConnectionRateLimitPeriod,
 		maxEntries:     limits.MaxConnectionRateLimiterEntries,
-		perIP:          make(map[remoteAddressKey]rateLimitState),
+		perIP:          make(map[remoteAddressKey]connectionSourceState),
 	}
 }
 
@@ -76,6 +92,10 @@ func (l *newConnectionRateLimiter) allowKeyAt(ip remoteAddressKey, now time.Time
 	if !exists && len(l.perIP) >= l.maxEntries {
 		return errConnectionRateLimiterFull
 	}
+	discouraged := now.Before(state.discouragedUntil)
+	if discouraged && now.Before(state.nextAllowed) {
+		return errNewConnectionRateLimited
+	}
 	if !state.take(now, l.perIPCapacity, l.perIPPeriod) {
 		l.scheduleCleanup(now)
 		return errNewConnectionRateLimited
@@ -84,6 +104,9 @@ func (l *newConnectionRateLimiter) allowKeyAt(ip remoteAddressKey, now time.Time
 		return errGlobalNewConnectionRateLimited
 	}
 
+	if discouraged {
+		state.nextAllowed = now.Add(l.discouragedInterval)
+	}
 	l.perIP[ip] = state
 	l.scheduleCleanup(now)
 	return nil
@@ -95,7 +118,7 @@ func (l *newConnectionRateLimiter) cleanup(now time.Time) {
 	}
 
 	for ip, state := range l.perIP {
-		if state.full(now, l.perIPCapacity, l.perIPPeriod) {
+		if !now.Before(state.discouragedUntil) && state.full(now, l.perIPCapacity, l.perIPPeriod) {
 			delete(l.perIP, ip)
 		}
 	}
@@ -110,4 +133,23 @@ func (l *newConnectionRateLimiter) scheduleCleanup(now time.Time) {
 	if l.cleanupAt.IsZero() {
 		l.cleanupAt = now.Add(connectionRateLimiterCleanupPeriod)
 	}
+}
+
+// A forbidden or evicted inbound source still gets opportunities to authenticate
+// another identity sharing its IP. Only accepted connections spend a throttle
+// slot, and a shorter verdict never truncates a longer one.
+func (l *newConnectionRateLimiter) discourageKeyAt(ip remoteAddressKey, now time.Time, duration time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cleanup(now)
+	state, found := l.perIP[ip]
+	if !found && len(l.perIP) >= l.maxEntries {
+		return
+	}
+	if until := now.Add(duration); until.After(state.discouragedUntil) {
+		state.discouragedUntil = until
+	}
+	state.nextAllowed = now.Add(l.discouragedInterval)
+	l.perIP[ip] = state
+	l.scheduleCleanup(now)
 }

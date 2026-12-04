@@ -1,6 +1,7 @@
 package adnl
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net"
@@ -15,6 +16,27 @@ type NetManager interface {
 	CloseConnection(gate *Gateway)
 	WritePacket(gate *Gateway, p []byte, addr net.Addr) (n int, err error)
 	Close()
+}
+
+// Native readers can classify root datagrams while their UDP receive order
+// is still known. Established channels can then share the original worker
+// intake. GetReaderChan retains its single-queue contract for readers
+// initialized with InitConnection.
+type rootPacketManager interface {
+	initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error
+}
+
+type gatewayPacketQueues struct {
+	identity []byte
+	packets  chan *UDPPacket
+	roots    chan *UDPPacket
+}
+
+func (q gatewayPacketQueues) destination(p *UDPPacket) chan *UDPPacket {
+	if q.roots != nil && p.n >= 32 && bytes.Equal(p.data[:32], q.identity) {
+		return q.roots
+	}
+	return q.packets
 }
 
 type SingleNetManager struct {
@@ -54,15 +76,23 @@ func (s *SingleNetManager) WritePacket(gate *Gateway, p []byte, addr net.Addr) (
 }
 
 func (s *SingleNetManager) InitConnection(gate *Gateway, addr string) error {
+	return s.initWithRootPackets(gate, addr, nil)
+}
+
+func (s *SingleNetManager) initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error {
 	conn, err := s.connector(addr)
 	if err != nil {
 		return err
 	}
 	s.conn = conn
+	queues := gatewayPacketQueues{packets: s.udpBuf, roots: roots}
+	if roots != nil {
+		queues.identity = gate.id
+	}
 
 	go readUDPPackets(s.globalCtx, conn, newPacketBatchConn(conn), &s.bufPool, func(p *UDPPacket) bool {
 		select {
-		case s.udpBuf <- p:
+		case queues.destination(p) <- p:
 			return true
 		default:
 			return false
@@ -164,12 +194,19 @@ func (m *MultiNetManager) GetReaderChan(gate *Gateway) <-chan *UDPPacket {
 }
 
 func (m *MultiNetManager) InitConnection(gate *Gateway, addr string) error {
+	return m.initWithRootPackets(gate, addr, nil)
+}
+
+func (m *MultiNetManager) initWithRootPackets(gate *Gateway, addr string, roots chan *UDPPacket) error {
 	m.mx.Lock()
 	defer m.mx.Unlock()
 
 	chPackets := make(chan *UDPPacket, PacketsBufferSize)
 	m.src[gate] = chPackets
-	m.processors[string(gate.GetID())] = chPackets
+	if roots == nil {
+		roots = chPackets
+	}
+	m.processors[string(gate.id)] = roots
 
 	gate.setupChannelCallbacks(func(ch *Channel) {
 		m.mx.Lock()
