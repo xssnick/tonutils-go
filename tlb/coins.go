@@ -211,6 +211,13 @@ func FromDecimal(val string, decimals int) (Coins, error) {
 
 	if len(s) == 2 {
 		loStr := s[1]
+		// big.Int SetString accepts a sign, so check that the fraction is plain digits
+		for _, sym := range loStr {
+			if sym < '0' || sym > '9' {
+				return Coins{}, errInvalid
+			}
+		}
+
 		// lo can have max {decimals} digits
 		if len(loStr) > decimals {
 			loStr = loStr[:decimals]
