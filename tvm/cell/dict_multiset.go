@@ -3,7 +3,13 @@ package cell
 import (
 	"fmt"
 	"sort"
+	"sync"
 )
+
+// dictMultisetParallelMinKeys is the smallest batch share worth a goroutine in
+// Dictionary.Multiset: a fork runs its two sides at once only when each holds
+// that many keys, as AugmentedDictionary.Multiset does.
+const dictMultisetParallelMinKeys = 16
 
 // Multiset applies a whole batch of updates in one merged pass over the tree.
 // The batch is sorted by key and descended together with the existing nodes,
@@ -23,12 +29,25 @@ import (
 // side of a fork merges the surviving sibling in, even when a later insert of
 // the same batch puts a key straight back under it — which is why a proof
 // shipped by a batch producer cannot serve a sequential consumer.
-func (d *Dictionary) Multiset(updates []DictBulkKV) error {
+//
+// parallelism is optional and defaults to 1. A larger value bounds the number
+// of goroutines that rebuild disjoint subtrees at once; a fork splits them
+// between its sides by their keys. The result is the same tree whatever the
+// value. A traced dictionary is updated on one goroutine, so that its events
+// keep their order.
+func (d *Dictionary) Multiset(updates []DictBulkKV, parallelism ...int) error {
 	if d == nil {
 		return fmt.Errorf("dict is nil")
 	}
+	workers, err := augmentedBulkParallelism(parallelism)
+	if err != nil {
+		return err
+	}
 	if len(updates) == 0 {
 		return nil
+	}
+	if d.trace != nil || d.root != nil && d.root.Trace() != nil {
+		workers = 1
 	}
 
 	keyBytes := int(d.keySz+7) / 8
@@ -45,7 +64,7 @@ func (d *Dictionary) Multiset(updates []DictBulkKV) error {
 		}
 	}
 
-	root, err := d.multisetNode(d.tracedRoot(), updates, 0, 0)
+	root, err := d.multisetNode(d.tracedRoot(), updates, 0, 0, min(workers, len(updates)))
 	if err != nil {
 		return err
 	}
@@ -61,8 +80,9 @@ func (d *Dictionary) Multiset(updates []DictBulkKV) error {
 // label the caller has already consumed: branch resolves d.keySz-pos+skip
 // bits and the first skip of them are known to match the path walked so far.
 // A non-zero skip appears when the old node's label outlives the batch's
-// common prefix and the node is pushed down under a new fork.
-func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip uint) (*Cell, error) {
+// common prefix and the node is pushed down under a new fork. workers is how
+// many goroutines the subtree may use.
+func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip uint, workers int) (*Cell, error) {
 	remaining := d.keySz - pos
 	if branch == nil {
 		return d.multisetBuild(items, pos)
@@ -141,7 +161,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if err != nil {
 			return nil, err
 		}
-		updated, err := d.multisetNode(target, items, pos+matched+1, 0)
+		updated, err := d.multisetNode(target, items, pos+matched+1, 0, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -169,7 +189,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if side != 0 {
 			own, fresh = fresh, own
 		}
-		moved, err := d.multisetNode(branch, own, pos+matched+1, skip+matched+1)
+		moved, err := d.multisetNode(branch, own, pos+matched+1, skip+matched+1, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -210,13 +230,35 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 	if err != nil {
 		return nil, err
 	}
-	left, err := d.multisetNode(leftRef, items[:mid], pos+matched+1, 0)
-	if err != nil {
-		return nil, err
-	}
-	right, err := d.multisetNode(rightRef, items[mid:], pos+matched+1, 0)
-	if err != nil {
-		return nil, err
+	var left, right *Cell
+	if workers > 1 && mid >= dictMultisetParallelMinKeys && len(items)-mid >= dictMultisetParallelMinKeys {
+		// The two sides share no node, and each gets its part of the workers
+		// by its keys. The left side reports its error first, as it does on
+		// one goroutine.
+		leftWorkers := max(1, min(workers*mid/len(items), workers-1))
+		var leftErr error
+		var wait sync.WaitGroup
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+
+			left, leftErr = d.multisetNode(leftRef, items[:mid], pos+matched+1, 0, leftWorkers)
+		}()
+		right, err = d.multisetNode(rightRef, items[mid:], pos+matched+1, 0, workers-leftWorkers)
+		wait.Wait()
+		if leftErr != nil {
+			return nil, leftErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if left, err = d.multisetNode(leftRef, items[:mid], pos+matched+1, 0, workers); err != nil {
+			return nil, err
+		}
+		if right, err = d.multisetNode(rightRef, items[mid:], pos+matched+1, 0, workers); err != nil {
+			return nil, err
+		}
 	}
 	if left == leftRef && right == rightRef {
 		if reuse, err := d.canReuseMultisetNode(&node, branch, remaining, skip); err != nil || reuse {
