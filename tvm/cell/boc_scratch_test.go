@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"math/rand"
 	"sync"
 	"testing"
 )
@@ -138,12 +139,8 @@ func TestBOCPackageSerializationAPIsConcurrent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("serialize single-root reference: %v", err)
 	}
-	wantFileBOC, err := new(BOCScratch).Serialize([]*Cell{root}, BOCSerializeOptions{
-		WithIndex:     true,
-		WithCRC32C:    true,
-		WithIntHashes: true,
-		WithCacheBits: true,
-	})
+	blockRoot := randomBlockRoot(t, rand.New(rand.NewSource(31)), blockInfoFlagNoIntHashes)
+	wantFileBOC, err := new(BOCScratch).Serialize([]*Cell{blockRoot}, blockMode23Options())
 	if err != nil {
 		t.Fatalf("serialize file-hash reference: %v", err)
 	}
@@ -195,7 +192,9 @@ func TestBOCPackageSerializationAPIsConcurrent(t *testing.T) {
 						err = fmt.Errorf("Cell.AppendBOCWithOptions output differs")
 					}
 				case 5:
-					if got := ComputeFileHash(root); !bytes.Equal(got, wantFileHash[:]) {
+					var got [sha256.Size]byte
+					got, err = ComputeFileHash(blockRoot)
+					if err == nil && got != wantFileHash {
 						err = fmt.Errorf("ComputeFileHash output differs")
 					}
 				}

@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"sync"
@@ -75,19 +76,15 @@ func (s *BOCScratch) write(w io.Writer, roots []*Cell, opts BOCSerializeOptions)
 	return bag.writeTo(w, opts.mode())
 }
 
-func (s *BOCScratch) fileHash(root *Cell, opts BOCSerializeOptions) []byte {
+func (s *BOCScratch) fileHash(root *Cell, opts BOCSerializeOptions) ([sha256.Size]byte, error) {
 	bag, err := s.prepare([]*Cell{root}, opts.CellsCountHint)
-	if err != nil || bag == nil {
+	if err != nil {
 		s.clearCells()
-		return nil
+		return [sha256.Size]byte{}, err
 	}
 	defer s.clearCells()
 
-	fileHash, ok := bag.computeFileHash(opts.mode())
-	if !ok {
-		return nil
-	}
-	return fileHash
+	return bag.computeFileHash(opts.mode())
 }
 
 func (s *BOCScratch) prepare(roots []*Cell, cellsCountHint int) (*bocSerializer, error) {

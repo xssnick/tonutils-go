@@ -93,8 +93,12 @@ func TestComputeFileHash_ReferenceFixture(t *testing.T) {
 	}
 
 	wantSHA := sha256.Sum256(gotBOC)
-	if got := ComputeFileHash(root); !bytes.Equal(got, wantSHA[:]) {
-		t.Fatalf("unexpected canonical file hash, got %x want %x", got, wantSHA[:])
+	got, err := ComputeFileHash(root)
+	if err != nil {
+		t.Fatalf("failed to compute file hash: %v", err)
+	}
+	if got != wantSHA {
+		t.Fatalf("unexpected canonical file hash, got %x want %x", got, wantSHA)
 	}
 }
 

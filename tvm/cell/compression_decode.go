@@ -395,31 +395,27 @@ func (g *decompressedBOCGraph) roots() []*Cell {
 // serializer is fed the already-deduplicated decompression graph directly,
 // skipping the per-cell hash lookups a fresh ToBOCWithOptions pass would do.
 // The produced bytes are identical to ToBOCWithOptions over the same roots.
+//
+// A block has no fixed options: use DecompressBlockBOC for one.
 func DecompressBOCSerialized(data []byte, maxSize int, state *Cell, opts BOCSerializeOptions) ([]*Cell, []byte, error) {
 	if len(data) == 0 {
 		return nil, nil, fmt.Errorf("can't decompress empty data")
 	}
 
-	var graph *decompressedBOCGraph
-	var err error
-	switch CompressionAlgorithm(data[0]) {
-	case CompressionBaselineLZ4:
+	if CompressionAlgorithm(data[0]) == CompressionBaselineLZ4 {
 		roots, err := decompressBaselineLZ4(data[1:], maxSize)
 		if err != nil {
 			return nil, nil, err
 		}
+
 		boc, err := ToBOCWithOptionsErr(roots, opts)
 		if err != nil {
 			return nil, nil, err
 		}
 		return roots, boc, nil
-	case CompressionImprovedStructureLZ4:
-		graph, err = decompressImprovedStructureLZ4Graph(data[1:], maxSize, false, nil)
-	case CompressionImprovedStructureLZ4WithState:
-		graph, err = decompressImprovedStructureLZ4Graph(data[1:], maxSize, true, state)
-	default:
-		return nil, nil, fmt.Errorf("unknown compression algorithm")
 	}
+
+	graph, err := decompressStructureGraph(data, maxSize, state)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -431,6 +427,74 @@ func DecompressBOCSerialized(data []byte, maxSize int, state *Cell, opts BOCSeri
 	return graph.roots(), boc, nil
 }
 
+// DecompressBlockBOC decompresses a payload holding exactly one root, a block,
+// and serializes it into its canonical file bytes in the same pass. The mode
+// comes from the decompressed root (BlockBOCOptions), which is why a block
+// cannot go through DecompressBOCSerialized: its options are not known before
+// the root is. The bytes are identical to ToBlockBOC over the returned root.
+//
+// A payload with another number of roots is rejected; a root that is not a
+// block fails with ErrNotBlock. The root level is not checked.
+func DecompressBlockBOC(data []byte, maxSize int, state *Cell) (*Cell, []byte, error) {
+	if len(data) == 0 {
+		return nil, nil, fmt.Errorf("can't decompress empty data")
+	}
+
+	if CompressionAlgorithm(data[0]) == CompressionBaselineLZ4 {
+		roots, err := decompressBaselineLZ4(data[1:], maxSize)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(roots) != 1 {
+			return nil, nil, fmt.Errorf("expected 1 root in boc, got %d", len(roots))
+		}
+
+		boc, err := ToBlockBOC(roots[0], 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		return roots[0], boc, nil
+	}
+
+	graph, err := decompressStructureGraph(data, maxSize, state)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return serializeBlockGraph(graph)
+}
+
+func decompressStructureGraph(data []byte, maxSize int, state *Cell) (*decompressedBOCGraph, error) {
+	switch CompressionAlgorithm(data[0]) {
+	case CompressionImprovedStructureLZ4:
+		return decompressImprovedStructureLZ4Graph(data[1:], maxSize, false, nil)
+	case CompressionImprovedStructureLZ4WithState:
+		return decompressImprovedStructureLZ4Graph(data[1:], maxSize, true, state)
+	default:
+		return nil, fmt.Errorf("unknown compression algorithm")
+	}
+}
+
+// serializeBlockGraph serializes a single-root graph as a block, with the mode
+// taken from the root that the graph already holds.
+func serializeBlockGraph(g *decompressedBOCGraph) (*Cell, []byte, error) {
+	if len(g.rootIndexes) != 1 {
+		return nil, nil, fmt.Errorf("expected 1 root in boc, got %d", len(g.rootIndexes))
+	}
+	root := g.nodes[g.rootIndexes[0]]
+
+	opts, err := BlockBOCOptions(root)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	boc, err := serializeDecompressedGraph(g, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return root, boc, nil
+}
+
 // ReserializeBOC parses a BoC and serializes the same cells with opts in one
 // go, feeding the serializer the parser's reference graph directly so the
 // generic per-cell hash-dedup import pass is skipped. For deduplicated inputs
@@ -438,7 +502,36 @@ func DecompressBOCSerialized(data []byte, maxSize int, state *Cell, opts BOCSeri
 // to ToBOCWithOptions over the parsed roots; inputs carrying duplicate cells
 // keep their duplicates, so callers that verify an exact file hash should
 // fall back to ToBOCWithOptions on mismatch.
+//
+// A block has no fixed options: use ReserializeBlockBOC for one.
 func ReserializeBOC(data []byte, opts BOCSerializeOptions) ([]*Cell, []byte, error) {
+	roots, graph, err := parseBOCRefGraph(data)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	boc, err := serializeDecompressedGraph(graph, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	return roots, boc, nil
+}
+
+// ReserializeBlockBOC parses a single-root BoC holding a block and serializes
+// it into its canonical file bytes in the same pass, with the mode taken from
+// the parsed root (BlockBOCOptions). Like ReserializeBOC it keeps duplicate
+// cells of a non-deduplicated input, so a caller verifying a file hash falls
+// back to ToBlockBOC over the returned root on mismatch.
+func ReserializeBlockBOC(data []byte) (*Cell, []byte, error) {
+	_, graph, err := parseBOCRefGraph(data)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return serializeBlockGraph(graph)
+}
+
+func parseBOCRefGraph(data []byte) ([]*Cell, *decompressedBOCGraph, error) {
 	sink := &bocRefGraphSink{}
 	roots, flat, err := parseBOCMultiRoot(NewBOCNoCopyReader(data), BOCParseOptions{refGraphSink: sink})
 	if err != nil {
@@ -451,16 +544,13 @@ func ReserializeBOC(data []byte, opts BOCSerializeOptions) ([]*Cell, []byte, err
 		nodes[i] = &flat[i]
 		refsCnt[i] = flat[i].refsCount()
 	}
-	boc, err := serializeDecompressedGraph(&decompressedBOCGraph{
+
+	return roots, &decompressedBOCGraph{
 		nodes:       nodes,
 		graph:       sink.graph,
 		refsCnt:     refsCnt,
 		rootIndexes: sink.rootIndexes,
-	}, opts)
-	if err != nil {
-		return nil, nil, err
-	}
-	return roots, boc, nil
+	}, nil
 }
 
 // serializeDecompressedGraph builds the BoC serializer cell list straight
