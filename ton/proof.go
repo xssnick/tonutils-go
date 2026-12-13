@@ -104,12 +104,17 @@ func CheckBlockShardStateProof(proof []*cell.Cell, blockRootHash []byte) (*tlb.S
 		return nil, fmt.Errorf("incorrect block proof: %w", err)
 	}
 
-	upd, err := block.StateUpdate.PeekRef(1)
+	// Both state update formats commit to the new state hash in their header;
+	// only the header knows where. A compact update additionally has to carry
+	// its right MerkleProof child in the block proof. The block was parsed from
+	// the raw proof body, so the update is viewed at the block's own level
+	// first: what the proof pruned below it must not count as its level.
+	upd, err := cell.UnpackMerkleUpdateHeader(block.StateUpdate.Virtualize(0))
 	if err != nil {
-		return nil, fmt.Errorf("failed to load state update ref: %w", err)
+		return nil, fmt.Errorf("failed to load state update header: %w", err)
 	}
 
-	shardStateProofData, err := cell.UnwrapProof(proof[1], upd.Hash(0))
+	shardStateProofData, err := cell.UnwrapProof(proof[1], upd.NewHash[:])
 	if err != nil {
 		return nil, fmt.Errorf("incorrect shard state proof: %w", err)
 	}

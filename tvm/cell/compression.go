@@ -2,6 +2,7 @@ package cell
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math/big"
 	"math/bits"
@@ -388,7 +389,15 @@ type prunedBranchCell struct {
 	payload [2 + hashSize + depthSize]byte
 }
 
+// errPrunedBranchLevel is the failure of cutting a boundary below three nested
+// Merkle cells: its level would be merkle_depth+1 = 4, and a cell has three.
+var errPrunedBranchLevel = errors.New("pruned branch level exceeds 3")
+
 func buildPrunedBranchFromCellAtDepth(source *Cell, newLevel, virtLevel int, arena *proofCellArena) (*Cell, error) {
+	if newLevel > _DataCellMaxLevel {
+		return nil, errPrunedBranchLevel
+	}
+
 	virtLevel = max(0, min(virtLevel, _DataCellMaxLevel))
 	levelMask := source.getLevelMask().Apply(virtLevel)
 	level := levelMask.GetLevel()

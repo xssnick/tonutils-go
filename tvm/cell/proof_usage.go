@@ -312,10 +312,21 @@ type merkleProofPruneBuildState struct {
 	// tree, where every leaf is loaded, and the update's own callback never
 	// declines a resident leaf.
 	pruneUnloadedLeaves bool
+
+	// deferDeepBoundary, when set, is called for a cell the callback pruned at a
+	// Merkle depth where no boundary can be cut (its level would exceed 3), and
+	// the cell itself then stands in the proof body unopened instead of the
+	// walk failing. Only the compact update sets it, and its post-pass decides
+	// whether that position survives; see compactMerkleUpdateRelink.
+	deferDeepBoundary func(hash Hash)
 }
 
 // prunedBranch builds the boundary for a cell the callback declined.
 func (s *merkleProofPruneBuildState) prunedBranch(c *Cell, newLevel int) (*Cell, error) {
+	if newLevel > _DataCellMaxLevel && s.deferDeepBoundary != nil {
+		s.deferDeepBoundary(c.HashKey())
+		return c, nil
+	}
 	if s.pruneUnloadedLeaves {
 		return buildPrunedBranchFromCellAtDepth(c, newLevel, _DataCellMaxLevel, s.arena)
 	}
@@ -651,6 +662,7 @@ func (s *merkleProofPruneBuildState) parallelTask(workers, hint int) *merkleProo
 		parallelism:         workers,
 		parallel:            s.parallel,
 		pruneUnloadedLeaves: s.pruneUnloadedLeaves,
+		deferDeepBoundary:   s.deferDeepBoundary,
 	}
 	// The branch memoises into the walk's shared slab: the depth-planned hint
 	// splits the worker budget well but the storage badly, and the slab is what

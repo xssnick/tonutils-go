@@ -61,6 +61,51 @@ func (t *merkleUpdateHashTable[V]) init(hint int) {
 	t.entries = make([]merkleUpdateHashEntry[V], 0, hint)
 }
 
+// reset empties the table for a new use expecting hint entries, keeping its
+// storage when that fits and is not far larger than asked for: clearing the
+// slots of a table sized for a much bigger use would cost more than a new one.
+func (t *merkleUpdateHashTable[V]) reset(hint int) {
+	slots := 16
+	for slots < 2*hint {
+		slots *= 2
+	}
+	if len(t.slots) < slots || len(t.slots) > 4*slots || cap(t.entries) < hint {
+		t.init(hint)
+		return
+	}
+
+	clear(t.slots)
+	t.entries = t.entries[:0]
+}
+
+// index returns the position of hash in entries, appending an entry holding
+// value when the hash is absent, and reports whether it appended. One probe
+// sequence serves both outcomes. The table must be initialized.
+func (t *merkleUpdateHashTable[V]) index(hash Hash, value V) (int, bool) {
+	mask := len(t.slots) - 1
+	pos := int(usageCellFingerprint(hash)) & mask
+	for {
+		slot := t.slots[pos]
+		if slot == 0 {
+			break
+		}
+		if t.entries[slot-1].hash == hash {
+			return int(slot - 1), false
+		}
+		pos = (pos + 1) & mask
+	}
+
+	t.entries = append(t.entries, merkleUpdateHashEntry[V]{hash: hash, value: value})
+	if len(t.entries)*2 > len(t.slots) {
+		// grow re-places every entry, the new one included.
+		t.grow()
+	} else {
+		t.slots[pos] = uint32(len(t.entries))
+	}
+
+	return len(t.entries) - 1, true
+}
+
 func (t *merkleUpdateHashTable[V]) lookup(hash Hash) (V, bool) {
 	if len(t.slots) == 0 {
 		var zero V
@@ -140,6 +185,21 @@ func (t *merkleUpdateVisitTable[V]) init(hint int) {
 	}
 	t.slots = make([]uint32, slots)
 	t.entries = make([]merkleUpdateVisitEntry[V], 0, hint)
+}
+
+// reset is merkleUpdateHashTable.reset for the visit table.
+func (t *merkleUpdateVisitTable[V]) reset(hint int) {
+	slots := 16
+	for slots < 2*hint {
+		slots *= 2
+	}
+	if len(t.slots) < slots || len(t.slots) > 4*slots || cap(t.entries) < hint {
+		t.init(hint)
+		return
+	}
+
+	clear(t.slots)
+	t.entries = t.entries[:0]
 }
 
 func (t *merkleUpdateVisitTable[V]) lookup(key merkleUpdateVisitKey) (V, bool) {
@@ -393,12 +453,30 @@ func merkleUpdateVerdict(
 	}, nil
 }
 
+// MayApplyMerkleUpdate reports whether from is the state update applies to,
+// for either format. A MERKLE_UPDATE is matched by the hash of its old side as
+// before; a compact update has its header validated and is matched by hash and
+// depth (MerkleUpdateHeader.CheckOldRoot), with the typed errors of the compact
+// helpers. Nothing below from is read.
 func MayApplyMerkleUpdate(from, update *Cell) error {
 	if from == nil {
 		return fmt.Errorf("from cell is nil")
 	}
 	if from.Level() != 0 {
 		return fmt.Errorf("level of update or from is not zero")
+	}
+
+	loaded, err := update.load()
+	if err != nil {
+		return fmt.Errorf("%w: failed to load cell: %w", ErrMerkleUpdateInvalid, err)
+	}
+	// A nil update is left to the check below, which has always reported it.
+	if loaded != nil && !loaded.IsSpecial() {
+		header, _, err := unpackCompactMerkleUpdateHeader(loaded)
+		if err != nil {
+			return err
+		}
+		return header.CheckOldRoot(from)
 	}
 
 	updateFrom, _, err := merkleUpdateRootRefs(update, false)
