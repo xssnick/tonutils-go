@@ -106,13 +106,17 @@ func TestAdditionalCellSliceErrorAndSpecialBranches(t *testing.T) {
 			assertCellSliceVMErrorCode(t, err, vmerr.CodeVirtualization)
 		}
 
+		// A proof boundary is not a special cell XLOAD can report on: both
+		// forms abort, and the quiet one pushes no flag.
 		st = newCellSliceState()
 		pushCellSliceCell(t, st, pruned)
-		if err := XLOADQ().Interpret(st); err != nil {
-			t.Fatalf("XLOADQ on virtualized pruned cell should fail quietly: %v", err)
+		if err := XLOADQ().Interpret(st); err == nil {
+			t.Fatal("expected XLOADQ on virtualized pruned cell to abort")
+		} else {
+			assertCellSliceVMErrorCode(t, err, vmerr.CodeVirtualization)
 		}
-		if popCellSliceBool(t, st) {
-			t.Fatal("expected XLOADQ failure flag on virtualized pruned cell")
+		if st.Stack.Len() != 0 {
+			t.Fatalf("XLOADQ pushed %d values before aborting on a virtualized pruned cell", st.Stack.Len())
 		}
 
 		st = newCellSliceState()
@@ -120,7 +124,7 @@ func TestAdditionalCellSliceErrorAndSpecialBranches(t *testing.T) {
 		if err := XLOAD().Interpret(st); err == nil {
 			t.Fatal("expected XLOAD on virtualized pruned cell to fail")
 		} else {
-			assertCellSliceVMErrorCode(t, err, vmerr.CodeCellUnderflow)
+			assertCellSliceVMErrorCode(t, err, vmerr.CodeVirtualization)
 		}
 
 		st = newCellSliceState()

@@ -245,12 +245,12 @@ func prepareParsedMessage(msgCell *cell.Cell, msg tlb.Message, verify bool) (*Pr
 			return nil, errors.New("referenced message body is special")
 		}
 	}
-	if err = transactionValidateMessageStateInitLibs(&msg); err != nil {
+	if err = transactionValidateMessageStateInitLibs(&msg, layout.stateInitInRef); err != nil {
 		return nil, err
 	}
 	prepared := &PreparedMessage{cell: msgCell, msg: msg}
 	if msg.MsgType == tlb.MsgTypeExternalIn {
-		stats, err := transactionMessageStats(msgCell)
+		stats, err := transactionMessageStats(msgCell, false)
 		if err != nil {
 			return nil, err
 		}
@@ -1177,6 +1177,7 @@ func (tvm *TVM) executeTransactionMessage(acc *transactionRuntimeAccount, env *t
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,
+		virtualizationFatal:         true,
 	}, libraries...)
 }
 
@@ -1218,6 +1219,7 @@ func (tvm *TVM) executeTickTockTransaction(acc *transactionRuntimeAccount, isToc
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,
+		virtualizationFatal:         true,
 	}, libraries...)
 }
 

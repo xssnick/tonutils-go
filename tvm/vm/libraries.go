@@ -261,9 +261,6 @@ func (s *State) ResolveLibraryCell(cl *cell.Cell) (*cell.Cell, error) {
 	current := cl
 	var loadedSlice *cell.Slice
 	if cl.IsLazy() {
-		// the special-cell load is raw here: no virtualization check happens,
-		// so a virtualized pruned branch is just a special non-library cell
-		// and falls through to the cell underflow below
 		loadedSlice = new(cell.Slice)
 		if err := s.Cells.beginParseWithGasTraceInto(cl, cl.Trace(), loadedSlice, true); err != nil {
 			return nil, err
@@ -273,7 +270,20 @@ func (s *State) ResolveLibraryCell(cl *cell.Cell) (*cell.Cell, error) {
 			return current, nil
 		}
 	} else if !cl.IsSpecial() {
+		// The contract may never open the returned cell, but the kind check
+		// already depends on its contents, so a proof must include it. The load
+		// is charged above, so the gas listener must not see it again.
+		cl.Trace().WithoutTrace(s.Cells.Trace()).NotifyLoad(cl)
 		return cl, nil
+	}
+
+	// The reference calls load_cell here and does not check virtualization, so
+	// it would treat a proof boundary as a pruned cell the contract can observe.
+	// Abort instead: the outcome on a proof must not differ from the outcome on
+	// the full state. The check runs on the materialized cell because a lazy
+	// placeholder always looks pruned.
+	if current.GetType() == cell.PrunedCellType && current.IsVirtualized() && current.EffectiveLevel() < current.ActualLevel() {
+		return nil, vmerr.Virtualization(1)
 	}
 
 	switch current.GetType() {

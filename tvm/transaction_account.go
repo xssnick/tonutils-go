@@ -13,6 +13,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	"github.com/xssnick/tonutils-go/tvm/vm"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 // PreparedAccount is an account state parsed once into the representation the
@@ -1373,6 +1374,11 @@ func (c *transactionStorageUsageCounter) add(cl *cell.Cell) error {
 		return err
 	}
 	loaded := sl.BaseCell()
+	// The walk this one stands in for loads every cell it counts
+	// (AccountStorageStat::add_cell), so a proof boundary ends it the same way.
+	if sl.IsSpecial() && transactionProofBoundary(sl.RawCell()) {
+		return vmerr.Virtualization(1)
+	}
 	refsNum := sl.RefsNum()
 	for i := 0; i < refsNum; i++ {
 		ref, err := sl.LoadRefCell()
@@ -1535,6 +1541,12 @@ func (s *transactionAccountStorageStat) addCell(c *cell.Cell) (uint32, error) {
 		return 0, err
 	}
 	loaded := sl.BaseCell()
+	// A cell the dictionary does not know is loaded to be counted
+	// (load_cell_slice_special in AccountStorageStat::add_cell): a proof
+	// boundary there is a virtualization error, not a leaf of the state.
+	if sl.IsSpecial() && transactionProofBoundary(sl.RawCell()) {
+		return 0, vmerr.Virtualization(1)
+	}
 	var refs [4]*cell.Cell
 	refsNum := sl.RefsNum()
 	for i := 0; i < refsNum; i++ {
@@ -1596,6 +1608,11 @@ func (s *transactionAccountStorageStat) removeCell(c *cell.Cell) error {
 		return err
 	}
 	loaded := sl.BaseCell()
+	// AccountStorageStat::remove_cell loads the cell whose last reference
+	// goes away the same way add_cell loads a new one.
+	if sl.IsSpecial() && transactionProofBoundary(sl.RawCell()) {
+		return vmerr.Virtualization(1)
+	}
 	var refs [4]*cell.Cell
 	refsNum := sl.RefsNum()
 	for i := 0; i < refsNum; i++ {
@@ -2183,15 +2200,27 @@ func transactionMessageStateInit(msg *tlb.Message) *tlb.StateInit {
 	}
 }
 
-func transactionValidateMessageStateInitLibs(msg *tlb.Message) error {
+// transactionValidateMessageStateInitLibs is the StateInitWithLibs validation
+// of a message: the library dictionary is walked node by node under its own
+// budget of 1024 cells. A referenced StateInit is validated through its
+// reference, which spends one of them on the StateInit root before the
+// dictionary; an inline one is validated in place and leaves the dictionary
+// all 1024. A valid dictionary of n entries has 2*n-1 nodes, so either way it
+// holds at most 512 entries.
+//
+// The walk does not load a node once the budget is spent, so the layout
+// decides which node of an oversized dictionary is the first one a proof may
+// leave out: the 1024th under a referenced StateInit, the 1025th under an
+// inline one.
+func transactionValidateMessageStateInitLibs(msg *tlb.Message, stateInitInRef bool) error {
 	state := transactionMessageStateInit(msg)
 	if state == nil {
 		return nil
 	}
 
-	// StateInitWithLibs has a separate 1024-cell validation budget. A valid
-	// binary dictionary has 2*n-1 nodes, so both inline state (1024 available)
-	// and referenced state (1023) admit at most 512 entries.
 	budget := 1024
+	if stateInitInRef {
+		budget--
+	}
 	return transactionValidateStateInitLibraries(state.Lib, &budget)
 }

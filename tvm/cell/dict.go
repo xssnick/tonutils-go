@@ -1362,7 +1362,7 @@ func walkDictEntries(leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned boo
 			return nil
 		}
 		if c.Trace().dictSpecialResolver() == nil {
-			return fmt.Errorf("dict %w, cannot load some values", ErrDictHasSpecialCells)
+			return fmt.Errorf("%w, cannot load some values", &DictSpecialCellError{Kind: "dict", Cell: c})
 		}
 	}
 

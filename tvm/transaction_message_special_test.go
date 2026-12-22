@@ -1,6 +1,7 @@
 package tvm
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -248,4 +249,81 @@ func transactionMessageWithStateInitLibrariesFork(t *testing.T, stateInitInRef, 
 		t.Fatalf("build message with malformed StateInit libraries: %v", err)
 	}
 	return builder.EndCell()
+}
+
+// transactionMerkleProofReadingAsMessage returns a Merkle proof cell whose data,
+// taken for that of an ordinary cell, is a valid internal out_msg. The type byte
+// 0x03 opens an int_msg_info with src addr_none and dst addr_var, and the proven
+// hash that follows is free to grind until the rest of the fields parse.
+func transactionMerkleProofReadingAsMessage(t testing.TB) *cell.Cell {
+	t.Helper()
+
+	for nonce := uint64(0); nonce < 1<<22; nonce++ {
+		proven := cell.BeginCell().MustStoreUInt(nonce, 32).EndCell()
+		proof, err := cell.CreateMerkleProof(proven)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		ordinary := cell.BeginCell().
+			MustStoreUInt(uint64(cell.MerkleProofCellType), 8).
+			MustStoreSlice(proven.Hash(), 256).
+			MustStoreUInt(uint64(proven.Depth()), 16).
+			MustStoreRef(proven).
+			EndCell()
+		validation, err := transactionValidateRelaxedActionMessageCurrencies(ordinary, true, nil)
+		if err != nil || !validation.valueCanonical || !validation.extraFlagsCanonical || !validation.fwdFeeCanonical {
+			continue
+		}
+		if transactionOutboundActionMessageStructureValid(ordinary, false) {
+			return proof
+		}
+	}
+	t.Fatal("no Merkle proof cell reads as a message")
+	return nil
+}
+
+func transactionSendActionNode(mode uint8, message *cell.Cell) *cell.Cell {
+	return cell.BeginCell().
+		MustStoreRef(cell.BeginCell().EndCell()).
+		MustStoreUInt(0x0ec3c86d, 32).
+		MustStoreUInt(uint64(mode), 8).
+		MustStoreRef(message).
+		EndCell()
+}
+
+// The root of an out_msg is an ordinary cell in every scheme. Below version 18
+// the list validation finds the special one (TLB::validate_ref_internal) and
+// fails the whole list with code 34, or drops the action when mode 2 allows it,
+// which it does since version 8. Since version 18 the list is not validated and
+// the send action itself rejects the message.
+func TestTransactionSpecialMessageRootIsInvalid(t *testing.T) {
+	message := transactionMerkleProofReadingAsMessage(t)
+
+	for _, validateExtra := range []bool{false, true} {
+		if _, err := transactionValidateRelaxedActionMessageCurrencies(message, validateExtra, nil); !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
+			t.Fatalf("validateExtra=%v: error = %v, want invalid relaxed message", validateExtra, err)
+		}
+	}
+
+	for _, version := range []uint32{3, 7, 8, 9, 12, 13, 17, 18} {
+		for _, mode := range []uint8{0, 2} {
+			loaded, err := transactionLoadActions(transactionSendActionNode(mode, message), version, false)
+			if err != nil {
+				t.Fatalf("v%d mode %d: %v", version, mode, err)
+			}
+
+			wantCode, wantSkipped := int32(34), uint16(0)
+			switch {
+			case version >= 18:
+				wantCode = 0
+			case version >= 8 && mode&2 != 0:
+				wantCode, wantSkipped = 0, 1
+			}
+			if loaded.resultCode != wantCode || loaded.skippedActions != wantSkipped {
+				t.Fatalf("v%d mode %d: code %d with %d skipped actions, want code %d with %d",
+					version, mode, loaded.resultCode, loaded.skippedActions, wantCode, wantSkipped)
+			}
+		}
+	}
 }

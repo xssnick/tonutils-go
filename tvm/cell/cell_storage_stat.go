@@ -1,6 +1,9 @@
 package cell
 
-import "bytes"
+import (
+	"bytes"
+	"errors"
+)
 
 // StorageStat describes the cells reachable from one or more roots.
 // InternalRefs counts every traversed edge, including roots. Cells and Bits
@@ -159,6 +162,12 @@ func (s *storageSeenSet) grow() {
 	}
 }
 
+// ErrCellStorageStatProofBoundary is returned by CellStorageStat when its walk
+// loads a pruned branch of a virtualized Merkle proof: a cell that stands in
+// for content the proof left out and has no size of its own to count. A pruned
+// branch that is not virtualized is content, and is counted.
+var ErrCellStorageStatProofBoundary = errors.New("storage stat walk reached a pruned branch of a virtualized proof")
+
 // CellStorageStat incrementally counts ordinary cell storage and the part of a
 // Merkle proof that lies outside a ReadSet. Cells shared by multiple
 // roots are counted once while references to them are counted for every edge.
@@ -290,6 +299,14 @@ func (s *CellStorageStat) walk(c *Cell, countCell, countProof bool, read *ReadSe
 	loaded, err := c.load()
 	if err != nil {
 		return err
+	}
+	// The reference sizes a cell through load_cell_slice_special
+	// (NewCellStorageStat::dfs), which raises VmVirtError on a pruned branch
+	// standing in for content a proof left out. The special flag keeps the
+	// test off every ordinary cell.
+	if loaded.IsSpecial() && loaded.GetType() == PrunedCellType &&
+		loaded.IsVirtualized() && loaded.currentEffectiveLevel() < loaded.ActualLevel() {
+		return ErrCellStorageStatProofBoundary
 	}
 	if countCell {
 		s.stat.Bits += uint64(loaded.BitsSize())

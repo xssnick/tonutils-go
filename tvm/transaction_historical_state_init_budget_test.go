@@ -44,7 +44,7 @@ func TestHistoricalActionStateInitLibraryBudget(t *testing.T) {
 						if !transactionOutboundActionMessageStructureValid(message, false) {
 							t.Fatal("modern action prepass rejected an opaque library dictionary")
 						}
-						if err := transactionValidateMessageStateInitLibs(&parsed); (err == nil) != (libraries <= 512) {
+						if err := transactionValidateMessageStateInitLibs(&parsed, referenced); (err == nil) != (libraries <= 512) {
 							t.Fatalf("separate library validation err=%v", err)
 						}
 					})

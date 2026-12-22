@@ -476,10 +476,11 @@ func xloadOp(quiet bool) *helpers.SimpleOP {
 
 			resolved, err := state.ResolveLibraryCell(cl)
 			if err != nil {
-				if _, ok := vmerr.AsVirtualization(err); ok {
-					return err
-				}
-				if quiet {
+				// Only the two outcomes the reference reports quietly stay
+				// quiet: a special cell that is not a library, and a library
+				// that does not resolve. The virtualization abort, a gas
+				// error and a failed load are raised whatever the mode.
+				if vmErr, ok := vmerr.AsVMError(err); quiet && ok && vmErr.Code == vmerr.CodeCellUnderflow {
 					return state.Stack.PushBool(false)
 				}
 				return err

@@ -693,6 +693,12 @@ type executeOptions struct {
 	// onCellLoad observes the first load of every cell, for callers that must
 	// record what the machine read regardless of how the cell reached it.
 	onCellLoad func(*cell.Cell)
+	// virtualizationFatal makes a virtualization abort fail the emulation
+	// instead of becoming exit code -15. Transactions set it: the reference
+	// lets VmVirtError escape the compute phase, so a proof that lacks a cell
+	// the VM loads yields no transaction at all. The SmartContract dry runs
+	// catch it and keep reporting the code.
+	virtualizationFatal bool
 }
 
 func executeOptionsFromConfig(cfg ExecutionConfig) executeOptions {

@@ -3227,7 +3227,7 @@ func assertTransactionSendMsgCustomFwdFeeVersionParity(t *testing.T, version uin
 
 	fwdFeeBytes := uint(rawLen%4) + 1
 	outMsg := transactionSendMsgCustomFwdFeeOutMsg(t, fwdFeeBytes)
-	validation, err := transactionValidateRelaxedActionMessageCurrencies(outMsg, true)
+	validation, err := transactionValidateRelaxedActionMessageCurrencies(outMsg, true, nil)
 	if err != nil {
 		t.Fatalf("failed to validate relaxed action message: %v", err)
 	}
@@ -7577,5 +7577,223 @@ func assertOrdinaryTransactionBouncePhase(t *testing.T, side string, txCell *cel
 		}
 	default:
 		t.Fatalf("%s bounce phase = %T, want %s", side, desc.BouncePhase.Phase, wantKind)
+	}
+}
+
+// transactionCrossOrdinaryActionPhase returns the action phase of an ordinary
+// transaction.
+func transactionCrossOrdinaryActionPhase(t *testing.T, side string, txCell *cell.Cell) *tlb.ActionPhase {
+	t.Helper()
+
+	var tx tlb.Transaction
+	if err := tlb.LoadFromCell(&tx, txCell.MustBeginParse()); err != nil {
+		t.Fatalf("%s: decode transaction: %v", side, err)
+	}
+	desc, ok := tx.Description.(tlb.TransactionDescriptionOrdinary)
+	if !ok || desc.ActionPhase == nil {
+		t.Fatalf("%s: transaction has no action phase: %T", side, tx.Description)
+	}
+	return desc.ActionPhase
+}
+
+// assertTransactionMatchesReference runs one inbound internal message on the
+// full state through both emulators and requires the same transaction and the
+// same account. It returns the transaction of the Go side.
+func assertTransactionMatchesReference(t *testing.T, shard *tlb.ShardAccount, msg, configRoot *cell.Cell) *cell.Cell {
+	t.Helper()
+
+	now := uint32(tonopsTestTime.Unix())
+	goRes, err := testEmulateTransaction(NewTVM(), shard, msg, testTxParams{
+		Address:     tonopsTestAddr,
+		Now:         now,
+		BlockLT:     transactionTestLogicalTime,
+		LogicalTime: transactionTestLogicalTime,
+		RandSeed:    append([]byte(nil), tonopsTestSeed...),
+		ConfigRoot:  configRoot,
+	})
+	if err != nil {
+		t.Fatalf("go transaction emulation failed: %v", err)
+	}
+	refRes, err := runReferenceOrdinaryTransactionWithConfigRoot(shard, msg, now, uint64(transactionTestLogicalTime), tonopsTestSeed, configRoot)
+	if err != nil {
+		t.Fatalf("reference transaction emulation failed: %v", err)
+	}
+	if !bytes.Equal(goRes.TransactionCell.Hash(), refRes.txCell.Hash()) {
+		t.Fatalf("transaction hash mismatch:\ngo       : %s\nreference: %s",
+			transactionCrossTxSummary(t, goRes.TransactionCell), transactionCrossTxSummary(t, refRes.txCell))
+	}
+	if !bytes.Equal(goRes.NextAccount.ShardAccountCell().Hash(), refRes.shardCell.Hash()) {
+		t.Fatalf("shard account hash mismatch:\ngo       : %s\nreference: %s",
+			transactionCrossShardAccountSummary(t, goRes.NextAccount.ShardAccountCell()), transactionCrossShardAccountSummary(t, refRes.shardCell))
+	}
+	return goRes.TransactionCell
+}
+
+// Below version 18 a reserve action is validated as part of its OutListNode,
+// which walks the reserved extra currencies under a budget of 1024 cells: one
+// for the node, the rest for the dictionary. 512 entries are 1023 nodes and
+// fit. One entry more makes the action invalid before any action runs. Since
+// version 18 the list is not validated up front.
+func TestTVMCrossEmulatorTransactionReserveExtraCurrencyValidationBudget(t *testing.T) {
+	if _, err := os.Stat("vm/cross-emulate-test/lib/libemulator.dylib"); err != nil {
+		t.Skipf("reference emulator library is unavailable: %v", err)
+	}
+
+	baseConfigRoot := mustReferenceTransactionConfigRoot(t)
+	now := uint32(tonopsTestTime.Unix())
+	origData := cell.BeginCell().MustStoreUInt(0xAAAA, 16).EndCell()
+	newData := cell.BeginCell().MustStoreUInt(0xBEEF, 16).EndCell()
+	msg := mustTransactionMsgCell(t, &tlb.InternalMessage{
+		IHRDisabled: true,
+		Bounce:      true,
+		SrcAddr:     internalEmulationSrcAddr,
+		DstAddr:     tonopsTestAddr,
+		Amount:      tlb.FromNanoTONU(1_000_000_000),
+		Body:        cell.BeginCell().MustStoreUInt(0xCAFE, 16).EndCell(),
+	})
+
+	for _, entries := range []int{2, 511, 512, 513, 600} {
+		reserved := cell.NewDict(32)
+		for i := 0; i < entries; i++ {
+			key := cell.BeginCell().MustStoreUInt(uint64(i)*2654435761%(1<<32), 32).EndCell()
+			if err := reserved.Set(key, cell.BeginCell().MustStoreVarUInt(1, 32).EndCell()); err != nil {
+				t.Fatalf("failed to build reserved extra currencies: %v", err)
+			}
+		}
+		actions := buildTransactionActionList(t, tlb.ActionReserveCurrency{
+			Mode: 2,
+			Currency: tlb.CurrencyCollection{
+				Coins:           tlb.FromNanoTONU(0),
+				ExtraCurrencies: reserved,
+			},
+		})
+		code := makeTransactionInternalActionsCode(t, actions, newData)
+
+		for _, version := range []uint32{9, 10, 13, 17, 18} {
+			t.Run(fmt.Sprintf("entries_%d/global_v%d", entries, version), func(t *testing.T) {
+				configRoot := referenceTransactionConfigRootWithGlobalVersion(t, baseConfigRoot, version)
+				shard := transactionVersionShardAccountWithExtra(t, tonopsTestAddr, code, origData, walletSendTestBalance, makeTransactionExtraCurrencies(t, 7, 3), now)
+				txCell := assertTransactionMatchesReference(t, shard, msg, configRoot)
+
+				// the dictionary over the budget fails the validation of the
+				// list, not the execution of the action
+				phase := transactionCrossOrdinaryActionPhase(t, "go", txCell)
+				if overBudget := entries > 512 && version < 18; overBudget != (!phase.Valid && phase.ResultCode == 34) {
+					t.Fatalf("%d nodes: action phase valid=%t code=%d", 2*entries-1, phase.Valid, phase.ResultCode)
+				}
+			})
+		}
+	}
+}
+
+// Below version 18 an out_msg is rejected for invalid StateInit libraries
+// before its value is looked at. Invalid libraries are skipped with mode 2
+// since version 13; a value that is not canonical never is. So a message with
+// both is a skipped action at versions 13 to 17, and result code 34 anywhere
+// else.
+func TestTVMCrossEmulatorTransactionLibrariesJudgedBeforeMessageValue(t *testing.T) {
+	if _, err := os.Stat("vm/cross-emulate-test/lib/libemulator.dylib"); err != nil {
+		t.Skipf("reference emulator library is unavailable: %v", err)
+	}
+
+	baseConfigRoot := mustReferenceTransactionConfigRoot(t)
+	now := uint32(tonopsTestTime.Unix())
+	origData := cell.BeginCell().MustStoreUInt(0xAAAA, 16).EndCell()
+	newData := cell.BeginCell().MustStoreUInt(0xBEEF, 16).EndCell()
+	inbound := mustTransactionMsgCell(t, &tlb.InternalMessage{
+		IHRDisabled: true,
+		Bounce:      true,
+		SrcAddr:     internalEmulationSrcAddr,
+		DstAddr:     tonopsTestAddr,
+		Amount:      tlb.FromNanoTONU(1_000_000_000),
+		Body:        cell.BeginCell().MustStoreUInt(0xCAFE, 16).EndCell(),
+	})
+
+	lib := cell.BeginCell().MustStoreUInt(0x11B, 12).EndCell()
+	libKey := cell.BeginCell().MustStoreSlice(lib.Hash(), 256).EndCell()
+	validLibs := cell.NewDict(256)
+	if err := validLibs.Set(libKey, cell.BeginCell().MustStoreBoolBit(true).MustStoreRef(lib).EndCell()); err != nil {
+		t.Fatal(err)
+	}
+	// a dictionary leaf that is not a SimpleLib: two bits and no reference
+	invalidLibs := cell.NewDict(256)
+	if err := invalidLibs.Set(libKey, cell.BeginCell().MustStoreUInt(3, 2).EndCell()); err != nil {
+		t.Fatal(err)
+	}
+
+	message := func(canonical bool, libs *cell.Cell, stateInitInRef bool) *cell.Cell {
+		b := cell.BeginCell().
+			MustStoreUInt(0b0100, 4). // int_msg_info, ihr_disabled
+			MustStoreUInt(0b00, 2).   // src: addr_none
+			MustStoreAddr(tonopsTestAddr)
+		if canonical {
+			b.MustStoreUInt(1, 4).MustStoreUInt(5, 8)
+		} else {
+			// two bytes for a value that takes one
+			b.MustStoreUInt(2, 4).MustStoreUInt(5, 16)
+		}
+		b.MustStoreBoolBit(false). // no extra currencies
+						MustStoreUInt(0, 4).     // extra_flags
+						MustStoreUInt(0, 4).     // fwd_fee
+						MustStoreUInt(0, 64+32). // created_lt, created_at
+						MustStoreBoolBit(true)   // init: just
+
+		// no prefix length, no special, no code, no data
+		stateInit := cell.BeginCell().MustStoreUInt(0, 4)
+		if libs != nil {
+			stateInit.MustStoreBoolBit(true).MustStoreRef(libs)
+		} else {
+			stateInit.MustStoreBoolBit(false)
+		}
+		if stateInitInRef {
+			b.MustStoreBoolBit(true).MustStoreRef(stateInit.EndCell())
+		} else {
+			b.MustStoreBoolBit(false).MustStoreBuilder(stateInit)
+		}
+		// body: inline, empty
+		return b.MustStoreBoolBit(false).EndCell()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		canonical bool
+		libs      *cell.Cell
+		// both verdicts apply to the message
+		both bool
+	}{
+		{name: "canonical_valid_libs", canonical: true, libs: validLibs.AsCell()},
+		{name: "canonical_invalid_libs", canonical: true, libs: invalidLibs.AsCell()},
+		{name: "noncanonical_valid_libs", libs: validLibs.AsCell()},
+		{name: "noncanonical_invalid_libs", libs: invalidLibs.AsCell(), both: true},
+		{name: "noncanonical_no_libs"},
+	} {
+		for _, stateInitInRef := range []bool{false, true} {
+			for _, mode := range []uint8{0, 2} {
+				actions := cell.BeginCell().
+					MustStoreRef(cell.BeginCell().EndCell()).
+					MustStoreUInt(0x0ec3c86d, 32).
+					MustStoreUInt(uint64(mode), 8).
+					MustStoreRef(message(tc.canonical, tc.libs, stateInitInRef)).
+					EndCell()
+				code := makeTransactionInternalActionsCode(t, actions, newData)
+
+				for _, version := range []uint32{7, 9, 12, 13, 17, 18} {
+					t.Run(fmt.Sprintf("%s/ref_%t/mode_%d/global_v%d", tc.name, stateInitInRef, mode, version), func(t *testing.T) {
+						configRoot := referenceTransactionConfigRootWithGlobalVersion(t, baseConfigRoot, version)
+						shard := transactionVersionShardAccountWithExtra(t, tonopsTestAddr, code, origData, walletSendTestBalance, nil, now)
+						txCell := assertTransactionMatchesReference(t, shard, inbound, configRoot)
+
+						if !tc.both || version >= 18 {
+							return
+						}
+						// the libraries decide
+						phase := transactionCrossOrdinaryActionPhase(t, "go", txCell)
+						if skipped := version >= 13 && mode&2 != 0; skipped != (phase.Success && phase.SkippedActions == 1) || (!skipped && phase.ResultCode != 34) {
+							t.Fatalf("action phase success=%t code=%d skipped=%d", phase.Success, phase.ResultCode, phase.SkippedActions)
+						}
+					})
+				}
+			}
+		}
 	}
 }

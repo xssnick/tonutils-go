@@ -51,7 +51,7 @@ func TestTransactionStateInitLibraryStructuralValidation(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/external_%t/ref_%t", tc.name, external, referenced), func(t *testing.T) {
 					state := cell.BeginCell().MustStoreUInt(1, 5).MustStoreRef(tc.root).EndCell()
 					message := transactionStateInitLibraryTestMessage(state, external, referenced)
-					_, err := transactionValidateRelaxedActionMessageCurrencies(message, true)
+					_, err := transactionValidateRelaxedActionMessageCurrencies(message, true, nil)
 					if err != nil {
 						t.Fatalf("StateInit library reference must remain opaque in the modern schema: %v", err)
 					}
@@ -63,7 +63,7 @@ func TestTransactionStateInitLibraryStructuralValidation(t *testing.T) {
 						{MsgType: tlb.MsgTypeExternalIn, Msg: &tlb.ExternalMessage{StateInit: stateInit}},
 						{MsgType: tlb.MsgTypeExternalOut, Msg: &tlb.ExternalMessageOut{StateInit: stateInit}},
 					} {
-						if err := transactionValidateMessageStateInitLibs(parsed); (err == nil) != tc.valid {
+						if err := transactionValidateMessageStateInitLibs(parsed, referenced); (err == nil) != tc.valid {
 							t.Fatalf("parsed %s: valid=%t error=%v", parsed.MsgType, tc.valid, err)
 						}
 					}

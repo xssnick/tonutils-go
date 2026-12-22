@@ -1035,7 +1035,7 @@ func (c *Slice) CountInlineDictLeaves(keySz uint) (int, error) {
 		return 0, fmt.Errorf("failed to validate dict: %w", err)
 	}
 	if c.cell.IsSpecial() {
-		return 0, fmt.Errorf("dict %w", ErrDictHasSpecialCells)
+		return 0, &DictSpecialCellError{Kind: "dict", Cell: c.cell}
 	}
 
 	view := *c

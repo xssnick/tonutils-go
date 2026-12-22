@@ -31,7 +31,7 @@ func TestTransactionStateInitLibraryWalkStopsAtBudget(t *testing.T) {
 	msg := &tlb.Message{MsgType: tlb.MsgTypeInternal, Msg: &tlb.InternalMessage{
 		StateInit: &tlb.StateInit{Lib: root.AsDict(256).SetTrace(trace)},
 	}}
-	if err := transactionValidateMessageStateInitLibs(msg); err == nil {
+	if err := transactionValidateMessageStateInitLibs(msg, false); err == nil {
 		t.Fatal("oversized dictionary was accepted")
 	}
 	if loads > 1024 || loads == 0 {
@@ -48,7 +48,7 @@ func TestTransactionStateInitLibraryWalkPayloadsRemainOpaque(t *testing.T) {
 	msg := &tlb.Message{MsgType: tlb.MsgTypeInternal, Msg: &tlb.InternalMessage{
 		StateInit: &tlb.StateInit{Code: payload, Data: payload, Lib: root.AsDict(256)},
 	}}
-	if err := transactionValidateMessageStateInitLibs(msg); err != nil {
+	if err := transactionValidateMessageStateInitLibs(msg, false); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -65,7 +65,7 @@ func TestTransactionStateInitLibraryWalkLabelsAndStrongValidation(t *testing.T) 
 	for _, label := range []*cell.Builder{short, long, same} {
 		root := label.MustStoreBoolBit(false).MustStoreRef(payload).EndCell()
 		msg := &tlb.Message{MsgType: tlb.MsgTypeInternal, Msg: &tlb.InternalMessage{StateInit: &tlb.StateInit{Lib: root.AsDict(256)}}}
-		if err := transactionValidateMessageStateInitLibs(msg); err != nil {
+		if err := transactionValidateMessageStateInitLibs(msg, false); err != nil {
 			t.Fatalf("valid label rejected: %v", err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestTransactionStateInitLibraryWalkLabelsAndStrongValidation(t *testing.T) 
 		proof,
 	} {
 		msg := &tlb.Message{MsgType: tlb.MsgTypeInternal, Msg: &tlb.InternalMessage{StateInit: &tlb.StateInit{Lib: root.AsDict(256)}}}
-		if err := transactionValidateMessageStateInitLibs(msg); err == nil {
+		if err := transactionValidateMessageStateInitLibs(msg, false); err == nil {
 			t.Fatal("invalid or special dictionary node was accepted")
 		}
 	}

@@ -402,8 +402,13 @@ func transactionGetMsgForwardPrices(cfg *PreparedBlockchainConfig, srcAddr, dstA
 	return cfg.msgForwardPricesFor(transactionIsMasterchain(srcAddr) || transactionIsMasterchain(dstAddr))
 }
 
+// transactionOutboundInternalMessageFeeUsage is the size walk of an internal
+// send below global version 18. It counts a proof boundary as a leaf, as it
+// has no cell limit to tell whether the reference would load it: the send
+// path settles that with transactionSendBoundaryCheck.
 func transactionOutboundInternalMessageFeeUsage(cfg *PreparedBlockchainConfig, msg *tlb.InternalMessage, layout transactionOutboundLayout) (transactionUsage, error) {
 	collector := newTransactionUsageCollector()
+	collector.deferBoundary = true
 	usage := transactionUsage{}
 
 	if msg.StateInit != nil {
@@ -435,8 +440,11 @@ func transactionOutboundInternalMessageFeeUsage(cfg *PreparedBlockchainConfig, m
 	return usage, nil
 }
 
+// transactionOutboundExternalMessageFeeUsage is the external counterpart of
+// transactionOutboundInternalMessageFeeUsage, with the same boundary rule.
 func transactionOutboundExternalMessageFeeUsage(msg *tlb.ExternalMessageOut, layout transactionOutboundLayout) (transactionUsage, error) {
 	collector := newTransactionUsageCollector()
+	collector.deferBoundary = true
 	usage := transactionUsage{}
 
 	if msg.StateInit != nil {
@@ -508,15 +516,28 @@ type transactionMessageStatsResult struct {
 	totalUsage  transactionUsage
 	totalRefs   uint64
 	merkleDepth uint16
+	// boundary is set only by a deferring walk that met a proof boundary;
+	// see transactionMessageScan.deferBoundary.
+	boundary bool
 }
 
-func transactionMessageStats(root *cell.Cell) (transactionMessageStatsResult, error) {
+// transactionMessageStats measures a whole message cell with no limit: the
+// root is free, everything below it is counted. That is how the reference
+// sizes an inbound external message, and there a proof boundary anywhere below
+// the root fails with the virtualization error.
+//
+// deferBoundary is for the early walk of a send action below global version
+// 18. It runs before the reference would compute the message size, and several
+// checks in between fail the action without loading the message at all, so it
+// only records the boundary in the result; the send path settles it with
+// transactionSendBoundaryCheck where the reference computes the size.
+func transactionMessageStats(root *cell.Cell, deferBoundary bool) (transactionMessageStatsResult, error) {
 	var stats transactionMessageStatsResult
 	if root == nil {
 		return stats, nil
 	}
 
-	scan := transactionMessageScan{limit: transactionUsage{cells: math.MaxUint64, bits: math.MaxUint64}}
+	scan := transactionMessageScan{limit: transactionUsage{cells: math.MaxUint64, bits: math.MaxUint64}, deferBoundary: deferBoundary}
 	var sl cell.Slice
 	if err := root.BeginParseInto(&sl); err != nil {
 		return stats, err
@@ -534,6 +555,7 @@ func transactionMessageStats(root *cell.Cell) (transactionMessageStatsResult, er
 	stats.totalUsage = transactionUsage{cells: scan.usage.cells + 1, bits: scan.usage.bits + rootBits}
 	stats.totalRefs = scan.refs + rootRefs
 	stats.merkleDepth = depth
+	stats.boundary = scan.boundary
 	return stats, nil
 }
 
@@ -999,7 +1021,7 @@ func transactionCellStatsForRoots(traceLoads bool, roots ...*cell.Cell) (transac
 		}
 
 		loaded := sl.BaseCell()
-		if loaded.GetType() == cell.PrunedCellType {
+		if loaded.IsSpecial() && transactionProofBoundary(loaded) {
 			return 0, vmerr.Virtualization(1)
 		}
 		// State-limit checks run after the VM gas listener is detached. They

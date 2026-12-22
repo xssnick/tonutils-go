@@ -713,7 +713,7 @@ func (d *AugmentedDictionary) traverseExtraNode(branch *Cell, remaining uint, pr
 		}
 	}
 	if loader.cell.IsSpecial() {
-		return nil, nil, fmt.Errorf("augmented dict %w", ErrDictHasSpecialCells)
+		return nil, nil, &DictSpecialCellError{Kind: "augmented dict", Cell: loader.cell}
 	}
 	labelLen, prefixKey, err := loadLabel(remaining, loader, prefix)
 	if err != nil {

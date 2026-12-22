@@ -10,6 +10,7 @@ import (
 	"github.com/xssnick/tonutils-go/internal/bigint"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 type transactionActionApplyResult struct {
@@ -215,12 +216,11 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 		return fine
 	}
 
-	failAction := func(resultCode int32, idx int, bounceOnFail bool, noFunds bool, valid bool) {
+	failAction := func(resultCode int32, idx int, bounceOnFail bool, noFunds bool, valid bool) error {
 		if checkStateLimits {
 			stateLimitExceeded, stateLimitErr := transactionAccountStateExceedsLimitsWithHint(acc, acc.code, acc.data, nextLibraries, cfg, true, &res.loadedCells)
 			if stateLimitErr != nil {
-				err = stateLimitErr
-				return
+				return stateLimitErr
 			}
 			if stateLimitExceeded {
 				resultCode = 50
@@ -258,6 +258,8 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 		if out.balance.Sign() < 0 {
 			out.balance.SetInt64(0)
 		}
+
+		return nil
 	}
 
 	for i, action := range actions {
@@ -310,15 +312,13 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 				continue
 			}
 			if sendRes.resultCode != 0 {
-				failAction(sendRes.resultCode, i, sendRes.bounceOnFail, sendRes.resultCode == 37 || sendRes.resultCode == 38, !sendRes.invalid)
-				if err != nil {
+				if err := failAction(sendRes.resultCode, i, sendRes.bounceOnFail, sendRes.resultCode == 37 || sendRes.resultCode == 38, !sendRes.invalid); err != nil {
 					return nil, err
 				}
 				return out, nil
 			}
 			if !remainingBalance.sub(sendRes.debit) {
-				failAction(37, i, sendRes.bounceOnFail, true, true)
-				if err != nil {
+				if err := failAction(37, i, sendRes.bounceOnFail, true, true); err != nil {
 					return nil, err
 				}
 				return out, nil
@@ -358,8 +358,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 				return nil, err
 			}
 			if reserveRes.resultCode != 0 {
-				failAction(reserveRes.resultCode, i, reserveRes.bounceOnFail, reserveRes.resultCode == 37 || reserveRes.resultCode == 38, true)
-				if err != nil {
+				if err := failAction(reserveRes.resultCode, i, reserveRes.bounceOnFail, reserveRes.resultCode == 37 || reserveRes.resultCode == 38, true); err != nil {
 					return nil, err
 				}
 				return out, nil
@@ -374,8 +373,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 				nextLibraries = libRes.nextLibraries
 			}
 			if libRes.resultCode != 0 {
-				failAction(libRes.resultCode, i, libRes.bounceOnFail, false, true)
-				if err != nil {
+				if err := failAction(libRes.resultCode, i, libRes.bounceOnFail, false, true); err != nil {
 					return nil, err
 				}
 				out.nextLibraries = nextLibraries
@@ -383,8 +381,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 			}
 			specActions++
 		default:
-			failAction(34, i, false, false, globalVersion >= 18)
-			if err != nil {
+			if err := failAction(34, i, false, false, globalVersion >= 18); err != nil {
 				return nil, err
 			}
 			return out, nil
@@ -495,6 +492,13 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 		}
 		sl := &parsed
 		if sl.RawCell().IsSpecial() {
+			// A special node makes the list invalid, but a proof boundary is
+			// not a node of the list at all: the reference loads every node
+			// this loop visits (load_cell_slice_special) and raises
+			// VmVirtError there, abandoning the emulation.
+			if transactionProofBoundary(sl.RawCell()) {
+				return nil, vmerr.Virtualization(1)
+			}
 			out.resultCode = 32
 			out.resultArg = transactionActionResultArg(nodesNum)
 			return out, nil
@@ -553,6 +557,11 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 		switch act := list.Out.(type) {
 		case tlb.ActionSendMsg:
 			if !transactionOutboundActionMessageStructureValid(act.Msg, historicalActionLibraryValidation && globalVersion <= 3) {
+				// Every cell the boundary walk loads must be ordinary for the
+				// structure to be valid, so only a rejected message needs it.
+				if err := transactionOutListMessageBoundary(act.Msg); err != nil {
+					return nil, err
+				}
 				if handled, res := transactionLoadMalformedAction(out, actions, &actionIdx, act.Mode, true, globalVersion); handled {
 					continue
 				} else if res != nil {
@@ -560,7 +569,24 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 				}
 			}
 		case tlb.ActionReserveCurrency:
-			if _, err := transactionLoadExtraCurrencies(act.Currency.ExtraCurrencies); err != nil {
+			// OutListNode validation walks the reserved extra currencies as a
+			// typed dictionary: every node is loaded under what the node root
+			// left of the action's 1024 cells. A proof boundary among the
+			// loaded nodes ends the emulation. A dictionary that outgrows the
+			// budget or holds a malformed node makes the action invalid, and
+			// the nodes behind that point are never loaded.
+			budget := 1024 - 1 // OutListNode root.
+			var err error
+			if extra := act.Currency.ExtraCurrencies; extra != nil {
+				err = transactionValidateTypedDictionary(extra.AsCell(), 32, &budget, transactionValidateExtraCurrencyValueShape)
+			}
+			if _, ok := vmerr.AsVirtualization(err); ok {
+				return nil, err
+			}
+			if err == nil {
+				_, err = transactionLoadExtraCurrencies(act.Currency.ExtraCurrencies)
+			}
+			if err != nil {
 				if handled, res := transactionLoadMalformedAction(out, actions, &actionIdx, 0, false, globalVersion); handled {
 					continue
 				} else if res != nil {
@@ -634,6 +660,34 @@ func transactionLoadMalformedAction(out *transactionActionLoadResult, actions []
 	return false, out
 }
 
+// transactionOutListMessageBoundary fails with the virtualization error when
+// the scheme validation the reference runs on every out_msg while it
+// preprocesses the action list (gen::t_OutListNode.validate_ref, below global
+// version 18) loads a proof boundary.
+//
+// That validation loads, in this order and each only once everything before it
+// validated: the message root, the nodes of the extra-currency dictionary, a
+// referenced StateInit root and a referenced body root, all within one budget
+// of 1024 cells. Each is loaded through load_cell_slice_special, which raises
+// VmVirtError on a boundary; a cell the validation stopped short of is never
+// loaded, and an honest proof may leave it out.
+//
+// The structure checks that follow parse the same cells in another order, so
+// they cannot tell the two apart. This walk runs when they reject a message and
+// stands where the reference stands; whatever else it finds wrong with the
+// message is already theirs to report.
+//
+// The library dictionary the historical (pre version 4) StateInit schema
+// walked between the StateInit and the body is not replayed here.
+func transactionOutListMessageBoundary(msgCell *cell.Cell) error {
+	budget := 1024 - 2 // OutListNode and MessageRelaxed roots.
+	_, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, false, &budget)
+	if _, ok := vmerr.AsVirtualization(err); ok {
+		return err
+	}
+	return nil
+}
+
 // transactionOutboundActionMessageStructureValid mirrors the scheme-level
 // validation the reference performs on every out_msg during action list
 // preprocessing (t_OutListNode.validate_ref). The historical v0–3 schema also
@@ -649,7 +703,7 @@ func transactionOutboundActionMessageStructureValid(msgCell *cell.Cell, historic
 	if err := transactionValidateActionMessageBudget(msgCell, &msg, historicalActionLibraryValidation); err != nil {
 		return false
 	}
-	if _, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true); err != nil {
+	if _, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true, nil); err != nil {
 		return false
 	}
 	switch msg.MsgType {
@@ -723,15 +777,14 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 		return out, nil
 	}
 
-	msgValidation, err := transactionValidateRelaxedActionMessageCurrencies(act.Msg, globalVersion < 18)
+	msgValidation, err := transactionValidateRelaxedActionMessageCurrencies(act.Msg, globalVersion < 18, nil)
 	if err != nil {
+		if _, ok := vmerr.AsVirtualization(err); ok {
+			return nil, err
+		}
 		if errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			return transactionSendPrepassInvalid(out, mode, globalVersion), nil
 		}
-		out.resultCode = 34
-		return out, nil
-	}
-	if (!msgValidation.valueCanonical && globalVersion < 18) || (globalVersion < 8 && (!msgValidation.extraFlagsCanonical || !msgValidation.fwdFeeCanonical)) {
 		out.resultCode = 34
 		return out, nil
 	}
@@ -744,8 +797,21 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 		if init := transactionMessageStateInit(&suggestedMsg); init != nil && init.Lib != nil && init.Lib.AsCell() != nil {
 			return transactionSendResultCode(out, mode, 34, globalVersion), nil
 		}
-	} else if err = transactionValidateMessageStateInitLibs(&suggestedMsg); err != nil {
+	} else if err = transactionValidateMessageStateInitLibs(&suggestedMsg, msgValidation.layout.stateInitInRef); err != nil {
+		// The library dictionary is loaded node by node, so a proof boundary
+		// among its nodes ends the emulation: it is content the proof left
+		// out, not a verdict on the libraries.
+		if _, ok := vmerr.AsVirtualization(err); ok {
+			return nil, err
+		}
 		return transactionSendPrepassInvalidV13(out, mode, globalVersion), nil
+	}
+	// The value and the fees are judged after the libraries, as the reference
+	// does: only the verdict on the libraries can be skipped with mode 2, and
+	// the library dictionary is loaded even when the value is not canonical.
+	if (!msgValidation.valueCanonical && globalVersion < 18) || (globalVersion < 8 && (!msgValidation.extraFlagsCanonical || !msgValidation.fwdFeeCanonical)) {
+		out.resultCode = 34
+		return out, nil
 	}
 	var normalizedInternalDst *address.Address
 	var suggestedExtraFlags *big.Int
@@ -833,6 +899,15 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 				out.scanned = scan.usage
 			} else {
 				stats.usage, err = transactionOutboundExternalMessageFeeUsage(extMsg, currentLayout)
+				if err == nil && stats.boundary {
+					// This is where the reference computes the message size,
+					// under the same cell limit the size check below applies.
+					maxCells := transactionGetSizeLimits(cfg).maxMsgCells
+					if actionFineEnabled && !acc.isSpecial {
+						maxCells, _ = transactionActionFineCellLimitWithPrices(transactionGetMsgForwardPrices(cfg, acc.addr, extMsg.DstAddr), maxCells, remainingBalance.grams)
+					}
+					err = transactionSendBoundaryCheck(maxCells, extMsg.StateInit, extMsg.Body, nil, currentLayout)
+				}
 				sizeCode, fine = transactionCheckOutboundMessageStatsSize(cfg, acc.addr, extMsg.DstAddr, stats, remainingBalance.grams, acc.isSpecial, actionFineEnabled)
 			}
 			if err != nil {
@@ -905,6 +980,12 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 			}
 			extra, err := transactionNormalizeSendCurrencies(&intMsg, transactionGetSizeLimits(cfg).maxMsgExtraCurrencies)
 			if err != nil {
+				// The filter loads every node it visits, up to the first
+				// entry it fails on. A proof boundary among them ends the
+				// emulation; any other failure is an invalid dictionary.
+				if transactionDictProofBoundary(err) {
+					return nil, vmerr.Virtualization(1)
+				}
 				return transactionSendResultCode(out, mode, 44, globalVersion), nil
 			}
 			req = &transactionCurrencyBalance{grams: bigint.Set(intMsg.Amount.NanoRef()), extra: extra}
@@ -936,7 +1017,7 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 		layoutForFees := normalized.layout
 		for attempt := 0; attempt < 3; attempt++ {
 			prepared, usedLayout, err := transactionPrepareInternalSendAction(
-				scan, allUsage, out, acc, &intMsg, layoutForFees, normalized.stats.merkleDepth, sendMode, extraFlags, cfg,
+				scan, allUsage, out, acc, &intMsg, layoutForFees, normalized.stats.merkleDepth, normalized.stats.boundary, sendMode, extraFlags, cfg,
 				globalVersion, remainingBalance, msgBalanceRemaining, baseReq, gasFees, currentActionFine,
 			)
 			if err != nil {
@@ -958,7 +1039,23 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 	}
 }
 
-func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validateExtra bool) (transactionRelaxedActionMessageValidation, error) {
+// transactionValidateRelaxedActionMessageCurrencies walks an out_msg in the
+// order of its scheme: the root, the message info, a referenced StateInit, a
+// referenced body. With validateExtra the extra currencies are a typed
+// dictionary whose values must be canonical (MessageRelaxed, below global
+// version 18); without it they are an opaque reference and a referenced body
+// must be an ordinary cell (MessageRelaxedLite).
+//
+// The reference loads the cells this walk parses at the same points of the
+// same order, through loaders that raise VmVirtError on a proof boundary, so a
+// boundary met here is returned as the virtualization error, unwrapped, and is
+// never a verdict on the message.
+//
+// budget, when not nil, makes it the walk of OutListNode validation: the
+// extra-currency dictionary is traversed under it as a typed dictionary, and a
+// referenced StateInit and a referenced body cost one cell each and are not
+// loaded once it is spent. See transactionOutListMessageBoundary.
+func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validateExtra bool, budget *int) (transactionRelaxedActionMessageValidation, error) {
 	out := transactionRelaxedActionMessageValidation{
 		valueCanonical:      true,
 		extraFlagsCanonical: true,
@@ -973,7 +1070,10 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validate
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 	}
 	sl := &parsed
-	if !validateExtra && sl.IsSpecial() {
+	if sl.IsSpecial() {
+		if transactionProofBoundary(sl.RawCell()) {
+			return out, vmerr.Virtualization(1)
+		}
 		return out, fmt.Errorf("%w: special message root", errTransactionInvalidRelaxedActionMessage)
 	}
 
@@ -995,7 +1095,7 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validate
 		if err = validateBuiltMessageAddress(sl, builtAddressExt, builtAddressStructural); err != nil {
 			return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 		}
-		layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra)
+		layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra, budget)
 		if err != nil {
 			return out, err
 		}
@@ -1030,8 +1130,17 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validate
 			return out, fmt.Errorf("%w: extra currency reference: %v", errTransactionInvalidRelaxedActionMessage, err)
 		}
 		if other {
-			if _, err = sl.LoadRefCell(); err != nil {
+			extra, err := sl.LoadRefCell()
+			if err != nil {
 				return out, fmt.Errorf("%w: extra currency reference: %v", errTransactionInvalidRelaxedActionMessage, err)
+			}
+			if budget != nil {
+				if err = transactionValidateTypedDictionary(extra, 32, budget, transactionValidateExtraCurrencyValueShape); err != nil {
+					if _, ok := vmerr.AsVirtualization(err); ok {
+						return out, err
+					}
+					return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
+				}
 			}
 		}
 	}
@@ -1043,7 +1152,7 @@ func transactionValidateRelaxedActionMessageCurrencies(root *cell.Cell, validate
 	if err != nil {
 		return out, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 	}
-	layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra)
+	layout, err := transactionValidateRelaxedActionMessageTail(sl, !validateExtra, budget)
 	if err != nil {
 		return out, err
 	}
@@ -1118,7 +1227,7 @@ func transactionLoadRelaxedVarUIntCanonical(sl *cell.Slice, size uint, positive 
 	return true, nil
 }
 
-func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool) (transactionOutboundLayout, error) {
+func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool, budget *int) (transactionOutboundLayout, error) {
 	var layout transactionOutboundLayout
 	if err := sl.SkipBitsAndRefs(96, 0); err != nil {
 		return layout, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
@@ -1139,7 +1248,13 @@ func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool) (tra
 			if err != nil {
 				return layout, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 			}
+			if !transactionSpendActionMessageBudget(budget) {
+				return layout, fmt.Errorf("%w: StateInit exceeds cell validation budget", errTransactionInvalidRelaxedActionMessage)
+			}
 			if err = transactionValidateStateInitCell(stateInit); err != nil {
+				if _, ok := vmerr.AsVirtualization(err); ok {
+					return layout, err
+				}
 				return layout, fmt.Errorf("%w: invalid referenced StateInit: %v", errTransactionInvalidRelaxedActionMessage, err)
 			}
 		} else {
@@ -1160,8 +1275,18 @@ func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool) (tra
 			return layout, fmt.Errorf("%w: %v", errTransactionInvalidRelaxedActionMessage, err)
 		}
 		if lite {
+			if !transactionSpendActionMessageBudget(budget) {
+				return layout, fmt.Errorf("%w: message body exceeds cell validation budget", errTransactionInvalidRelaxedActionMessage)
+			}
 			var body cell.Slice
-			if err := ref.BeginParseInto(&body); err != nil || body.IsSpecial() {
+			if err := ref.BeginParseInto(&body); err != nil {
+				return layout, fmt.Errorf("%w: invalid referenced body", errTransactionInvalidRelaxedActionMessage)
+			}
+			if body.IsSpecial() {
+				// ^Any loads its cell to see that it is ordinary.
+				if transactionProofBoundary(body.RawCell()) {
+					return layout, vmerr.Virtualization(1)
+				}
 				return layout, fmt.Errorf("%w: invalid referenced body", errTransactionInvalidRelaxedActionMessage)
 			}
 		}
@@ -1172,7 +1297,21 @@ func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool) (tra
 	return layout, nil
 }
 
-func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage transactionUsage, out *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
+// transactionSpendActionMessageBudget charges one cell of OutListNode
+// validation for a referenced part of the message, and reports whether there
+// was one left to load it with. Outside that validation nothing is charged.
+func transactionSpendActionMessageBudget(budget *int) bool {
+	if budget == nil {
+		return true
+	}
+	if *budget <= 0 {
+		return false
+	}
+	*budget--
+	return true
+}
+
+func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage transactionUsage, out *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, boundary bool, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
 	res := &transactionSendActionResult{
 		debit:           transactionZeroCurrencyBalance(),
 		totalFwdFees:    bigint.FromInt64(0),
@@ -1210,6 +1349,17 @@ func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage
 		}
 		if globalVersion >= 4 && !acc.isSpecial {
 			actionFine, maxFineCells, fineLimitedByFunds = transactionComputeSendActionFineForUsage(cfg, acc.addr, intMsg.DstAddr, feeUsage, remainingBalance.grams, msgBalanceRemaining.grams, baseReq.grams, gasFees, currentActionFine, sendMode)
+		}
+		if boundary {
+			// This is where the reference computes the message size, and
+			// maxFineCells is the cell limit it computes it under.
+			var extra *cell.Cell
+			if globalVersion < 10 && intMsg.ExtraCurrencies != nil {
+				extra = intMsg.ExtraCurrencies.AsCell()
+			}
+			if err = transactionSendBoundaryCheck(maxFineCells, intMsg.StateInit, intMsg.Body, extra, layout); err != nil {
+				return nil, layout, err
+			}
 		}
 		limits := transactionGetSizeLimits(cfg)
 		if feeUsage.bits > limits.maxMsgBits || feeUsage.cells > limits.maxMsgCells || merkleDepth > 2 {
@@ -1599,8 +1749,7 @@ func transactionProcessChangeLibraryAction(act tlb.ActionChangeLibrary, current 
 	key := cell.BeginCell().MustStoreSlice(libHash[:], 256).EndCell()
 	if mode == 0 {
 		if err := libs.Delete(key); err != nil {
-			out.resultCode = 42
-			return out, nil
+			return transactionChangeLibraryDictFailure(out, err)
 		}
 		out.nextLibraries = libs
 		return out, nil
@@ -1608,8 +1757,7 @@ func transactionProcessChangeLibraryAction(act tlb.ActionChangeLibrary, current 
 
 	existing, err := libs.LoadValue(key)
 	if err != nil && !errors.Is(err, cell.ErrNoSuchKeyInDict) {
-		out.resultCode = 42
-		return out, nil
+		return transactionChangeLibraryDictFailure(out, err)
 	}
 	if err == nil {
 		isPublic, loadErr := existing.LoadBoolBit()
@@ -1637,11 +1785,34 @@ func transactionProcessChangeLibraryAction(act tlb.ActionChangeLibrary, current 
 	}
 	value := cell.BeginCell().MustStoreBoolBit(mode == 2).MustStoreRef(libRef).EndCell()
 	if err := libs.Set(key, value); err != nil {
-		out.resultCode = 42
-		return out, nil
+		return transactionChangeLibraryDictFailure(out, err)
 	}
 	out.nextLibraries = libs
 	return out, nil
+}
+
+// transactionChangeLibraryDictFailure is the outcome of a failed operation on
+// the library dictionary. The delete, the lookup and the set load the nodes on
+// the path of the key, and a delete also the sibling it merges into the
+// parent. A proof boundary among them ends the emulation; every other failure
+// of the dictionary is result code 42.
+func transactionChangeLibraryDictFailure(out *transactionChangeLibraryActionResult, err error) (*transactionChangeLibraryActionResult, error) {
+	if transactionDictProofBoundary(err) {
+		return nil, vmerr.Virtualization(1)
+	}
+
+	out.resultCode = 42
+	return out, nil
+}
+
+// transactionDictProofBoundary reports whether a dictionary operation failed on
+// a node that is a proof boundary. cell.Dictionary rejects every special node
+// alike. The reference loads a dictionary node through load_cell_slice_ref,
+// which raises VmVirtError on a boundary and VmError on any other special
+// cell; the action phase catches only the second, as an invalid dictionary.
+func transactionDictProofBoundary(err error) bool {
+	var special *cell.DictSpecialCellError
+	return errors.As(err, &special) && transactionProofBoundary(special.Cell)
 }
 
 func transactionActionResultArg(i int) *int32 {
@@ -1665,7 +1836,7 @@ func transactionPrepareNormalizedOutboundMessage(original *cell.Cell, msg *tlb.M
 		if err != nil {
 			return transactionNormalizedOutboundMessage{}, err
 		}
-		stats, err := transactionMessageStats(original)
+		stats, err := transactionMessageStats(original, true)
 		if err != nil {
 			return transactionNormalizedOutboundMessage{}, err
 		}
@@ -1676,7 +1847,7 @@ func transactionPrepareNormalizedOutboundMessage(original *cell.Cell, msg *tlb.M
 		}, nil
 	}
 
-	stats, err := transactionMessageStats(msgCell)
+	stats, err := transactionMessageStats(msgCell, true)
 	if err != nil {
 		return transactionNormalizedOutboundMessage{}, err
 	}

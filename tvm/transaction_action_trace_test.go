@@ -124,7 +124,7 @@ func TestTransactionMessageStatsTracesReusedOutboundSubtree(t *testing.T) {
 	// Message normalization builds a fresh root while retaining StateInit and
 	// body references. Size accounting must traverse those predecessor refs.
 	normalized := cell.BeginCell().MustStoreRef(tracedReused).EndCell()
-	if _, err = transactionMessageStats(normalized); err != nil {
+	if _, err = transactionMessageStats(normalized, false); err != nil {
 		t.Fatal(err)
 	}
 
