@@ -132,7 +132,7 @@ func runReferenceSendMessageWithConfig(code, data, body *cell.Cell, amount uint6
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference send_message returned nil")
 	}
-	defer C.free(unsafe.Pointer(resPtr))
+	defer C.string_destroy(resPtr)
 
 	var raw referenceSendMessageJSON
 	if err := json.Unmarshal([]byte(C.GoString(resPtr)), &raw); err != nil {

@@ -16,7 +16,8 @@ type OpPUSHREFSLICE struct {
 }
 
 func init() {
-	vm.List = append(vm.List, func() vm.OP { return PUSHSLICE(cell.BeginCell().ToSlice()) })
+	empty := PUSHSLICE(cell.BeginCell().ToSlice())
+	vm.List = append(vm.List, func() vm.OP { op := *empty; return &op })
 }
 
 func PUSHSLICE(value *cell.Slice) *OpPUSHREFSLICE {

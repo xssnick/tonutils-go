@@ -2275,7 +2275,7 @@ func FuzzTransactionVersionedNonCanonicalForwardFee(f *testing.F) {
 			}
 		})
 
-		validation, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true)
+		validation, err := transactionValidateRelaxedActionMessageCurrencies(msgCell, true, nil)
 		if err != nil || validation.fwdFeeCanonical {
 			return
 		}
@@ -4072,7 +4072,7 @@ func FuzzTransactionVersionedInboundExternalValidation(f *testing.F) {
 			}
 		}
 
-		stats, err := transactionMessageStats(msgCell)
+		stats, err := transactionMessageStats(msgCell, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -4913,7 +4913,7 @@ func FuzzTransactionVersionedStateInitLibraryValidation(f *testing.F) {
 		}
 
 		wantValid := rawLibCase%5 == 0 || rawLibCase%5 == 4
-		err := transactionValidateMessageStateInitLibs(msg)
+		err := transactionValidateMessageStateInitLibs(msg, false)
 		if wantValid && err != nil {
 			t.Fatalf("v%d valid library entry failed: %v", version, err)
 		}

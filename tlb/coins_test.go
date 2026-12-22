@@ -60,6 +60,12 @@ func TestCoins_FromTON(t *testing.T) {
 	if err == nil {
 		t.Fatalf("0..17 should be error: %d", g)
 	}
+
+	for _, s := range []string{"1.-5", "1.+5", "-1.-5", "1.123456789abc"} {
+		if v, err := FromTON(s); err == nil {
+			t.Fatalf("%s should be error, got %s", s, v.String())
+		}
+	}
 }
 
 func TestCoins_TON(t *testing.T) {

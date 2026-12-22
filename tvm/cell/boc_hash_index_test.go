@@ -7,6 +7,8 @@ import (
 )
 
 func TestBOCHashIndexHandlesFingerprintCollision(t *testing.T) {
+	useIdentityTableSeed(t)
+
 	var h1, h2 Hash
 	binary.LittleEndian.PutUint32(h1[:4], 0x55667788)
 	binary.LittleEndian.PutUint32(h2[:4], 0x55667788)
@@ -41,6 +43,8 @@ func TestBOCHashIndexHandlesFingerprintCollision(t *testing.T) {
 }
 
 func TestBOCHashIndexZeroFingerprintSurvivesGrowth(t *testing.T) {
+	useIdentityTableSeed(t)
+
 	const cellsCount = 100
 
 	items := make([]bocSerializeItem, cellsCount)

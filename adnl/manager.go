@@ -85,18 +85,20 @@ func (s *SingleNetManager) initWithRootPackets(gate *Gateway, addr string, roots
 		return err
 	}
 	s.conn = conn
+	if queue, ok := conn.(*SyncConn); ok && gate != nil {
+		queue.disabled.Store(!gate.NetworkEnabled())
+	}
 	queues := gatewayPacketQueues{packets: s.udpBuf, roots: roots}
 	if roots != nil {
 		queues.identity = gate.id
 	}
 
-	go readUDPPackets(s.globalCtx, conn, newPacketBatchConn(conn), &s.bufPool, func(p *UDPPacket) bool {
-		select {
-		case queues.destination(p) <- p:
-			return true
-		default:
-			return false
+	go readUDPPackets(s.globalCtx, conn, newPacketBatchConn(conn), &s.bufPool, func(packets []*UDPPacket) int {
+		if gate != nil && !gate.NetworkEnabled() {
+			return 0
 		}
+		dest := queues.destination(packets[0])
+		return (udpRoute{queue: dest, group: roots != nil && dest != roots}).publish(packets)
 	})
 
 	return nil
@@ -130,7 +132,7 @@ type MultiNetManager struct {
 	conn    net.PacketConn
 	bufPool sync.Pool
 
-	processors map[string]chan *UDPPacket
+	processors map[string]udpRoute
 	src        map[*Gateway]chan *UDPPacket
 
 	globalCtx       context.Context
@@ -153,23 +155,18 @@ func NewMultiNetReader(conn net.PacketConn) *MultiNetManager {
 				}
 			},
 		},
-		processors:      map[string]chan *UDPPacket{},
+		processors:      map[string]udpRoute{},
 		src:             make(map[*Gateway]chan *UDPPacket),
 		globalCtx:       globalCtx,
 		globalCtxCancel: globalCtxCancel,
 	}
 
-	go readUDPPackets(m.globalCtx, conn, newPacketBatchConn(conn), &m.bufPool, func(p *UDPPacket) bool {
-		h := p.data[:32]
+	go readUDPPackets(m.globalCtx, conn, newPacketBatchConn(conn), &m.bufPool, func(packets []*UDPPacket) int {
+		h := packets[0].data[:32]
 		m.mx.RLock()
 		t := m.processors[*(*string)(unsafe.Pointer(&h))]
 		m.mx.RUnlock()
-		select {
-		case t <- p:
-			return true
-		default:
-			return false
-		}
+		return t.publish(packets)
 	})
 
 	return m
@@ -206,11 +203,11 @@ func (m *MultiNetManager) initWithRootPackets(gate *Gateway, addr string, roots 
 	if roots == nil {
 		roots = chPackets
 	}
-	m.processors[string(gate.id)] = roots
+	m.processors[string(gate.id)] = udpRoute{queue: roots}
 
 	gate.setupChannelCallbacks(func(ch *Channel) {
 		m.mx.Lock()
-		m.processors[string(ch.id)] = chPackets
+		m.processors[string(ch.id)] = udpRoute{queue: chPackets, group: roots != chPackets}
 		m.mx.Unlock()
 	}, func(id string) {
 		m.mx.Lock()

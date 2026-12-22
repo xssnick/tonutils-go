@@ -13,9 +13,9 @@ import (
 
 func TestLoadShardsFromHashesSharesWalkBudget(t *testing.T) {
 	hashes := cell.NewDict(32)
-	for wc := uint64(0); wc < 2; wc++ {
+	for i, wc := range []int32{-1, 0} {
 		desc, err := tlb.ToCell(&tlb.ShardDescB{
-			SeqNo:        uint32(wc + 1),
+			SeqNo:        uint32(i + 1),
 			RootHash:     make([]byte, 32),
 			FileHash:     make([]byte, 32),
 			SplitMergeAt: tlb.FutureSplitMergeNone{},
@@ -24,7 +24,7 @@ func TestLoadShardsFromHashesSharesWalkBudget(t *testing.T) {
 			t.Fatal(err)
 		}
 		leaf := cell.BeginCell().MustStoreBoolBit(false).MustStoreBuilder(desc.ToBuilder()).EndCell()
-		key := cell.BeginCell().MustStoreUInt(wc, 32).EndCell()
+		key := cell.BeginCell().MustStoreInt(int64(wc), 32).EndCell()
 		if err = hashes.Set(key, cell.BeginCell().MustStoreRef(leaf).EndCell()); err != nil {
 			t.Fatal(err)
 		}
@@ -39,6 +39,37 @@ func TestLoadShardsFromHashesSharesWalkBudget(t *testing.T) {
 	shards, err := LoadShardsFromHashesWithBudget(hashes, false, &budget)
 	if err != nil || len(shards) != 2 || budget != 0 {
 		t.Fatalf("exact budget: shards %d, budget %d, error %v", len(shards), budget, err)
+	}
+	if shards[0].Workchain != 0 || shards[0].SeqNo != 2 || shards[1].Workchain != -1 || shards[1].SeqNo != 1 {
+		t.Fatal("expected signed workchain IDs in unsigned dictionary order")
+	}
+}
+
+func TestLoadShardsFromHashesWorkchainErrors(t *testing.T) {
+	hashes := cell.NewDict(31)
+	for i := uint64(0); i < 2; i++ {
+		key := cell.BeginCell().MustStoreUInt(i, 31).EndCell()
+		if err := hashes.Set(key, cell.BeginCell().EndCell()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A 31-bit ID occupies four bytes but cannot supply a 32-bit workchain.
+	budget := cell.DictWalkBudget(2)
+	if shards, err := LoadShardsFromHashesWithBudget(hashes, false, &budget); !errors.Is(err, cell.ErrDictWalkLimit) || shards != nil {
+		t.Fatalf("short budget: shards %d, error %v", len(shards), err)
+	}
+	budget = 3
+	if shards, err := LoadShardsFromHashesWithBudget(hashes, false, &budget); !cell.IsNotEnoughDataError(err) || shards != nil || budget != 0 {
+		t.Fatalf("short key: shards %d, budget %d, error %v", len(shards), budget, err)
+	}
+
+	pruned, err := cell.CreatePrunedBranch(hashes.AsCell(), 1, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shards, err := LoadShardsFromHashes(pruned.AsDict(32), true); !errors.Is(err, cell.ErrDictHasSpecialCells) || shards != nil {
+		t.Fatalf("pruned workchain dictionary: shards %d, error %v", len(shards), err)
 	}
 }
 

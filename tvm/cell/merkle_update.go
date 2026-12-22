@@ -13,6 +13,8 @@ type merkleUpdateVisitKey struct {
 // merkleUpdateHashTable is an exact Hash-keyed open-addressing table. The
 // four-byte fingerprint only selects the probe sequence; a hit always compares
 // the complete hash, so adversarial collisions cannot alias update boundaries.
+// The keys are hashes at a Merkle depth, which the author of an update picks
+// freely for its pruned branches, so the fingerprint is taken from all of them.
 type merkleUpdateHashTable[V any] struct {
 	slots   []uint32
 	entries []merkleUpdateHashEntry[V]
@@ -61,6 +63,51 @@ func (t *merkleUpdateHashTable[V]) init(hint int) {
 	t.entries = make([]merkleUpdateHashEntry[V], 0, hint)
 }
 
+// reset empties the table for a new use expecting hint entries, keeping its
+// storage when that fits and is not far larger than asked for: clearing the
+// slots of a table sized for a much bigger use would cost more than a new one.
+func (t *merkleUpdateHashTable[V]) reset(hint int) {
+	slots := 16
+	for slots < 2*hint {
+		slots *= 2
+	}
+	if len(t.slots) < slots || len(t.slots) > 4*slots || cap(t.entries) < hint {
+		t.init(hint)
+		return
+	}
+
+	clear(t.slots)
+	t.entries = t.entries[:0]
+}
+
+// index returns the position of hash in entries, appending an entry holding
+// value when the hash is absent, and reports whether it appended. One probe
+// sequence serves both outcomes. The table must be initialized.
+func (t *merkleUpdateHashTable[V]) index(hash Hash, value V) (int, bool) {
+	mask := len(t.slots) - 1
+	pos := int(wholeHashFingerprint(hash)) & mask
+	for {
+		slot := t.slots[pos]
+		if slot == 0 {
+			break
+		}
+		if t.entries[slot-1].hash == hash {
+			return int(slot - 1), false
+		}
+		pos = (pos + 1) & mask
+	}
+
+	t.entries = append(t.entries, merkleUpdateHashEntry[V]{hash: hash, value: value})
+	if len(t.entries)*2 > len(t.slots) {
+		// grow re-places every entry, the new one included.
+		t.grow()
+	} else {
+		t.slots[pos] = uint32(len(t.entries))
+	}
+
+	return len(t.entries) - 1, true
+}
+
 func (t *merkleUpdateHashTable[V]) lookup(hash Hash) (V, bool) {
 	if len(t.slots) == 0 {
 		var zero V
@@ -68,7 +115,7 @@ func (t *merkleUpdateHashTable[V]) lookup(hash Hash) (V, bool) {
 	}
 
 	mask := len(t.slots) - 1
-	pos := int(usageCellFingerprint(hash)) & mask
+	pos := int(wholeHashFingerprint(hash)) & mask
 	for {
 		slot := t.slots[pos]
 		if slot == 0 {
@@ -89,7 +136,7 @@ func (t *merkleUpdateHashTable[V]) store(hash Hash, value V) {
 	}
 
 	mask := len(t.slots) - 1
-	pos := int(usageCellFingerprint(hash)) & mask
+	pos := int(wholeHashFingerprint(hash)) & mask
 	for {
 		slot := t.slots[pos]
 		if slot == 0 {
@@ -103,17 +150,19 @@ func (t *merkleUpdateHashTable[V]) store(hash Hash, value V) {
 		pos = (pos + 1) & mask
 	}
 
-	if (len(t.entries)+1)*2 > len(t.slots) {
-		t.grow()
-	}
 	t.entries = append(t.entries, merkleUpdateHashEntry[V]{hash: hash, value: value})
-	t.place(uint32(len(t.entries)))
+	if len(t.entries)*2 > len(t.slots) {
+		// grow re-places every entry, the new one included.
+		t.grow()
+		return
+	}
+	t.slots[pos] = uint32(len(t.entries))
 }
 
 func (t *merkleUpdateHashTable[V]) place(slot uint32) {
 	entry := &t.entries[slot-1]
 	mask := len(t.slots) - 1
-	pos := int(usageCellFingerprint(entry.hash)) & mask
+	pos := int(wholeHashFingerprint(entry.hash)) & mask
 	for t.slots[pos] != 0 {
 		pos = (pos + 1) & mask
 	}
@@ -140,6 +189,21 @@ func (t *merkleUpdateVisitTable[V]) init(hint int) {
 	}
 	t.slots = make([]uint32, slots)
 	t.entries = make([]merkleUpdateVisitEntry[V], 0, hint)
+}
+
+// reset is merkleUpdateHashTable.reset for the visit table.
+func (t *merkleUpdateVisitTable[V]) reset(hint int) {
+	slots := 16
+	for slots < 2*hint {
+		slots *= 2
+	}
+	if len(t.slots) < slots || len(t.slots) > 4*slots || cap(t.entries) < hint {
+		t.init(hint)
+		return
+	}
+
+	clear(t.slots)
+	t.entries = t.entries[:0]
 }
 
 func (t *merkleUpdateVisitTable[V]) lookup(key merkleUpdateVisitKey) (V, bool) {
@@ -184,11 +248,43 @@ func (t *merkleUpdateVisitTable[V]) store(key merkleUpdateVisitKey, value V) {
 		pos = (pos + 1) & mask
 	}
 
-	if (len(t.entries)+1)*2 > len(t.slots) {
-		t.grow()
-	}
 	t.entries = append(t.entries, merkleUpdateVisitEntry[V]{key: key, value: value})
-	t.place(uint32(len(t.entries)))
+	if len(t.entries)*2 > len(t.slots) {
+		// grow re-places every entry, the new one included.
+		t.grow()
+		return
+	}
+	t.slots[pos] = uint32(len(t.entries))
+}
+
+// add records key with value unless it is already present and reports whether
+// it recorded it. One probe sequence serves both outcomes.
+func (t *merkleUpdateVisitTable[V]) add(key merkleUpdateVisitKey, value V) bool {
+	if len(t.slots) == 0 {
+		t.init(16)
+	}
+
+	mask := len(t.slots) - 1
+	pos := int(proofBuildFingerprint(key.hash, key.merkleDepth)) & mask
+	for {
+		slot := t.slots[pos]
+		if slot == 0 {
+			break
+		}
+		entry := &t.entries[slot-1]
+		if entry.key.merkleDepth == key.merkleDepth && entry.key.hash == key.hash {
+			return false
+		}
+		pos = (pos + 1) & mask
+	}
+
+	t.entries = append(t.entries, merkleUpdateVisitEntry[V]{key: key, value: value})
+	if len(t.entries)*2 > len(t.slots) {
+		t.grow()
+		return true
+	}
+	t.slots[pos] = uint32(len(t.entries))
+	return true
 }
 
 func (t *merkleUpdateVisitTable[V]) place(slot uint32) {
@@ -393,12 +489,30 @@ func merkleUpdateVerdict(
 	}, nil
 }
 
+// MayApplyMerkleUpdate reports whether from is the state update applies to,
+// for either format. A MERKLE_UPDATE is matched by the hash of its old side as
+// before; a compact update has its header validated and is matched by hash and
+// depth (MerkleUpdateHeader.CheckOldRoot), with the typed errors of the compact
+// helpers. Nothing below from is read.
 func MayApplyMerkleUpdate(from, update *Cell) error {
 	if from == nil {
 		return fmt.Errorf("from cell is nil")
 	}
 	if from.Level() != 0 {
 		return fmt.Errorf("level of update or from is not zero")
+	}
+
+	loaded, err := update.load()
+	if err != nil {
+		return fmt.Errorf("%w: failed to load cell: %w", ErrMerkleUpdateInvalid, err)
+	}
+	// A nil update is left to the check below, which has always reported it.
+	if loaded != nil && !loaded.IsSpecial() {
+		header, _, err := unpackCompactMerkleUpdateHeader(loaded)
+		if err != nil {
+			return err
+		}
+		return header.CheckOldRoot(from)
 	}
 
 	updateFrom, _, err := merkleUpdateRootRefs(update, false)
@@ -595,8 +709,7 @@ func walkMerkleUpdateSource(source *Cell, merkleDepth int, visited *merkleUpdate
 		return fmt.Errorf("merkle update contains nil reference")
 	}
 
-	key := merkleUpdateSeenKey(source, merkleDepth)
-	if _, ok := visited.lookup(key); ok {
+	if !visited.add(merkleUpdateSeenKey(source, merkleDepth), struct{}{}) {
 		// walkProof does NOT stop here: it compares the boundary and rewrites
 		// its parent index before its own seen check. A recorded revisit is
 		// therefore a real step, carrying the same slot the first visit
@@ -604,7 +717,6 @@ func walkMerkleUpdateSource(source *Cell, merkleDepth int, visited *merkleUpdate
 		plan.repeat(source, merkleDepth, known)
 		return nil
 	}
-	visited.store(key, struct{}{})
 
 	if validateSource {
 		if err := validateLoadedCell(source); err != nil {
@@ -614,16 +726,18 @@ func walkMerkleUpdateSource(source *Cell, merkleDepth int, visited *merkleUpdate
 
 	hash := source.HashKeyAt(merkleDepth)
 	slot := int32(-1)
-	if existing, ok := known.lookup(hash); ok {
+	idx, added := known.index(hash, merkleUpdateKnownCell{cell: source, merkleDepth: merkleDepth, slot: -1})
+	if added {
+		slot = plan.newSlot()
+		known.entries[idx].value.slot = slot
+	} else {
 		// A repeated hash must describe the same effective cell, including its
 		// mask and depth.
+		existing := known.entries[idx].value
 		if err := compareMerkleBoundaryCells(source, merkleDepth, existing.cell, existing.merkleDepth); err != nil {
 			return fmt.Errorf("conflicting cells in merkle update source: %w", err)
 		}
 		slot = existing.slot
-	} else {
-		slot = plan.newSlot()
-		known.store(hash, merkleUpdateKnownCell{cell: source, merkleDepth: merkleDepth, slot: slot})
 	}
 	if source.GetType() == PrunedCellType {
 		plan.add(source, hash, merkleDepth, slot, 0, false)
@@ -668,11 +782,9 @@ func (s *merkleUpdateSourceIndex) walkProof(original, source *Cell, merkleDepth 
 
 	s.known.store(originalHash, original)
 
-	key := merkleUpdateSeenKey(source, merkleDepth)
-	if _, ok := s.seen.lookup(key); ok {
+	if !s.seen.add(merkleUpdateSeenKey(source, merkleDepth), struct{}{}) {
 		return nil
 	}
-	s.seen.store(key, struct{}{})
 
 	if source.GetType() == PrunedCellType {
 		return nil

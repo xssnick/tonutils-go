@@ -191,6 +191,25 @@ func (t *Tuple) Set(i int, val any) error {
 	return nil
 }
 
+// SetExtend sets a TVM tuple slot, filling any gap with nulls. Growing the
+// tuple and writing its new last slot require only one copy of the old values.
+func (t *Tuple) SetExtend(i int, val any) error {
+	if i < 0 || i >= 255 {
+		return vmerr.Error(vmerr.CodeRangeCheck, "tuple index out of range")
+	}
+	if i < t.Len() {
+		return t.Set(i, val)
+	}
+
+	next := make([]any, i+1)
+	if t.data != nil {
+		copy(next, t.data.val)
+	}
+	next[i] = val
+	t.data = newTupleData(next, nil)
+	return nil
+}
+
 func (t *Tuple) Resize(size int) {
 	if size < 0 {
 		size = 0

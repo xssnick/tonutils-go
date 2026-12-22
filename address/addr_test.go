@@ -803,3 +803,30 @@ func TestParseAddr_Tag(t *testing.T) {
 		}
 	}
 }
+
+func TestAddressEqualsEdgeCases(t *testing.T) {
+	none := NewAddressNone()
+	extEmpty := NewAddressExt(0, 0, nil)
+	if none.Equals(extEmpty) {
+		t.Fatal("expected NoneAddress and empty ExtAddress not to be equal")
+	}
+
+	varEmpty := NewAddressVar(0, 0, 0, nil)
+	if none.Equals(varEmpty) || extEmpty.Equals(varEmpty) {
+		t.Fatal("expected addresses with different AddrType not to be equal")
+	}
+
+	ext1 := NewAddressExt(0, 1, []byte{0x80})
+	ext8 := NewAddressExt(0, 8, []byte{0x80})
+	if ext1.Equals(ext8) {
+		t.Fatal("expected ExtAddress with different bitsLen not to be equal")
+	}
+
+	var nilAddr *Address
+	if !nilAddr.Equals(nil) {
+		t.Fatal("expected nil.Equals(nil) to be true")
+	}
+	if none.Equals(nil) || nilAddr.Equals(none) {
+		t.Fatal("expected non-nil and nil addresses not to be equal")
+	}
+}

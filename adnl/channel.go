@@ -119,7 +119,7 @@ func (c *Channel) createPacket(seqno int64, msgs ...any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c.sealPacket(buf, payloadSz)
+	return c.sealPacket(buf, payloadSz, nil)
 }
 
 // createPacketRaw builds a channel packet around one adnl.Message that is
@@ -127,9 +127,13 @@ func (c *Channel) createPacket(seqno int64, msgs ...any) ([]byte, error) {
 // written field by field, so the send costs no interface box, no reflective
 // pass and no heap cell for the seqno fields; serializeChannelPacket is pinned
 // byte-for-byte to PacketContent.Serialize by TestSerializeChannelPacketMatchesPacketContent.
-func (c *Channel) createPacketRaw(seqno int64, message []byte) ([]byte, error) {
+func (c *Channel) createPacketRaw(seqno int64, message []byte, queued *syncPacket) ([]byte, error) {
 	buf := getPacketBuild(64)
-	defer putPacketBuild(buf)
+	defer func() {
+		if queued == nil || queued.owner == nil {
+			putPacketBuild(buf)
+		}
+	}()
 
 	rand1, rand2, err := drawPacketRand(buf)
 	if err != nil {
@@ -137,7 +141,7 @@ func (c *Channel) createPacketRaw(seqno int64, message []byte) ([]byte, error) {
 	}
 
 	payloadSz := serializeChannelPacket(buf, rand1, rand2, seqno, atomic.LoadInt64(&c.adnl.confirmSeqno), message)
-	return c.sealPacket(buf, payloadSz)
+	return c.sealPacket(buf, payloadSz, queued)
 }
 
 // drawPacketRand draws the packet's random padding into the header slot of
@@ -164,6 +168,13 @@ func drawPacketRand(buf *bytes.Buffer) (rand1, rand2 []byte, err error) {
 // has: random padding, one message, seqno and confirm_seqno. It returns the
 // size of the message section, which is what Serialize reports as payload.
 func serializeChannelPacket(buf *bytes.Buffer, rand1, rand2 []byte, seqno, confirmSeqno int64, message []byte) int {
+	writeChannelPrefix(buf, rand1)
+	buf.Write(message)
+	writeChannelSuffix(buf, seqno, confirmSeqno, rand2)
+	return len(message)
+}
+
+func writeChannelPrefix(buf *bytes.Buffer, rand1 []byte) {
 	var tmp [8]byte
 	binary.LittleEndian.PutUint32(tmp[:4], _PacketContentID)
 	buf.Write(tmp[:4])
@@ -172,22 +183,21 @@ func serializeChannelPacket(buf *bytes.Buffer, rand1, rand2 []byte, seqno, confi
 
 	binary.LittleEndian.PutUint32(tmp[:4], _FlagOneMessage|_FlagSeqno|_FlagConfirmSeqno)
 	buf.Write(tmp[:4])
+}
 
-	buf.Write(message)
-
+func writeChannelSuffix(buf *bytes.Buffer, seqno, confirmSeqno int64, rand2 []byte) {
+	var tmp [8]byte
 	binary.LittleEndian.PutUint64(tmp[:8], uint64(seqno))
 	buf.Write(tmp[:8])
 	binary.LittleEndian.PutUint64(tmp[:8], uint64(confirmSeqno))
 	buf.Write(tmp[:8])
 
 	_ = tl.ToBytesToBuffer(buf, rand2)
-	return len(message)
 }
 
 // sealPacket checksums and encrypts the serialized body staged after the
-// 64-byte header, fills the header in and copies the datagram out of the
-// pooled buffer.
-func (c *Channel) sealPacket(buf *bytes.Buffer, payloadSz int) ([]byte, error) {
+// 64-byte header, fills the header in and transfers or copies the datagram.
+func (c *Channel) sealPacket(buf *bytes.Buffer, payloadSz int, queued *syncPacket) ([]byte, error) {
 	bufBytes := buf.Bytes()
 	packetBytes := bufBytes[64:]
 
@@ -203,7 +213,10 @@ func (c *Channel) sealPacket(buf *bytes.Buffer, payloadSz int) ([]byte, error) {
 	copy(bufBytes, c.idEnc)
 	copy(bufBytes[32:], checksum)
 
-	out := make([]byte, len(bufBytes))
-	copy(out, bufBytes)
-	return out, nil
+	// Oversize packets may be rebuilt, so only hand off a final datagram.
+	if queued != nil && len(bufBytes) <= MaxMTU {
+		queued.owner = buf
+		return bufBytes, nil
+	}
+	return bytes.Clone(bufBytes), nil
 }

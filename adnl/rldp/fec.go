@@ -22,16 +22,23 @@ func parseFEC(data []byte) (FEC, []byte, error) {
 		return nil, nil, fmt.Errorf("fec type is too short")
 	}
 	switch binary.LittleEndian.Uint32(data) {
-	case idFECRaptorQ, idFECRoundRobin:
+	case idFECRaptorQ:
+		var fec FECRaptorQ
+		rest, err := fec.Parse(data[4:])
+		if err != nil {
+			return nil, nil, err
+		}
+		return fec, rest, nil
+	case idFECRoundRobin:
+		var fec FECRoundRobin
+		rest, err := fec.Parse(data[4:])
+		if err != nil {
+			return nil, nil, err
+		}
+		return fec, rest, nil
 	default:
 		return nil, nil, fmt.Errorf("invalid fec type")
 	}
-	var value any
-	rest, err := tl.ParseNoCopy(&value, data, true)
-	if err != nil {
-		return nil, nil, err
-	}
-	return value.(FEC), rest, nil
 }
 
 type FEC interface {

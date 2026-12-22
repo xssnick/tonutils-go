@@ -204,6 +204,21 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool, b
 	}
 	rv = rv.Elem()
 
+	// Fixed-layout fee tables are decoded on every TVM fee instruction.
+	// Keep the tag decoder's exact cursor and errors for malformed input.
+	if !skipMagic && slice != nil {
+		switch prices := v.(type) {
+		case *ConfigMsgForwardPrices:
+			if prices.loadComplete(slice) {
+				return nil
+			}
+		case *ConfigStoragePrices:
+			if prices.loadComplete(slice) {
+				return nil
+			}
+		}
+	}
+
 	if skipProofBranches {
 		if ld, ok := v.(ProofUnmarshaler); ok {
 			err := ld.LoadFromCellAsProof(slice)

@@ -143,7 +143,7 @@ func runReferenceTickTockShardAccountWithConfigB64AndLibraries(shardAccount *cel
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference tick/tock emulator returned nil")
 	}
-	defer C.free(unsafe.Pointer(resPtr))
+	defer C.string_destroy(resPtr)
 
 	var raw referenceTickTockJSON
 	if err := json.Unmarshal([]byte(C.GoString(resPtr)), &raw); err != nil {

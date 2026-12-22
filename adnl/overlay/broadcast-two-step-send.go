@@ -160,7 +160,17 @@ func WithBroadcastTwoStepQuorumMargin(margin int) BroadcastTwoStepSenderOption {
 	}
 }
 
+// SendBroadcastTwoStep sends a two-step broadcast outside of any overlay
+// configuration, so it signs the original overlay-unbound toSign objects. An
+// overlay that binds signatures to its id (SetBroadcastTwoStepSignOverlayID)
+// has to send through BroadcastReceiver.SendBroadcastTwoStep.
 func SendBroadcastTwoStep(ctx context.Context, req BroadcastTwoStepSendRequest, opts ...BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
+	return sendBroadcastTwoStep(ctx, req, nil, opts)
+}
+
+// sendBroadcastTwoStep signs toSignV2 objects bound to signedOverlayID, or the
+// original toSign objects when it is nil.
+func sendBroadcastTwoStep(ctx context.Context, req BroadcastTwoStepSendRequest, signedOverlayID []byte, opts []BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
 	if len(req.Payload) == 0 {
 		return BroadcastTwoStepSendResult{}, fmt.Errorf("payload is empty")
 	}
@@ -216,9 +226,9 @@ func SendBroadcastTwoStep(ctx context.Context, req BroadcastTwoStepSendRequest, 
 	dataSize := uint32(len(req.Payload))
 	dataHash := calcBroadcastTwoStepDataHash(req.Payload)
 	if dataSize >= cfg.minBytes && len(peers) >= cfg.minPeers {
-		return sendBroadcastTwoStepFEC(ctx, signer, source, sourceID, req.Certificate, req.LocalADNLID, req.Payload, dataHash, req.Extra, flags, date, peers, cfg.concurrency, cfg.peerSendTimeout, cfg.quorumMargin)
+		return sendBroadcastTwoStepFEC(ctx, signer, signedOverlayID, source, sourceID, req.Certificate, req.LocalADNLID, req.Payload, dataHash, req.Extra, flags, date, peers, cfg.concurrency, cfg.peerSendTimeout, cfg.quorumMargin)
 	}
-	return sendBroadcastTwoStepSimple(ctx, signer, source, sourceID, req.Certificate, req.LocalADNLID, req.Payload, dataHash, req.Extra, flags, date, peers, cfg.concurrency, cfg.peerSendTimeout)
+	return sendBroadcastTwoStepSimple(ctx, signer, signedOverlayID, source, sourceID, req.Certificate, req.LocalADNLID, req.Payload, dataHash, req.Extra, flags, date, peers, cfg.concurrency, cfg.peerSendTimeout)
 }
 
 func broadcastTwoStepSigner(key ed25519.PrivateKey, signer BroadcastSigner) (BroadcastSigner, ed25519.PublicKey, error) {
@@ -261,15 +271,19 @@ func SendBroadcastTwoStepFromTL(ctx context.Context, req BroadcastTwoStepTLSendR
 	}, opts...)
 }
 
-func (a *ADNLOverlayWrapper) SendBroadcastTwoStep(ctx context.Context, req BroadcastTwoStepSendRequest, opts ...BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
-	peerSet, localID := a.twoStepRelayConfig()
+// SendBroadcastTwoStep sends a two-step broadcast into this overlay, signed in
+// the form the overlay verifies (see SetBroadcastTwoStepSignOverlayID). A
+// request without a local ADNL id or a peer set takes the ones given to
+// EnableBroadcastTwoStep.
+func (r *BroadcastReceiver) SendBroadcastTwoStep(ctx context.Context, req BroadcastTwoStepSendRequest, opts ...BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
+	peerSet, localID := r.twoStepRelayConfig()
 	if len(req.LocalADNLID) == 0 {
 		req.LocalADNLID = localID
 	}
 	if req.PeerSet == nil {
 		req.PeerSet = peerSet
 	}
-	return SendBroadcastTwoStep(ctx, req, opts...)
+	return sendBroadcastTwoStep(ctx, req, r.twoStepSignedOverlayID(), opts)
 }
 
 func broadcastTwoStepSenderPeers(peers []BroadcastPeer, localADNLID []byte) []BroadcastPeer {
@@ -290,12 +304,12 @@ func broadcastTwoStepSenderPeers(peers []BroadcastPeer, localADNLID []byte) []Br
 	return peers
 }
 
-func (a *ADNLOverlayWrapper) SendBroadcastTwoStepFromTL(ctx context.Context, req BroadcastTwoStepTLSendRequest, opts ...BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
+func (r *BroadcastReceiver) SendBroadcastTwoStepFromTL(ctx context.Context, req BroadcastTwoStepTLSendRequest, opts ...BroadcastTwoStepSenderOption) (BroadcastTwoStepSendResult, error) {
 	data, err := tl.Serialize(req.Payload, true)
 	if err != nil {
 		return BroadcastTwoStepSendResult{}, fmt.Errorf("failed to serialize payload: %w", err)
 	}
-	return a.SendBroadcastTwoStep(ctx, BroadcastTwoStepSendRequest{
+	return r.SendBroadcastTwoStep(ctx, BroadcastTwoStepSendRequest{
 		Key:         req.Key,
 		Signer:      req.Signer,
 		Certificate: req.Certificate,
@@ -307,7 +321,7 @@ func (a *ADNLOverlayWrapper) SendBroadcastTwoStepFromTL(ctx context.Context, req
 	}, opts...)
 }
 
-func sendBroadcastTwoStepSimple(ctx context.Context, signer BroadcastSigner, source keys.PublicKeyED25519, sourceID []byte, certificate any, localADNLID []byte, payload []byte, dataHash []byte, extra []byte, flags int32, date uint32, peers []BroadcastPeer, concurrency int, peerSendTimeout time.Duration) (BroadcastTwoStepSendResult, error) {
+func sendBroadcastTwoStepSimple(ctx context.Context, signer BroadcastSigner, signedOverlayID []byte, source keys.PublicKeyED25519, sourceID []byte, certificate any, localADNLID []byte, payload []byte, dataHash []byte, extra []byte, flags int32, date uint32, peers []BroadcastPeer, concurrency int, peerSendTimeout time.Duration) (BroadcastTwoStepSendResult, error) {
 	dataSize := uint32(len(payload))
 	broadcastID, err := calcBroadcastTwoStepIDFromSourceID(sourceID, flags, date, localADNLID, dataHash, dataSize, dataSize, extra)
 	if err != nil {
@@ -323,7 +337,7 @@ func sendBroadcastTwoStepSimple(ctx context.Context, signer BroadcastSigner, sou
 		Data:        append([]byte(nil), payload...),
 		Extra:       append([]byte(nil), extra...),
 	}
-	msg.Signature, err = signBroadcastTwoStepSimpleWithSigner(signer, broadcastID, msg.Data)
+	msg.Signature, err = signBroadcastTwoStepSimpleWithSigner(signer, signedOverlayID, broadcastID, msg.Data)
 	if err != nil {
 		return BroadcastTwoStepSendResult{}, err
 	}
@@ -345,16 +359,16 @@ func sendBroadcastTwoStepSimple(ctx context.Context, signer BroadcastSigner, sou
 	}, sendErr
 }
 
-func sendBroadcastTwoStepFEC(ctx context.Context, signer BroadcastSigner, source keys.PublicKeyED25519, sourceID []byte, certificate any, localADNLID []byte, payload []byte, dataHash []byte, extra []byte, flags int32, date uint32, peers []BroadcastPeer, concurrency int, peerSendTimeout time.Duration, quorumMargin int) (BroadcastTwoStepSendResult, error) {
+func sendBroadcastTwoStepFEC(ctx context.Context, signer BroadcastSigner, signedOverlayID []byte, source keys.PublicKeyED25519, sourceID []byte, certificate any, localADNLID []byte, payload []byte, dataHash []byte, extra []byte, flags int32, date uint32, peers []BroadcastPeer, concurrency int, peerSendTimeout time.Duration, quorumMargin int) (BroadcastTwoStepSendResult, error) {
 	dataSize := uint32(len(payload))
 	k := broadcastTwoStepFECBaseSymbols(len(peers))
 	if k < 1 {
-		return sendBroadcastTwoStepSimple(ctx, signer, source, sourceID, certificate, localADNLID, payload, dataHash, extra, flags, date, peers, concurrency, peerSendTimeout)
+		return sendBroadcastTwoStepSimple(ctx, signer, signedOverlayID, source, sourceID, certificate, localADNLID, payload, dataHash, extra, flags, date, peers, concurrency, peerSendTimeout)
 	}
 
 	partSize := uint32((len(payload) + k - 1) / k)
 	if partSize == 0 || partSize >= dataSize {
-		return sendBroadcastTwoStepSimple(ctx, signer, source, sourceID, certificate, localADNLID, payload, dataHash, extra, flags, date, peers, concurrency, peerSendTimeout)
+		return sendBroadcastTwoStepSimple(ctx, signer, signedOverlayID, source, sourceID, certificate, localADNLID, payload, dataHash, extra, flags, date, peers, concurrency, peerSendTimeout)
 	}
 
 	enc, err := raptorq.NewRaptorQ(partSize).CreateEncoder(payload)
@@ -397,6 +411,7 @@ func sendBroadcastTwoStepFEC(ctx context.Context, signer BroadcastSigner, source
 		var signErr error
 		message.Signature, signErr = signBroadcastTwoStepFECWithSigner(
 			signer,
+			signedOverlayID,
 			broadcastID,
 			message.Seqno,
 			message.Part,

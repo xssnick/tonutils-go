@@ -205,6 +205,7 @@ type State struct {
 	GetExtraBalanceCounter uint64
 	Committed              CommittedState
 	childRunner            ChildRunner
+	Ed25519Key             *PreparedEd25519Key
 
 	// The sub-word fields are grouped so their alignment tails are spent once
 	// rather than once each. Scattered among the pointers they cost seven bytes
@@ -365,6 +366,7 @@ func (s *State) prepareChildForRun(child *State) error {
 	child.GetExtraBalanceCounter = s.GetExtraBalanceCounter
 	child.TraceHook = s.TraceHook
 	child.SignatureCheckAlwaysSucceed = s.SignatureCheckAlwaysSucceed
+	child.Ed25519Key = s.Ed25519Key
 	if len(child.Libraries) == 0 && len(s.Libraries) > 0 {
 		child.Libraries = append([]*cell.Cell{}, s.Libraries...)
 	}
@@ -562,14 +564,11 @@ func (s *State) SetGlobal(idx int, val any) error {
 	}
 
 	tup := s.Reg.C7.Copy()
-	if idx >= tup.Len() {
-		if val == nil {
-			return nil
-		}
-		tup.Resize(idx + 1)
+	if idx >= tup.Len() && val == nil {
+		return nil
 	}
 
-	if err := s.ConsumeTupleGasLen(tup.Len()); err != nil {
+	if err := s.ConsumeTupleGasLen(max(tup.Len(), idx+1)); err != nil {
 		// C++ releases the active c7 reference before charging for the
 		// replacement tuple, so a failed charge leaves a non-null empty c7.
 		// SetC7 only rejects a null tuple, which this one never is, and the
@@ -577,7 +576,7 @@ func (s *State) SetGlobal(idx int, val any) error {
 		_ = s.SetC7(tuple.NewTupleValue())
 		return err
 	}
-	if err := tup.Set(idx, val); err != nil {
+	if err := tup.SetExtend(idx, val); err != nil {
 		return err
 	}
 	return s.SetC7(tup)

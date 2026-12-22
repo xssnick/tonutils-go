@@ -4,8 +4,11 @@ import "github.com/xssnick/tonutils-go/tvm/vmerr"
 
 // Gas prices constants.
 const (
-	GasInfinite               int64 = 1<<63 - 1
-	MaxSupportedGlobalVersion       = 18
+	GasInfinite int64 = 1<<63 - 1
+
+	// MaxSupportedGlobalVersion 19 only adds compact Merkle updates to the block
+	// format. TVM and transaction rules are the same as in version 18.
+	MaxSupportedGlobalVersion = 19
 
 	CellLoadGasPrice           = 100
 	CellReloadGasPrice         = 25
@@ -155,20 +158,27 @@ func (g *Gas) ChangeLimit(limit int64) {
 	g.ChangeBase(limit)
 }
 
+// These VMErrors are immutable values. Keep their construction off
+// the instruction path so the compiler can inline both gas checks.
+var (
+	errOutOfGas          error = vmerr.Error(vmerr.CodeOutOfGas)
+	errNegativeGasAmount error = vmerr.Error(vmerr.CodeRangeCheck, "negative gas amount")
+)
+
 func (g *Gas) Consume(amount int64) error {
 	if amount < 0 {
-		return vmerr.Error(vmerr.CodeRangeCheck, "negative gas amount")
+		return errNegativeGasAmount
 	}
 	g.Remaining -= amount
 	if g.Remaining < 0 {
-		return vmerr.Error(vmerr.CodeOutOfGas)
+		return errOutOfGas
 	}
 	return nil
 }
 
 func (g *Gas) Check() error {
 	if g.Remaining < 0 {
-		return vmerr.Error(vmerr.CodeOutOfGas)
+		return errOutOfGas
 	}
 	return nil
 }

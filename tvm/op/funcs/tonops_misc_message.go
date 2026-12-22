@@ -319,7 +319,7 @@ func loadVarIntOp(name string, prefix helpers.BitPrefix, lenBits uint, signed bo
 			if !ok {
 				return vmerr.Error(vmerr.CodeCellUnderflow, "cannot deserialize a variable-length integer")
 			}
-			if err = state.Stack.PushInt(val); err != nil {
+			if err = state.Stack.PushOwnedInt(val); err != nil {
 				return err
 			}
 			return state.Stack.PushOwnedSlice(rest)
@@ -565,9 +565,17 @@ func loadMessageAddrOp(name string, prefix helpers.BitPrefix, stdOnly, quiet, op
 					return nil
 				}
 			}
-			addr, rest, ok := parseMessageAddress(src, state.GlobalVersion)
-			if ok && stdOnly && addr.Kind != 2 {
-				ok = false
+			var rest *cell.Slice
+			ok := true
+			// addr_std$10 without anycast has a fixed 8 + 256 bit payload.
+			// LD*ADDR returns the original slice prefix, not its decoded fields.
+			if src.BitsLeft() >= 267 && src.PreloadUInt16Padded()>>13 == 4 {
+				rest = src.Copy()
+				_ = rest.SkipBits(267)
+			} else {
+				var addr *parsedMsgAddress
+				addr, rest, ok = parseMessageAddress(src, state.GlobalVersion)
+				ok = ok && (!stdOnly || addr.Kind == 2)
 			}
 			if !ok {
 				if quiet {
@@ -760,6 +768,9 @@ func REWRITEVARADDRQ() *helpers.SimpleOP {
 }
 
 func isValidStdMsgAddr(sl *cell.Slice, globalVersion int) bool {
+	if sl.BitsLeft() == 267 {
+		return sl.RefsNum() == 0 && sl.PreloadUInt16Padded()>>13 == 4
+	}
 	addr, rest, ok := parseMessageAddress(sl, globalVersion)
 	return ok && addr.Kind == 2 && rest.BitsLeft() == 0 && rest.RefsNum() == 0 && addr.Addr.BitsLeft() == 256
 }
@@ -795,11 +806,7 @@ func storeStdAddrOp(name string, prefix helpers.BitPrefix, quiet bool) *helpers.
 				}
 				return state.Stack.PushBool(true)
 			}
-			data, err := addrSlice.PreloadSlice(addrSlice.BitsLeft())
-			if err != nil {
-				return err
-			}
-			if err = builder.StoreSlice(data, uint(addrSlice.BitsLeft())); err != nil {
+			if err = builder.StoreSliceFrom(addrSlice); err != nil {
 				return err
 			}
 			if quiet {
@@ -897,11 +904,7 @@ func storeOptStdAddrOp(name string, prefix helpers.BitPrefix, quiet bool) *helpe
 				}
 				return state.Stack.PushBool(true)
 			}
-			data, err := addrSlice.PreloadSlice(addrSlice.BitsLeft())
-			if err != nil {
-				return err
-			}
-			if err = builder.StoreSlice(data, uint(addrSlice.BitsLeft())); err != nil {
+			if err = builder.StoreSliceFrom(addrSlice); err != nil {
 				return err
 			}
 			if quiet {
@@ -1742,13 +1745,7 @@ func SENDMSG() *helpers.SimpleOP {
 				return nil
 			}
 			return installAction(state, func(b *cell.Builder) error {
-				if err = b.StoreUInt(0x0EC3C86D, 32); err != nil {
-					return err
-				}
-				if err = b.StoreUInt(uint64(mode), 8); err != nil {
-					return err
-				}
-				return b.StoreRefUncheckedDepth(msgCell)
+				return storeSendAction(b, uint8(mode), msgCell)
 			})
 		},
 		Name:       "SENDMSG",

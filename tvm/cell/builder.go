@@ -203,6 +203,9 @@ func (b *Builder) StoreBigVarUInt(val *big.Int, sz uint) error {
 		return ErrNegative
 	}
 
+	if val.IsUint64() {
+		return b.StoreVarUInt(val.Uint64(), sz)
+	}
 	ln := uint((val.BitLen() + 7) >> 3) // bytes required for value
 	if ln >= sz {
 		return ErrTooBigValue
@@ -457,6 +460,9 @@ func (b *Builder) StoreBigUInt(value *big.Int, sz uint) error {
 	if value.BitLen() > int(sz) {
 		return ErrTooBigValue
 	}
+	if sz <= 64 {
+		return b.StoreUInt(value.Uint64(), sz)
+	}
 
 	return b.storeBig(value, sz)
 }
@@ -502,6 +508,9 @@ func (b *Builder) StoreBigInt(value *big.Int, sz uint) error {
 			return ErrTooBigValue
 		}
 		return nil
+	}
+	if sz <= 64 && value.IsInt64() {
+		return b.StoreInt(value.Int64(), sz)
 	}
 	if value.Sign() >= 0 {
 		// signed sz-bit range tops out at 2^(sz-1)-1
@@ -717,9 +726,9 @@ func fitsNegativeBigInt(value *big.Int, sz uint) bool {
 		return false
 	}
 
-	absMinusOne := new(big.Int).Neg(value)
-	absMinusOne.Sub(absMinusOne, bigIntOne)
-	return absMinusOne.BitLen() <= int(sz-1)
+	// The only negative magnitude with sz bits that fits is 2^(sz-1).
+	n := uint(value.BitLen())
+	return n < sz || n == sz && value.TrailingZeroBits() == sz-1
 }
 
 func varIntBytes(val *big.Int) uint {

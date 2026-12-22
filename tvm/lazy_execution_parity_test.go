@@ -126,13 +126,13 @@ func TestVirtualizedRootCodeConversionVersionParity(t *testing.T) {
 	}
 }
 
-// XLOAD of a lazy cell that materializes into a virtualized pruned branch is
-// a plain special-cell failure (a catchable cell underflow), identical to
-// eager: that opcode never raises a virtualization abort.
+// XLOAD of a lazy cell that materializes into a virtualized pruned branch
+// aborts exactly like eager. The reference loads the operand through
+// load_cell_slice_special, so the load is charged and then the proof boundary
+// raises the uncatchable virtualization abort: never a catchable cell
+// underflow, and never a quiet false out of XLOADQ.
 func TestLazyXLoadVirtualizedPrunedMatchesEager(t *testing.T) {
 	rawBody, virtBody := lazyParityProofBody(t)
-
-	xload := cell.BeginCell().MustStoreUInt(0xD73A, 16).EndCell() // XLOAD
 
 	eagerPruned, err := virtBody.PeekRef(0)
 	if err != nil {
@@ -141,7 +141,6 @@ func TestLazyXLoadVirtualizedPrunedMatchesEager(t *testing.T) {
 	if eagerPruned.GetType() != cell.PrunedCellType || !eagerPruned.IsVirtualized() {
 		t.Fatalf("fixture degenerated: eager child type=%v virt=%v", eagerPruned.GetType(), eagerPruned.IsVirtualized())
 	}
-	eagerRes := lazyParityExecute(t, xload, 13, eagerPruned)
 
 	lazyBody := lazyParityMaterialize(t, lazyParityWrapReload(t, rawBody))
 	lazyPruned, err := lazyBody.Virtualize(0).PeekRef(0)
@@ -151,14 +150,113 @@ func TestLazyXLoadVirtualizedPrunedMatchesEager(t *testing.T) {
 	if !lazyPruned.IsLazy() || !lazyPruned.IsVirtualized() {
 		t.Skipf("fixture degenerated: lazy=%v virt=%v", lazyPruned.IsLazy(), lazyPruned.IsVirtualized())
 	}
-	lazyRes := lazyParityExecute(t, xload, 13, lazyPruned)
 
-	if eagerRes.ExitCode != lazyRes.ExitCode || eagerRes.GasUsed != lazyRes.GasUsed {
-		t.Fatalf("mismatch: eager=%d/%d lazy=%d/%d",
-			eagerRes.ExitCode, eagerRes.GasUsed, lazyRes.ExitCode, lazyRes.GasUsed)
+	for _, op := range []struct {
+		name   string
+		opcode uint64
+	}{
+		{name: "XLOAD", opcode: 0xD73A},
+		{name: "XLOADQ", opcode: 0xD73B},
+	} {
+		t.Run(op.name, func(t *testing.T) {
+			code := cell.BeginCell().MustStoreUInt(op.opcode, 16).EndCell()
+			eagerRes := lazyParityExecute(t, code, 13, eagerPruned)
+			lazyRes := lazyParityExecute(t, code, 13, lazyPruned)
+
+			if eagerRes.ExitCode != lazyRes.ExitCode || eagerRes.GasUsed != lazyRes.GasUsed {
+				t.Fatalf("mismatch: eager=%d/%d lazy=%d/%d",
+					eagerRes.ExitCode, eagerRes.GasUsed, lazyRes.ExitCode, lazyRes.GasUsed)
+			}
+			if eagerRes.ExitCode != ^int64(vmerr.CodeVirtualization) {
+				t.Fatalf("%s on a virtualized pruned branch = exit %d, want %d (uncatchable virtualization abort)",
+					op.name, eagerRes.ExitCode, ^int64(vmerr.CodeVirtualization))
+			}
+			// 26 for the 16-bit instruction and 100 for the first load of the
+			// cell: the load is registered before the abort.
+			if eagerRes.GasUsed != 126 {
+				t.Fatalf("%s charged %d gas before aborting, want 126", op.name, eagerRes.GasUsed)
+			}
+
+			// The abort bypasses c2: wrapping the load in TRY changes nothing.
+			// PUSHCONT{op}; PUSHCONT{}; TRY
+			tryCode := cell.BeginCell().
+				MustStoreUInt(0x92, 8).MustStoreUInt(op.opcode, 16).
+				MustStoreUInt(0x90, 8).
+				MustStoreUInt(0xF2FF, 16).
+				EndCell()
+			for name, pruned := range map[string]*cell.Cell{"eager": eagerPruned, "lazy": lazyPruned} {
+				tryRes := lazyParityExecute(t, tryCode, 13, pruned)
+				if tryRes.ExitCode != ^int64(vmerr.CodeVirtualization) {
+					t.Fatalf("TRY must not catch the %s %s virtualization abort, got exit %d", name, op.name, tryRes.ExitCode)
+				}
+			}
+		})
 	}
-	if eagerRes.ExitCode != 9 {
-		t.Fatalf("XLOAD on a virtualized pruned branch must fail with catchable cell_und(9), got %d", eagerRes.ExitCode)
+}
+
+// A pruned branch that is not virtualized is real content: XLOAD keeps
+// reporting it as a special cell it cannot load — a catchable cell underflow,
+// or false from XLOADQ — and stays in step with the reference on a full state.
+func TestXLoadRawPrunedStaysCatchable(t *testing.T) {
+	rawBody, _ := lazyParityProofBody(t)
+	rawPruned, err := rawBody.PeekRef(0)
+	if err != nil {
+		t.Fatalf("peek raw pruned: %v", err)
+	}
+	if rawPruned.GetType() != cell.PrunedCellType || rawPruned.IsVirtualized() {
+		t.Fatalf("fixture degenerated: raw child type=%v virt=%v", rawPruned.GetType(), rawPruned.IsVirtualized())
+	}
+
+	xload := cell.BeginCell().MustStoreUInt(0xD73A, 16).EndCell()
+	if res := lazyParityExecute(t, xload, 13, rawPruned); res.ExitCode != vmerr.CodeCellUnderflow {
+		t.Fatalf("XLOAD on a raw pruned branch = exit %d, want cell underflow", res.ExitCode)
+	}
+
+	xloadq := cell.BeginCell().MustStoreUInt(0xD73B, 16).EndCell()
+	res := lazyParityExecute(t, xloadq, 13, rawPruned)
+	if res.ExitCode != 0 {
+		t.Fatalf("XLOADQ on a raw pruned branch = exit %d, want 0", res.ExitCode)
+	}
+	ok, err := res.Stack.PopBool()
+	if err != nil {
+		t.Fatalf("pop XLOADQ flag: %v", err)
+	}
+	if ok {
+		t.Fatal("XLOADQ on a raw pruned branch reported success")
+	}
+}
+
+// Running out of gas on the load of an ordinary cell is the same event for
+// XLOAD and XLOADQ: the quiet form has nothing to be quiet about. The figures
+// are the ones both forms produced before XLOADQ stopped swallowing every
+// error, so the gas path is pinned as unchanged.
+func TestXLoadOutOfGasIsTheSameForBothForms(t *testing.T) {
+	ordinary := cell.BeginCell().MustStoreUInt(0xAB, 8).EndCell()
+
+	for _, tc := range []struct {
+		gas   int64
+		exit  int64
+		used  int64
+		steps uint64
+	}{
+		// 26 for the instruction and 100 for the load do not fit
+		{gas: 60, exit: ^int64(vmerr.CodeOutOfGas), used: 126, steps: 2},
+		{gas: 125, exit: ^int64(vmerr.CodeOutOfGas), used: 126, steps: 2},
+		// the load fits, the implicit RET does not
+		{gas: 126, exit: ^int64(vmerr.CodeOutOfGas), used: 131, steps: 3},
+		{gas: 131, exit: 0, used: 131, steps: 2},
+	} {
+		for _, opcode := range []uint64{0xD73A, 0xD73B} {
+			code := cell.BeginCell().MustStoreUInt(opcode, 16).EndCell()
+			_, res, err := runRawCodeWithGas(code, tc.gas, ordinary)
+			if res == nil {
+				t.Fatalf("opcode %X gas %d: no result: %v", opcode, tc.gas, err)
+			}
+			if res.ExitCode != tc.exit || res.GasUsed != tc.used || res.Steps != tc.steps {
+				t.Fatalf("opcode %X gas %d: exit=%d used=%d steps=%d, want exit=%d used=%d steps=%d",
+					opcode, tc.gas, res.ExitCode, res.GasUsed, res.Steps, tc.exit, tc.used, tc.steps)
+			}
+		}
 	}
 }
 

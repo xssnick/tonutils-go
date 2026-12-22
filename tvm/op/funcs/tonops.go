@@ -1,16 +1,12 @@
 package funcs
 
 import (
-	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
-	"crypto/sha512"
 	"errors"
 	"fmt"
 	"math/big"
-
-	"filippo.io/edwards25519"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	localec "github.com/xssnick/tonutils-go/tvm/internal/secp256k1"
@@ -475,7 +471,7 @@ func signatureCheckOp(name string, prefix helpers.BitPrefix, fromSlice bool) *he
 				return state.Stack.PushBool(state.SignatureCheckAlwaysSucceed)
 			}
 
-			return state.Stack.PushBool(tvmEd25519Verify(keyBytes, data, sigBytes) || state.SignatureCheckAlwaysSucceed)
+			return state.Stack.PushBool(state.CheckEd25519(keyBytes, data, sigBytes) || state.SignatureCheckAlwaysSucceed)
 		},
 		Name:      name,
 		BitPrefix: prefix,
@@ -492,38 +488,6 @@ func tvmEd25519RejectedPublicKeyV14(key []byte) bool {
 		}
 	}
 	return true
-}
-
-func tvmEd25519Verify(key, data, sig []byte) bool {
-	if len(key) != 32 || len(sig) != 64 {
-		return false
-	}
-
-	publicKey, err := new(edwards25519.Point).SetBytes(key)
-	if err != nil {
-		return false
-	}
-	signatureS, err := new(edwards25519.Scalar).SetCanonicalBytes(sig[32:])
-	if err != nil {
-		return false
-	}
-
-	hash := sha512.New()
-	_, _ = hash.Write(sig[:32])
-	_, _ = hash.Write(key)
-	_, _ = hash.Write(data)
-	challenge, err := new(edwards25519.Scalar).SetUniformBytes(hash.Sum(nil))
-	if err != nil {
-		return false
-	}
-
-	// s*B == R + k*A  <=>  s*B - k*A == R; a single vartime double-scalar
-	// multiplication is much cheaper than two constant-time ones, and inputs
-	// are public. Compare the canonical encoding with the original R bytes,
-	// matching OpenSSL: another encoding of the same point is not valid.
-	minusA := new(edwards25519.Point).Negate(publicKey)
-	rCheck := new(edwards25519.Point).VarTimeDoubleScalarBaseMult(challenge, minusA, signatureS)
-	return bytes.Equal(rCheck.Bytes(), sig[:32])
 }
 
 func CHKSIGNU() *helpers.SimpleOP {

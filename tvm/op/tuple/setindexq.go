@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/xssnick/tonutils-go/tvm/op/helpers"
-	tuplepkg "github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vm"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
@@ -45,30 +44,16 @@ func execSetIndexQuiet(state *vm.State, idx int) error {
 		return vmerr.Error(vmerr.CodeRangeCheck, "tuple index out of range")
 	}
 
-	length := 0
-	if tup != nil {
-		length = tup.Len()
+	if idx >= tup.Len() && val == nil {
+		return state.Stack.PushMaybeTuple(tup)
 	}
-	if tup == nil {
-		if val == nil {
-			return state.Stack.PushAny(nil)
-		}
-		vals := make([]any, idx+1)
-		vals[idx] = val
-		newTup := tuplepkg.NewTupleOwned(vals)
-		return state.PushTupleCharged(newTup)
-	}
-
-	if idx >= length {
-		if val == nil {
-			return state.Stack.PushTuple(*tup)
-		}
-		tup.Resize(idx + 1)
-	}
-
-	if err := tup.Set(idx, val); err != nil {
+	if err = state.ConsumeTupleGasLen(max(tup.Len(), idx+1)); err != nil {
 		return err
 	}
 
-	return state.PushTupleCharged(*tup)
+	next := tup.Copy()
+	if err = next.SetExtend(idx, val); err != nil {
+		return err
+	}
+	return state.Stack.PushTuple(next)
 }

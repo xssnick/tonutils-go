@@ -281,7 +281,7 @@ func TestRLDPSendFastSymbolsCapsInitialBurst(t *testing.T) {
 	rl.rateLimit.SetCapacityBytes(1 << 30)
 	rl.rateLimit.AddTokens(1 << 30)
 
-	if err := rl.sendFastSymbols(context.Background(), transfer); err != nil {
+	if err := rl.sendFastSymbols(context.Background(), transfer.getCurrentPart()); err != nil {
 		t.Fatal(err)
 	}
 
@@ -572,8 +572,11 @@ func TestRLDP_handleMessage(t *testing.T) {
 			if err != nil {
 				t.Fatal("failed to execute handleMessage func, err: ", err)
 			}
-			if cli.recvStreams[[32]byte(tId)].lastCompleteAt.IsZero() {
-				t.Error("got lastCompleteAt == nil, want != nil")
+			cli.mx.RLock()
+			receipt := cli.completedTransfers[[32]byte(tId)]
+			cli.mx.RUnlock()
+			if receipt == nil || receipt.lastCompleteMS.Load() == 0 {
+				t.Error("expected a completed transfer receipt")
 			}
 		})
 
@@ -1774,6 +1777,7 @@ func TestRLDP_ClientServer(t *testing.T) {
 	}
 
 	s := adnl.NewGateway(srvKey)
+	defer s.Close()
 	err = s.StartServer("127.0.0.1:19155")
 	if err != nil {
 		t.Fatal(err)
@@ -1781,6 +1785,7 @@ func TestRLDP_ClientServer(t *testing.T) {
 
 	s.SetConnectionHandler(func(client adnl.Peer) error {
 		conn := NewClientV2(client)
+		conn.SetMaxUnexpectedTransferSize(1 << 30)
 		conn.SetOnQuery(func(transferId []byte, query *Query) error {
 			q := query.Data.(testRequest)
 
@@ -1793,9 +1798,9 @@ func TestRLDP_ClientServer(t *testing.T) {
 			}
 
 			println("QUERY RECEIVED")
-			if err = conn.SendAnswer(context.Background(), query.MaxAnswerSize, query.Timeout, query.ID, transferId, res); err != nil {
+			if err := conn.SendAnswer(context.Background(), query.MaxAnswerSize, query.Timeout, query.ID, transferId, res); err != nil {
 				println("ANSWER SEND ERROR", err.Error())
-				t.Fatal(err.Error())
+				return err
 			}
 			println("ANSWER SENT")
 
@@ -1807,6 +1812,7 @@ func TestRLDP_ClientServer(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	clg := adnl.NewGateway(cliKey)
+	defer clg.Close()
 
 	err = clg.StartClient()
 	if err != nil {
@@ -1838,12 +1844,6 @@ func TestRLDP_ClientServer(t *testing.T) {
 	})
 
 	t.Run("big multipart 10mb", func(t *testing.T) {
-		old := MaxUnexpectedTransferSize
-		MaxUnexpectedTransferSize = 1 << 30
-		defer func() {
-			MaxUnexpectedTransferSize = old
-		}()
-
 		u := strings.Repeat("a", 10*1024*1024)
 
 		var resp testResponse
@@ -1863,13 +1863,10 @@ func TestRLDP_ClientServer(t *testing.T) {
 	})
 
 	t.Run("big multipart 4mb rr", func(t *testing.T) {
-		old := MaxUnexpectedTransferSize
-		MaxUnexpectedTransferSize = 1 << 30
-		MultiFECMode = true
+		oldMode, oldLimit := MultiFECMode, RoundRobinFECLimit
+		MultiFECMode, RoundRobinFECLimit = true, 1<<30
 		defer func() {
-			MaxUnexpectedTransferSize = old
-			MultiFECMode = false
-			RoundRobinFECLimit = 1 << 30
+			MultiFECMode, RoundRobinFECLimit = oldMode, oldLimit
 		}()
 
 		u := strings.Repeat("a", 4*1024*1024)

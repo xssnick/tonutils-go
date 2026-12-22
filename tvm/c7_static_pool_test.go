@@ -15,8 +15,8 @@ import (
 
 // The pooled range exported through vm.StaticInt (vm/stack.go stackStaticIntMin/Max).
 const (
-	c7StaticPoolMin = -5
-	c7StaticPoolMax = 10
+	c7StaticPoolMin = -128
+	c7StaticPoolMax = 267
 )
 
 // snapshotStaticIntPool records the pooled instances and their values so a test
@@ -154,7 +154,7 @@ func TestC7SharedIntsSurviveHostReads(t *testing.T) {
 // It FAILS if Stack.PopInt stops copying pooled instances: canonicalStackInt
 // maps 0/-1/1 back onto the pool on every push, so those three constants sit on
 // the stack as shared instances no matter what the host handed in, and PUSHINT
-// -5..10 pushes the pooled instance directly (see PushSmallInt).
+// -128..267 pushes the pooled instance directly (see PushSmallInt).
 func TestC7SharedIntsSurviveOpcodeReads(t *testing.T) {
 	pool := snapshotStaticIntPool(t)
 
@@ -195,24 +195,27 @@ func TestC7SharedIntsSurviveOpcodeReads(t *testing.T) {
 
 	assertStaticIntPoolIntact(t, pool, "opcode reads")
 
-	// PUSHINT -5..10 pushes the pooled instance directly (PushSmallInt), so the
+	// PUSHINT -128..267 pushes the pooled instance directly (PushSmallInt), so the
 	// same mutate-the-operand shape must also leave the pool intact when the
 	// value never came from c7 at all.
-	var pushBuilders []*cell.Builder
-	for v := int64(c7StaticPoolMin); v <= c7StaticPoolMax; v++ {
-		pushBuilders = append(pushBuilders,
-			stackop.PUSHINT(big.NewInt(v)).Serialize(),
-			mathop.ADDCONST(11).Serialize(),
-			mathop.NEGATE().Serialize(),
-			stackop.DROP().Serialize(),
-		)
+	// Sixteen groups of at most 56 bits each fit in one code cell.
+	for start := int64(c7StaticPoolMin); start <= c7StaticPoolMax; start += 16 {
+		var pushBuilders []*cell.Builder
+		for v := start; v < start+16 && v <= c7StaticPoolMax; v++ {
+			pushBuilders = append(pushBuilders,
+				stackop.PUSHINT(big.NewInt(v)).Serialize(),
+				mathop.ADDCONST(11).Serialize(),
+				mathop.NEGATE().Serialize(),
+				stackop.DROP().Serialize(),
+			)
+		}
+		if _, pushRes, err := runRawCodeWithGas(codeFromBuilders(t, pushBuilders...), 1_000_000); err != nil {
+			t.Fatalf("PUSHINT mutation run failed: %v", err)
+		} else if pushRes.ExitCode != 0 {
+			t.Fatalf("PUSHINT mutation run exit code %d", pushRes.ExitCode)
+		}
+		assertStaticIntPoolIntact(t, pool, "PUSHINT operands")
 	}
-	if _, pushRes, err := runRawCodeWithGas(codeFromBuilders(t, pushBuilders...), 1_000_000); err != nil {
-		t.Fatalf("PUSHINT mutation run failed: %v", err)
-	} else if pushRes.ExitCode != 0 {
-		t.Fatalf("PUSHINT mutation run exit code %d", pushRes.ExitCode)
-	}
-	assertStaticIntPoolIntact(t, pool, "PUSHINT operands")
 
 	// the planted tuple must be unchanged too
 	for i := 0; i < params.Len(); i++ {
@@ -257,12 +260,12 @@ func TestC7TupleBuildersShareStaticInts(t *testing.T) {
 	}
 
 	// out-of-range values must still be freshly allocated and owned
-	big11 := messageTupleInt(c7StaticPoolMax + 1)
-	big11.Add(big11, big.NewInt(1))
-	uint11 := messageTupleUint(uint64(c7StaticPoolMax) + 1)
-	uint11.Add(uint11, big.NewInt(1))
-	shared11 := transactionSharedBigOrZero(big.NewInt(c7StaticPoolMax + 1))
-	shared11.Add(shared11, big.NewInt(1))
+	bigOutside := messageTupleInt(c7StaticPoolMax + 1)
+	bigOutside.Add(bigOutside, big.NewInt(1))
+	uintOutside := messageTupleUint(uint64(c7StaticPoolMax) + 1)
+	uintOutside.Add(uintOutside, big.NewInt(1))
+	sharedOutside := transactionSharedBigOrZero(big.NewInt(c7StaticPoolMax + 1))
+	sharedOutside.Add(sharedOutside, big.NewInt(1))
 
 	// transactionBigOrZero must keep allocating: its results are mutated in
 	// place by transactionCurrencyBalance.copy callers.

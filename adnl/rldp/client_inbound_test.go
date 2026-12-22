@@ -35,7 +35,8 @@ func TestCreateFECDecoderValidation(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dec, err := createFECDecoder(c.fec, c.maxSize)
+			stream := decoderStream{totalSize: c.maxSize}
+			dec, err := stream.createFECDecoder(c.fec)
 			if c.wantOk {
 				if err != nil {
 					t.Fatalf("expected decoder, got error: %v", err)
@@ -296,7 +297,7 @@ func TestRLDP_handleMessageOutOfOrderParts(t *testing.T) {
 
 	stream.mx.Lock()
 	defer stream.mx.Unlock()
-	if stream.finishedAt == nil {
-		t.Fatal("expected stream to be finished")
+	if !stream.retired || stats.Active.InboundStreams != 0 {
+		t.Fatal("expected completed decoder to be retired")
 	}
 }

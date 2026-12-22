@@ -429,7 +429,13 @@ func (c *Cell) calculateHashesOrdinary(buf *cellHashBuf) error {
 	refCnt := c.refsCount()
 	var depth uint16
 	for i := 0; i < refCnt; i++ {
-		childDepth := c.refs[i].getDepth(0)
+		// A zero ordinary mask implies zero masks on all children.
+		// Virtual views still resolve level 0 through the viewed cell.
+		child := c.refs[i]
+		childDepth := child.depth0
+		if child.IsVirtualized() || child.flags&cellFlagLevelMaskMask != 0 {
+			childDepth = child.getDepth(0)
+		}
 		binary.BigEndian.PutUint16(hashBuf[bufPos:bufPos+depthSize], childDepth)
 		bufPos += depthSize
 
@@ -445,7 +451,13 @@ func (c *Cell) calculateHashesOrdinary(buf *cellHashBuf) error {
 	}
 
 	for i := 0; i < refCnt; i++ {
-		bufPos += copy(hashBuf[bufPos:], c.refs[i].getHash(0))
+		child := c.refs[i]
+		if child.IsVirtualized() || child.flags&cellFlagLevelMaskMask != 0 {
+			bufPos += copy(hashBuf[bufPos:], child.getHash(0))
+		} else {
+			*(*Hash)(hashBuf[bufPos:]) = child.hash0
+			bufPos += len(child.hash0)
+		}
 	}
 
 	c.depth0 = depth

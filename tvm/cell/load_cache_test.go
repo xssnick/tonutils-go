@@ -3,6 +3,8 @@ package cell
 import "testing"
 
 func TestCellLoadCacheHandlesCollisionsAndSpill(t *testing.T) {
+	useIdentityTableSeed(t)
+
 	var cells [96]Cell
 	var hashes [96]Hash
 	for i := range cells {

@@ -306,19 +306,24 @@ func validateValueFlowExtraCurrencies(name string, extra *cell.Dictionary) error
 		return fmt.Errorf("value flow %s extra currency dictionary has key size %d", name, extra.GetKeySize())
 	}
 
-	items, err := extra.LoadAll()
+	var amountErr error
+	err := extra.ForEachRaw(func(_ []byte, value cell.Slice) error {
+		// Finish the walk so an invalid branch still wins over an invalid amount.
+		if amountErr != nil {
+			return nil
+		}
+
+		if _, err := loadExtraCurrencyAmountSlice(&value); err != nil {
+			amountErr = fmt.Errorf("value flow %s extra currency: %w", name, err)
+		} else if value.BitsLeft() != 0 || value.RefsNum() != 0 {
+			amountErr = fmt.Errorf("value flow %s extra currency amount has trailing data", name)
+		}
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to load value flow %s extra currencies: %w", name, err)
 	}
-	for _, item := range items {
-		if _, err = loadExtraCurrencyAmountSlice(item.Value); err != nil {
-			return fmt.Errorf("value flow %s extra currency: %w", name, err)
-		}
-		if item.Value.BitsLeft() != 0 || item.Value.RefsNum() != 0 {
-			return fmt.Errorf("value flow %s extra currency amount has trailing data", name)
-		}
-	}
-	return nil
+	return amountErr
 }
 
 func valueFlowCurrencyIsZero(value CurrencyCollection) bool {

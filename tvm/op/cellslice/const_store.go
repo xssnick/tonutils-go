@@ -10,10 +10,11 @@ import (
 )
 
 func init() {
+	empty := cell.BeginCell().ToSlice()
 	vm.List = append(vm.List,
 		func() vm.OP { return ENDCST() },
 		func() vm.OP { return STREFCONST(nil) },
-		func() vm.OP { return STSLICECONST(cell.BeginCell().ToSlice()) },
+		func() vm.OP { return &OpSTSLICECONST{value: *empty} },
 		func() vm.OP { return BREMBITS() },
 		func() vm.OP { return BREMREFS() },
 		func() vm.OP { return BREMBITREFS() },
@@ -115,14 +116,14 @@ func (op *OpSTREFCONST) Interpret(state *vm.State) error {
 }
 
 type OpSTSLICECONST struct {
-	value *cell.Slice
+	value cell.Slice
 }
 
 func STSLICECONST(value *cell.Slice) *OpSTSLICECONST {
 	if value == nil {
 		value = cell.BeginCell().ToSlice()
 	}
-	return &OpSTSLICECONST{value: value.Copy()}
+	return &OpSTSLICECONST{value: *value}
 }
 
 func paddedConstStoreSliceBits(actual uint) uint {
@@ -160,12 +161,10 @@ func (op *OpSTSLICECONST) Deserialize(code *cell.Slice) error {
 	}
 	refs := int((arg >> 3) & 0x3)
 	bits := uint((arg&0x7)*8 + 2)
-	sl, err := code.FetchSubslice(bits, refs)
-	if err != nil {
+	if err := code.FetchSubsliceInto(&op.value, bits, refs); err != nil {
 		return vmerr.Error(vmerr.CodeInvalidOpcode, err.Error())
 	}
-	sl.RemoveTrailing()
-	op.value = sl
+	op.value.RemoveTrailing()
 	return nil
 }
 
@@ -201,7 +200,7 @@ func (op *OpSTSLICECONST) Interpret(state *vm.State) error {
 	if !builder.CanExtendBy(op.value.BitsLeft(), uint(op.value.RefsNum())) {
 		return vmerr.Error(vmerr.CodeCellOverflow)
 	}
-	if err = builder.StoreSliceFromUncheckedDepth(op.value); err != nil {
+	if err = builder.StoreSliceFromUncheckedDepth(&op.value); err != nil {
 		return vmerr.Error(vmerr.CodeCellOverflow)
 	}
 	return state.Stack.PushOwnedBuilder(builder)

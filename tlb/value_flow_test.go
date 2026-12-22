@@ -2,6 +2,7 @@ package tlb
 
 import (
 	"bytes"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -180,6 +181,30 @@ func TestValueFlowRejectsInvalidExtraCurrency(t *testing.T) {
 	flow.ToNextBlock.ExtraCurrencies = extra
 	if err := flow.Validate(); err == nil {
 		t.Fatal("zero-valued extra currency was accepted")
+	}
+}
+
+func TestValueFlowExtraCurrencyExactPayload(t *testing.T) {
+	for _, value := range []*cell.Builder{
+		cell.BeginCell().MustStoreVarUInt(7, 32).MustStoreBoolBit(false),
+		cell.BeginCell().MustStoreVarUInt(7, 32).MustStoreRef(cell.BeginCell().EndCell()),
+	} {
+		d := cell.NewDict(32)
+		if err := d.SetBuilderByUintKey(1, value); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateValueFlowExtraCurrencies("minted", d); err == nil {
+			t.Fatal("accepted trailing data in an extra currency")
+		}
+	}
+
+	left := cell.NewDict(31)
+	if err := left.SetBuilderByUintKey(0, cell.BeginCell().MustStoreUInt(0, 5)); err != nil {
+		t.Fatal(err)
+	}
+	broken := cell.BeginCell().MustStoreUInt(0, 2).MustStoreRef(left.AsCell()).EndCell().AsDict(32)
+	if err := validateValueFlowExtraCurrencies("minted", broken); !errors.Is(err, cell.ErrNoMoreRefs) {
+		t.Fatalf("invalid currency masked the missing child: %v", err)
 	}
 }
 

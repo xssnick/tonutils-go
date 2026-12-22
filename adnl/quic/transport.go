@@ -7,7 +7,6 @@
 package quic
 
 import (
-	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/binary"
@@ -681,7 +680,7 @@ func DialWithLimits(ctx context.Context, addr string, localKey ed25519.PrivateKe
 }
 
 func dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer ed25519.PublicKey, limits Limits) (*Client, error) {
-	tlsConf, expectedPeerID, err := clientTLSConfig(local, expectedPeer)
+	expectedPeerID, err := idFromPublicKey(expectedPeer)
 	if err != nil {
 		return nil, err
 	}
@@ -689,6 +688,7 @@ func dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer
 	if err != nil {
 		return nil, err
 	}
+	tlsConf := clientTLSConfig(local, expectedPeerID)
 
 	// Before DialAddr opens its private UDP socket: passing the numeric endpoint
 	// keeps the fork's resolve-error path from leaking it.
@@ -706,7 +706,7 @@ func dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer
 	return client, nil
 }
 
-func (s *Server) dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer ed25519.PublicKey) (*Client, error) {
+func (s *Server) dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer adnlID) (*Client, error) {
 	if err := s.WaitReady(ctx); err != nil {
 		return nil, err
 	}
@@ -729,23 +729,19 @@ func dialOn(
 	conf *quicgo.Config,
 	addr string,
 	local Identity,
-	expectedPeer ed25519.PublicKey,
+	expectedPeer adnlID,
 	maxObjectSize int64,
 ) (*Client, error) {
 	remoteAddr, err := parseDialEndpoint(addr)
 	if err != nil {
 		return nil, err
 	}
-	tlsConf, expectedPeerID, err := clientTLSConfig(local, expectedPeer)
-	if err != nil {
-		return nil, err
-	}
 
-	conn, err := tr.Dial(ctx, remoteAddr, tlsConf, dialQUICConfig(conf))
+	conn, err := tr.Dial(ctx, remoteAddr, clientTLSConfig(local, expectedPeer), dialQUICConfig(conf))
 	if err != nil {
 		return nil, gatewayHandshakeError(ctx, addr, err)
 	}
-	client, err := authenticatedClient(conn, expectedPeerID, maxObjectSize, conf.MaxIncomingUniStreams >= 0)
+	client, err := authenticatedClient(conn, expectedPeer, maxObjectSize, conf.MaxIncomingUniStreams >= 0)
 	if err != nil {
 		return nil, gatewayHandshakeError(ctx, addr, err)
 	}
@@ -773,31 +769,28 @@ func dialQUICConfig(listener *quicgo.Config) *quicgo.Config {
 	return dial
 }
 
-func clientTLSConfig(local Identity, expectedPeer ed25519.PublicKey) (*forktls.Config, adnlID, error) {
-	expectedPeerID, err := idFromPublicKey(expectedPeer)
-	if err != nil {
-		return nil, adnlID{}, err
-	}
-	expectedKey := append(ed25519.PublicKey(nil), expectedPeer...)
-
-	tlsConf := &forktls.Config{
+// The ADNL id is the hash of the raw public key, so matching it authenticates
+// the peer exactly as matching the key does.
+func clientTLSConfig(local Identity, expectedPeer adnlID) *forktls.Config {
+	return &forktls.Config{
 		MinVersion:             forktls.VersionTLS13,
 		NextProtos:             []string{ALPN},
-		ServerName:             expectedPeerID.sni(),
+		ServerName:             expectedPeer.sni(),
 		SessionTicketsDisabled: true, // every conn re-verifies the peer key
 		RawPublicKeys: &forktls.RawPublicKeyConfig{
 			PrivateKey: local.key,
 			Verify: func(peer ed25519.PublicKey) error {
-				if !bytes.Equal(peer, expectedKey) {
-					return fmt.Errorf("quic: server key %s does not match expected %s",
-						adnlIDFromKey(peer), expectedPeerID)
+				peerID, err := idFromPublicKey(peer)
+				if err != nil {
+					return err
+				}
+				if peerID != expectedPeer {
+					return fmt.Errorf("quic: server key %s does not match expected %s", peerID, expectedPeer)
 				}
 				return nil
 			},
 		},
 	}
-
-	return tlsConf, expectedPeerID, nil
 }
 
 func authenticatedClient(conn *quicgo.Conn, expectedPeerID adnlID, maxObjectSize int64, messageUniStreams bool) (*Client, error) {

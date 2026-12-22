@@ -3,6 +3,8 @@ package cell
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -293,4 +295,164 @@ func TestDecompressBOCSerialized_MatchesToBOCWithOptions(t *testing.T) {
 		}
 		check(t, compressed, nil, len(rawBOC)+4096, blockOpts)
 	})
+}
+
+// stateUpdateBlocks returns two blocks over the same state transition: one
+// carrying the classic special MERKLE_UPDATE cell and one carrying a compact
+// update, an ordinary 552-bit cell with tag 0x04 and references
+// [old_compact, MERKLE_PROOF of the new state].
+func stateUpdateBlocks(tb testing.TB, flags byte) (classic, compact, oldState *Cell) {
+	tb.Helper()
+
+	rich, oldState, _ := buildRichStateAwareFixture(tb, 5)
+	update, extra := rich.refs[2], rich.refs[3]
+	if update.GetType() != MerkleUpdateCellType {
+		tb.Fatal("fixture has no classic Merkle update")
+	}
+
+	newProof, err := CreateMerkleProof(update.refs[1])
+	if err != nil {
+		tb.Fatal(err)
+	}
+
+	oldCompact := BeginCell().MustStoreUInt(0, 32).MustStoreUInt(0b1101, 4).EndCell()
+	compactUpdate := BeginCell().
+		MustStoreUInt(0x04, 8).
+		MustStoreSlice(update.refs[0].Hash(0), 256).
+		MustStoreSlice(update.refs[1].Hash(0), 256).
+		MustStoreUInt(uint64(update.refs[0].Depth(0)), 16).
+		MustStoreUInt(uint64(update.refs[1].Depth(0)), 16).
+		MustStoreRef(oldCompact).
+		MustStoreRef(newProof).
+		EndCell()
+	if compactUpdate.IsSpecial() || compactUpdate.BitsSize() != 552 || compactUpdate.Level() != 0 {
+		tb.Fatal("compact update is not an ordinary level-0 552-bit cell")
+	}
+
+	info := testBlockInfo{flags: flags, seqno: 7, notMaster: true}.cell()
+	valueFlow := BeginCell().MustStoreUInt(2, 8).EndCell()
+	return testBlockRoot(info, valueFlow, update, extra), testBlockRoot(info, valueFlow, compactUpdate, extra), oldState
+}
+
+// Network compression knows one special cell, the classic Merkle update at
+// root reference 2. A compact update is an ordinary cell and must take the
+// generic path of every algorithm, while the classic one keeps its handling.
+func TestDecompressBlockBOC_StateUpdateFormats(t *testing.T) {
+	algos := []CompressionAlgorithm{
+		CompressionBaselineLZ4,
+		CompressionImprovedStructureLZ4,
+		CompressionImprovedStructureLZ4WithState,
+	}
+
+	for _, flags := range []byte{0, 1, 2, 3} {
+		classic, compact, oldState := stateUpdateBlocks(t, flags)
+
+		wantOpts := blockMode31Options()
+		if flags&2 != 0 {
+			wantOpts = blockMode23Options()
+		}
+
+		sizes := map[string]int{}
+		for name, root := range map[string]*Cell{"classic": classic, "compact": compact} {
+			want := root.ToBOCWithOptions(wantOpts)
+			maxSize := len(root.ToBOCWithOptions(blockMode31Options())) + 4096
+
+			for _, algo := range algos {
+				t.Run(fmt.Sprintf("flags%d/%s/algo%d", flags, name, algo), func(t *testing.T) {
+					var state *Cell
+					if algo == CompressionImprovedStructureLZ4WithState {
+						state = oldState
+					}
+
+					compressed, err := CompressBOC([]*Cell{root}, algo, state)
+					if err != nil {
+						t.Fatalf("compress: %v", err)
+					}
+					sizes[fmt.Sprintf("%s/%d", name, algo)] = len(compressed)
+
+					gotRoot, gotBOC, err := DecompressBlockBOC(compressed, maxSize, state)
+					if err != nil {
+						t.Fatalf("DecompressBlockBOC: %v", err)
+					}
+					if gotRoot.HashKey() != root.HashKey() {
+						t.Fatal("root hash changed")
+					}
+					if !bytes.Equal(gotBOC, want) {
+						t.Fatal("bytes are not the canonical block file")
+					}
+
+					gotUpdate := gotRoot.refs[2]
+					if wantSpecial := name == "classic"; gotUpdate.IsSpecial() != wantSpecial {
+						t.Fatalf("state update special = %t, want %t", gotUpdate.IsSpecial(), wantSpecial)
+					}
+					if name == "compact" && (gotUpdate.GetType() != OrdinaryCellType || gotUpdate.refs[1].GetType() != MerkleProofCellType) {
+						t.Fatal("compact update did not survive as an ordinary cell over a Merkle proof")
+					}
+
+					// The generic entry points still agree with the block one.
+					roots, boc, err := DecompressBOCSerialized(compressed, maxSize, state, wantOpts)
+					if err != nil {
+						t.Fatalf("DecompressBOCSerialized: %v", err)
+					}
+					if len(roots) != 1 || roots[0].HashKey() != root.HashKey() || !bytes.Equal(boc, want) {
+						t.Fatal("DecompressBOCSerialized disagrees with DecompressBlockBOC")
+					}
+
+					plain, err := DecompressBOC(compressed, maxSize, state)
+					if err != nil {
+						t.Fatalf("DecompressBOC: %v", err)
+					}
+					if len(plain) != 1 || plain[0].HashKey() != root.HashKey() {
+						t.Fatal("DecompressBOC changed the root")
+					}
+
+					if algo == CompressionImprovedStructureLZ4WithState {
+						if _, _, err = DecompressBlockBOC(compressed, maxSize, nil); err == nil {
+							t.Fatal("state-aware payload decompressed without a state")
+						}
+					}
+				})
+			}
+		}
+
+		// The classic update is the only thing the state-aware codec elides:
+		// with a state its left side is not shipped at all. A compact update
+		// has nothing to elide, state or not.
+		if sizes["classic/2"] >= sizes["classic/1"] {
+			t.Fatalf("flags %d: classic update lost its state-aware handling: %d >= %d", flags, sizes["classic/2"], sizes["classic/1"])
+		}
+		if sizes["compact/2"] != sizes["compact/1"] {
+			t.Fatalf("flags %d: compact update is not on the generic path: %d != %d", flags, sizes["compact/2"], sizes["compact/1"])
+		}
+	}
+}
+
+func TestDecompressBlockBOC_RejectsOtherPayloads(t *testing.T) {
+	block := testTinyBlock(testBlockInfo{flags: 2, seqno: 3})
+	notBlock := BeginCell().MustStoreUInt(1, 64).MustStoreRef(block).EndCell()
+
+	for _, algo := range []CompressionAlgorithm{CompressionBaselineLZ4, CompressionImprovedStructureLZ4} {
+		twoRoots, err := CompressBOC([]*Cell{block, notBlock}, algo, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = DecompressBlockBOC(twoRoots, 1<<20, nil); err == nil || errors.Is(err, ErrNotBlock) {
+			t.Fatalf("algo %d: two roots: %v", algo, err)
+		}
+
+		other, err := CompressBOC([]*Cell{notBlock}, algo, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = DecompressBlockBOC(other, 1<<20, nil); !errors.Is(err, ErrNotBlock) {
+			t.Fatalf("algo %d: not a block: %v", algo, err)
+		}
+	}
+
+	if _, _, err := DecompressBlockBOC(nil, 1<<20, nil); err == nil {
+		t.Fatal("empty payload accepted")
+	}
+	if _, _, err := DecompressBlockBOC([]byte{0x7f, 0, 0, 0, 0}, 1<<20, nil); err == nil {
+		t.Fatal("unknown algorithm accepted")
+	}
 }

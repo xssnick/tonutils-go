@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math/big"
 
+	"github.com/xssnick/tonutils-go/internal/bigint"
 	"github.com/xssnick/tonutils-go/internal/fee"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
@@ -15,6 +16,20 @@ type ConfigStoragePrices struct {
 	CellPrice   uint64 `tlb:"## 64"`
 	MCBitPrice  uint64 `tlb:"## 64"`
 	MCCellPrice uint64 `tlb:"## 64"`
+}
+
+func (c *ConfigStoragePrices) loadComplete(sl *cell.Slice) bool {
+	const size = 8 + 32 + 4*64
+	if sl.BitsLeft() < size || sl.MustPreloadUInt(8) != 0xcc {
+		return false
+	}
+	_ = sl.SkipBits(8)
+	c.ValidSince = uint32(sl.MustLoadUInt(32))
+	c.BitPrice = sl.MustLoadUInt(64)
+	c.CellPrice = sl.MustLoadUInt(64)
+	c.MCBitPrice = sl.MustLoadUInt(64)
+	c.MCCellPrice = sl.MustLoadUInt(64)
+	return true
 }
 
 func (c ConfigStoragePrices) ComputeStorageFee(isMasterchain bool, delta, bits, cells uint64) *big.Int {
@@ -63,6 +78,21 @@ type ConfigMsgForwardPrices struct {
 	IHRFactor uint32 `tlb:"## 32"`
 	FirstFrac uint16 `tlb:"## 16"`
 	NextFrac  uint16 `tlb:"## 16"`
+}
+
+func (c *ConfigMsgForwardPrices) loadComplete(sl *cell.Slice) bool {
+	const size = 8 + 3*64 + 32 + 2*16
+	if sl.BitsLeft() < size || sl.MustPreloadUInt(8) != 0xea {
+		return false
+	}
+	_ = sl.SkipBits(8)
+	c.LumpPrice = sl.MustLoadUInt(64)
+	c.BitPrice = sl.MustLoadUInt(64)
+	c.CellPrice = sl.MustLoadUInt(64)
+	c.IHRFactor = uint32(sl.MustLoadUInt(32))
+	c.FirstFrac = uint16(sl.MustLoadUInt(16))
+	c.NextFrac = uint16(sl.MustLoadUInt(16))
+	return true
 }
 
 func (c ConfigMsgForwardPrices) ComputeForwardFee(cells, bits uint64) *big.Int {
@@ -216,7 +246,7 @@ func (c ConfigGasLimitsPrices) ToCell() (*cell.Cell, error) {
 
 func (c ConfigGasLimitsPrices) ComputeGasPrice(gasUsed uint64) *big.Int {
 	if gasUsed <= c.FlatGasLimit {
-		return new(big.Int).SetUint64(c.FlatGasPrice)
+		return bigint.FromUint64(c.FlatGasPrice)
 	}
 
 	// A single product of two uint64 always fits, so this needs no wide path.

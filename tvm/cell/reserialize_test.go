@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 )
 
@@ -101,5 +102,59 @@ func TestReserializeBOC_KeepsSenderDuplicates(t *testing.T) {
 	}
 	if !bytes.Equal(reparsed.Hash(), roots[0].Hash()) {
 		t.Fatal("fast-path bytes parse to a different tree")
+	}
+}
+
+func TestReserializeBlockBOC_RejectsOtherPayloads(t *testing.T) {
+	block := testTinyBlock(testBlockInfo{flags: 2, seqno: 3})
+	notBlock := BeginCell().MustStoreUInt(1, 64).MustStoreRef(block).EndCell()
+
+	if _, _, err := ReserializeBlockBOC(notBlock.ToBOC()); !errors.Is(err, ErrNotBlock) {
+		t.Fatalf("not a block: %v", err)
+	}
+
+	twoRoots := ToBOCWithOptions([]*Cell{block, notBlock}, BOCSerializeOptions{WithCRC32C: true})
+	if _, _, err := ReserializeBlockBOC(twoRoots); err == nil || errors.Is(err, ErrNotBlock) {
+		t.Fatalf("two roots: %v", err)
+	}
+
+	if _, _, err := ReserializeBlockBOC([]byte{1, 2, 3}); err == nil {
+		t.Fatal("garbage accepted")
+	}
+}
+
+// Like ReserializeBOC, the block form keeps a sender's duplicate cells; the
+// canonical file is then one ToBlockBOC over the returned root away.
+func TestReserializeBlockBOC_KeepsSenderDuplicates(t *testing.T) {
+	info := testBlockInfo{flags: 2, seqno: 3}.cell()
+	leafA := BeginCell().MustStoreUInt(0xAAAAAAAA, 32).EndCell()
+	leafB := BeginCell().MustStoreUInt(0xBBBBBBBB, 32).EndCell()
+	block := testBlockRoot(info, leafA, leafB, BeginCell().MustStoreUInt(1, 8).EndCell())
+
+	source := block.ToBOCWithOptions(BOCSerializeOptions{})
+	patched := bytes.Replace(source, []byte{0xBB, 0xBB, 0xBB, 0xBB}, []byte{0xAA, 0xAA, 0xAA, 0xAA}, 1)
+	if bytes.Equal(patched, source) {
+		t.Fatal("failed to patch duplicate payload")
+	}
+
+	root, fast, err := ReserializeBlockBOC(patched)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	canonical, err := ToBlockBOC(root, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Equal(fast, canonical) {
+		t.Fatal("expected the fast path to keep sender duplicates")
+	}
+
+	reparsed, err := FromBOC(fast)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := ToBlockBOC(reparsed, 0); err != nil || !bytes.Equal(again, canonical) {
+		t.Fatalf("duplicate-carrying bytes do not normalize to the canonical file: %v", err)
 	}
 }

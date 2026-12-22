@@ -1,6 +1,10 @@
 package helpers
 
-import "github.com/xssnick/tonutils-go/tvm/cell"
+import (
+	"encoding/binary"
+
+	"github.com/xssnick/tonutils-go/tvm/cell"
+)
 
 type BitPrefix struct {
 	Bits uint
@@ -36,6 +40,14 @@ func SlicePrefix(bits uint, data []byte) BitPrefix {
 }
 
 func UIntPrefix(value uint64, bits uint) BitPrefix {
+	// A prefix is just a left-aligned bit string. Construct the common
+	// widths without allocating or hashing a temporary cell.
+	if bits <= 64 && value>>bits == 0 {
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], value<<(64-bits))
+		n := (bits + 7) / 8
+		return BitPrefix{Bits: bits, Data: raw[:n:n]}
+	}
 	s := cell.BeginCell().MustStoreUInt(value, bits).ToSlice()
 
 	return BitPrefix{

@@ -12,6 +12,8 @@ import (
 // cells can land on the same slot with the same fingerprint. The full compare on
 // a candidate hit is what keeps that from handing out the wrong cell.
 func TestReadSetShardVerifiesFingerprintCollisions(t *testing.T) {
+	useIdentityTableSeed(t)
+
 	cellA := BeginCell().MustStoreUInt(0xA, 4).EndCell()
 	cellB := BeginCell().MustStoreUInt(0xB, 4).EndCell()
 	cellA.hash0 = Hash{0x11, 0x22, 0x33, 0x44, 0xA1}

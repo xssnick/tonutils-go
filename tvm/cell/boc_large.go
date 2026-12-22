@@ -485,7 +485,9 @@ func (s *largeBOCSerializer) importRecord(idx uint32, record *LargeBOCMetaRecord
 }
 
 func (s *largeBOCSerializer) addHash(hash Hash) (uint32, bool, error) {
-	if pos, found := s.findImportedHash(hash); found {
+	fp := largeBOCHashFingerprint(hash)
+	if pos, found := s.cellIndex.get(fp, hash, s); found {
+		s.cellList[int(pos)].setShouldCache()
 		return pos, false, nil
 	}
 
@@ -501,17 +503,9 @@ func (s *largeBOCSerializer) addHash(hash Hash) (uint32, bool, error) {
 	if s.onePassLoad != nil {
 		s.loadPayloads = append(s.loadPayloads, LargeBOCPayloadRecord{})
 	}
-	s.cellIndex.set(hash, uint32(idx), s)
+	s.cellIndex.set(fp, uint32(idx), s)
 	s.cellCount++
 	return uint32(idx), true, nil
-}
-
-func (s *largeBOCSerializer) findImportedHash(hash Hash) (uint32, bool) {
-	pos, found := s.cellIndex.get(hash, s)
-	if found {
-		s.cellList[int(pos)].setShouldCache()
-	}
-	return pos, found
 }
 
 func (s *largeBOCSerializer) computeInitialWeights() {
@@ -1122,12 +1116,11 @@ func newLargeBOCHashIndex(capacityHint int) *largeBOCHashIndex {
 	return m
 }
 
-func (m *largeBOCHashIndex) get(hash Hash, s *largeBOCSerializer) (uint32, bool) {
+func (m *largeBOCHashIndex) get(fp uint64, hash Hash, s *largeBOCSerializer) (uint32, bool) {
 	if len(m.indexes) == 0 {
 		return 0, false
 	}
 
-	fp := binary.LittleEndian.Uint64(hash[:8])
 	mask := uint64(len(m.indexes) - 1)
 	pos := fp & mask
 	for {
@@ -1145,9 +1138,16 @@ func (m *largeBOCHashIndex) get(hash Hash, s *largeBOCSerializer) (uint32, bool)
 	}
 }
 
-func (m *largeBOCHashIndex) set(hash Hash, idx uint32, s *largeBOCSerializer) {
+func (m *largeBOCHashIndex) set(fp uint64, idx uint32, s *largeBOCSerializer) {
 	m.reserve(s)
-	m.insert(hash, idx)
+	m.insert(fp, idx)
+}
+
+// largeBOCHashFingerprint is the keyed word a hash takes its position in the
+// index from. A caller that looks a hash up and inserts it on a miss computes
+// it once for both.
+func largeBOCHashFingerprint(hash Hash) uint64 {
+	return tableHash(binary.LittleEndian.Uint64(hash[:8]))
 }
 
 func (m *largeBOCHashIndex) reserve(s *largeBOCSerializer) {
@@ -1179,12 +1179,11 @@ func (m *largeBOCHashIndex) grow(s *largeBOCSerializer) {
 			continue
 		}
 		idx := idxPlusOne - 1
-		m.insert(s.cellList[idx].hash, idx)
+		m.insert(largeBOCHashFingerprint(s.cellList[idx].hash), idx)
 	}
 }
 
-func (m *largeBOCHashIndex) insert(hash Hash, idx uint32) {
-	fp := binary.LittleEndian.Uint64(hash[:8])
+func (m *largeBOCHashIndex) insert(fp uint64, idx uint32) {
 	mask := uint64(len(m.indexes) - 1)
 	pos := fp & mask
 	for m.indexes[pos] != 0 {

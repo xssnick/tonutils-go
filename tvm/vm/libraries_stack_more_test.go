@@ -241,8 +241,21 @@ func TestCellManagerVirtualizationSemantics(t *testing.T) {
 		assertVMErrorCode(t, err, vmerr.CodeVirtualization)
 	}
 
+	// XLOAD loads its operand like every other special-allowed load: a proof
+	// boundary is the virtualization abort, charged for the load first, while
+	// a pruned branch that is real content stays an ordinary cell underflow.
+	gasBefore := st.Gas.Remaining
 	if _, err := st.ResolveLibraryCell(virtualized); err == nil {
-		t.Fatal("expected xload on virtualized pruned cell to stay underflow")
+		t.Fatal("expected xload on virtualized pruned cell to abort")
+	} else if _, ok := vmerr.AsVirtualization(err); !ok {
+		t.Fatalf("xload on virtualized pruned cell error = %v, want virtualization abort", err)
+	}
+	if charged := gasBefore - st.Gas.Remaining; charged != CellReloadGasPrice {
+		t.Fatalf("xload on virtualized pruned cell charged %d gas before aborting, want the reload price %d", charged, CellReloadGasPrice)
+	}
+
+	if _, err := st.ResolveLibraryCell(pruned); err == nil {
+		t.Fatal("expected xload on raw pruned cell to fail")
 	} else {
 		assertVMErrorCode(t, err, vmerr.CodeCellUnderflow)
 	}

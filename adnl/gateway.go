@@ -91,6 +91,10 @@ type UDPPacket struct {
 	from net.Addr
 	data []byte
 	n    int
+
+	// Only native channel queues link packets from one UDP GRO message.
+	next    *UDPPacket
+	groMore bool
 }
 
 type Gateway struct {
@@ -107,8 +111,9 @@ type Gateway struct {
 	globalCtx       context.Context
 	globalCtxCancel func()
 
-	started bool
-	mx      sync.RWMutex
+	started      bool
+	networkPause atomic.Pointer[gatewayPause]
+	mx           sync.RWMutex
 
 	reader         NetManager
 	onChannelOpen  func(ch *Channel)
@@ -172,6 +177,54 @@ var DefaultListener = func(addr string) (net.PacketConn, error) {
 	}
 
 	return NewSyncConn(lp, PacketsBufferSize), nil
+}
+
+type gatewayPause struct {
+	resumed chan struct{}
+}
+
+// SetNetworkEnabled pauses or resumes UDP traffic without discarding the
+// gateway's addresses, registered peers or channel state. This also covers the
+// native asynchronous writer of a single-gateway socket.
+func (g *Gateway) SetNetworkEnabled(enabled bool) {
+	g.mx.Lock()
+	defer g.mx.Unlock()
+
+	if g.NetworkEnabled() == enabled {
+		return
+	}
+
+	if !enabled {
+		g.networkPause.Store(&gatewayPause{resumed: make(chan struct{})})
+	}
+	if manager, ok := g.reader.(*SingleNetManager); ok {
+		if conn, ok := manager.conn.(*SyncConn); ok {
+			conn.disabled.Store(!enabled)
+		}
+	}
+	if enabled {
+		close(g.networkPause.Swap(nil).resumed)
+	}
+}
+
+func (g *Gateway) NetworkEnabled() bool {
+	return g.networkPause.Load() == nil
+}
+
+// WaitNetworkEnabled lets overdue maintenance resume immediately when UDP
+// becomes available again. The caller's context owns the wait.
+func (g *Gateway) WaitNetworkEnabled(ctx context.Context) error {
+	for {
+		pause := g.networkPause.Load()
+		if pause == nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-pause.resumed:
+		}
+	}
 }
 
 func (g *Gateway) GetAddressList() address.List {
@@ -337,14 +390,21 @@ func (g *Gateway) listenPackets(input <-chan *UDPPacket, channelsOnly bool) {
 			if !ok {
 				return
 			}
-			if p.n >= 32 {
-				if !channelsOnly && bytes.Equal(g.id, p.data[:32]) {
-					g.processRootPacket(p)
-				} else {
-					g.processChannelPacket(p)
+			// Each segment retains its own packet checks and buffer ownership.
+			// A handler may close the gateway while processing the group.
+			for p != nil {
+				next := p.next
+				p.next = nil
+				if p.n >= 32 && g.NetworkEnabled() && g.globalCtx.Err() == nil {
+					if !channelsOnly && bytes.Equal(g.id, p.data[:32]) {
+						g.processRootPacket(p)
+					} else {
+						g.processChannelPacket(p)
+					}
 				}
+				g.reader.Free(p)
+				p = next
 			}
-			g.reader.Free(p)
 		}
 	}
 }
@@ -373,6 +433,10 @@ func (g *Gateway) listenRoots(input <-chan *UDPPacket, workers, perPeerLimit int
 		case packet, ok := <-input:
 			if !ok {
 				return
+			}
+			if !g.NetworkEnabled() {
+				g.reader.Free(packet)
+				continue
 			}
 			job := &rootWork{wire: packet, ready: make(chan struct{})}
 			decrypt <- job
@@ -411,7 +475,7 @@ func (g *Gateway) deliverOrderedRoots(ordered <-chan *rootWork, workers, perPeer
 	for range workers {
 		go func() {
 			for job := range ready {
-				if g.globalCtx.Err() == nil {
+				if g.NetworkEnabled() && g.globalCtx.Err() == nil {
 					g.deliverRoot(job.wire, job.decoded)
 				}
 				finished <- job
@@ -897,13 +961,7 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 	if addr != nil {
 		a.addr = addr.String()
 	}
-	a.writer = newWriter(func(p []byte, deadline time.Time) (err error) {
-		currentAddr := *(*net.Addr)(atomic.LoadPointer(&peer.addr))
-		if currentAddr == nil {
-			return ErrNoUDPAddress
-		}
-		return g.write(currentAddr, p)
-	}, a.Close)
+	a.writer = newWriter(peer, a.Close)
 	peer.client = a
 
 	g.peers[id] = peer

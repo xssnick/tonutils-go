@@ -84,12 +84,12 @@ func TestBOCStreamAndFileHashParityAllModes(t *testing.T) {
 			if err != nil {
 				t.Fatalf("create serializer: %v", err)
 			}
-			gotHash, ok := bag.computeFileHash(mode)
-			if !ok {
-				t.Fatal("compute file hash failed")
+			gotHash, err := bag.computeFileHash(mode)
+			if err != nil {
+				t.Fatalf("compute file hash: %v", err)
 			}
 			wantHash := sha256.Sum256(want)
-			if !bytes.Equal(gotHash, wantHash[:]) {
+			if gotHash != wantHash {
 				t.Fatalf("file hash mismatch: got %x want %x", gotHash, wantHash)
 			}
 		})

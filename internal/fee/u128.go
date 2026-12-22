@@ -12,6 +12,8 @@ package fee
 import (
 	"math/big"
 	"math/bits"
+
+	"github.com/xssnick/tonutils-go/internal/bigint"
 )
 
 // U128 is an unsigned 128-bit integer.
@@ -88,7 +90,7 @@ func (a U128) Cmp64(b uint64) int {
 // Big allocates the big.Int the public fee signatures return.
 func (a U128) Big() *big.Int {
 	if a.Hi == 0 {
-		return new(big.Int).SetUint64(a.Lo)
+		return bigint.FromUint64(a.Lo)
 	}
 
 	z := new(big.Int).SetUint64(a.Hi)

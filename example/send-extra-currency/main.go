@@ -3,16 +3,17 @@ package main
 import (
 	"context"
 	"encoding/base64"
-	"github.com/xssnick/tonutils-go/tlb"
-	"github.com/xssnick/tonutils-go/tvm/cell"
+	"encoding/binary"
 	"log"
 	"strings"
 	"time"
 
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/liteclient"
+	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/ton/wallet"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func main() {
@@ -60,23 +61,20 @@ func main() {
 	balance := acc.State.Balance
 
 	if !acc.State.ExtraCurrencies.IsEmpty() {
-		currencies, err := acc.State.ExtraCurrencies.LoadAll()
-		if err != nil {
-			log.Fatalln("LoadAll err:", err.Error())
-			return
-		}
-
+		// Select the balances to send while walking the account dictionary.
 		ec := cell.NewDict(32)
+		err := acc.State.ExtraCurrencies.ForEachRaw(func(key []byte, value cell.Slice) error {
+			amount, err := value.LoadVarUInt(32)
+			if err != nil {
+				return err
+			}
 
-		// printing all extra currencies we have, and preparing them to send
-		for _, kv := range currencies {
-			id := kv.Key.MustLoadBigUInt(32)
-			amount := kv.Value.MustLoadVarUInt(32)
-
-			log.Printf("ExtraCurrency ID: %d, Amount: %s\n", id.Uint64(), amount.String())
-
-			// adding currency to send in tx
-			_ = ec.SetIntKey(id, cell.BeginCell().MustStoreBigVarUInt(amount, 32).EndCell())
+			id := binary.BigEndian.Uint32(key)
+			log.Printf("sending %s of extra currency %d", amount, id)
+			return ec.SetBuilderByBytesKey(key, cell.BeginCell().MustStoreBigVarUInt(amount, 32))
+		})
+		if err != nil {
+			log.Fatalln("failed to prepare extra currencies:", err)
 		}
 
 		// sending extra currencies to another address

@@ -129,7 +129,7 @@ func (m *bocHashIndex) insert(fp uint32, idx uint32) {
 }
 
 func bocHashFingerprint(hash []byte) uint32 {
-	return binary.LittleEndian.Uint32(hash[:4])
+	return uint32(tableHash(binary.LittleEndian.Uint64(hash)))
 }
 
 func bocCellHashEqual(cell *Cell, hash []byte) bool {

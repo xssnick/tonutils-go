@@ -335,7 +335,7 @@ func resolveDictNodeCell(branch *Cell, trace *Trace, resolver DictSpecialResolve
 	if resolver == nil {
 		resolver = trace.dictSpecialResolver()
 		if resolver == nil {
-			return nil, fmt.Errorf("%s %w", kind, ErrDictHasSpecialCells)
+			return nil, &DictSpecialCellError{Kind: kind, Cell: branch}
 		}
 	}
 	return resolver.ResolveDictNodeCell(branch)
@@ -343,7 +343,7 @@ func resolveDictNodeCell(branch *Cell, trace *Trace, resolver DictSpecialResolve
 
 func (n fixedDictNode) rejectSpecial(kind string) error {
 	if n.cell.IsSpecial() {
-		return fmt.Errorf("%s %w", kind, ErrDictHasSpecialCells)
+		return &DictSpecialCellError{Kind: kind, Cell: n.cell}
 	}
 	return nil
 }
