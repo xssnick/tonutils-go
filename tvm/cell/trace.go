@@ -109,6 +109,12 @@ func (t *Trace) DetachListener() {
 	t.kind = traceKindEmpty
 }
 
+// IsActive reports whether this trace could still deliver a callback.
+// A detached listener is inert. Composite traces are treated conservatively.
+func (t *Trace) IsActive() bool {
+	return t != nil && t.kind != traceKindEmpty
+}
+
 func CombineTraces(traces ...*Trace) *Trace {
 	if len(traces) == 0 {
 		return nil
@@ -120,6 +126,21 @@ func CombineTraces(traces ...*Trace) *Trace {
 		return traces[0]
 	}
 
+	if len(traces) == 2 {
+		// VM cursors and builders usually carry the same gas listener
+		// already. Pairs can contain detached leaves and still need flattening.
+		a, b := traces[0], traces[1]
+		if !a.IsActive() || a == b {
+			if !b.IsActive() {
+				return nil
+			}
+			if b.kind < traceKindPair {
+				return b
+			}
+		} else if !b.IsActive() && a.kind < traceKindPair {
+			return a
+		}
+	}
 	var buf [4]*Trace
 	flat := buf[:0]
 	for _, trace := range traces {

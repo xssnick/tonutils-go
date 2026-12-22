@@ -7,6 +7,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 // validateBuiltTransactionCell validates the final transaction structure.
@@ -401,18 +402,7 @@ func transactionValidateActionMessageBudget(msgCell *cell.Cell, msg *tlb.Message
 	if msg.MsgType == tlb.MsgTypeInternal {
 		extra := msg.AsInternal().ExtraCurrencies
 		if extra != nil {
-			if err := transactionValidateTypedDictionary(extra.AsCell(), 32, &budget, func(value *cell.Slice) error {
-				// Generated VarUInteger 32 validation only checks its shape;
-				// canonicality and positivity are checked during SEND processing.
-				size, err := value.LoadUInt(5)
-				if err != nil {
-					return err
-				}
-				if err := value.SkipBits(uint(size) * 8); err != nil {
-					return err
-				}
-				return transactionRequireEmptySlice(value)
-			}); err != nil {
+			if err := transactionValidateTypedDictionary(extra.AsCell(), 32, &budget, transactionValidateExtraCurrencyValueShape); err != nil {
 				return err
 			}
 		}
@@ -449,6 +439,20 @@ func transactionValidateActionMessageBudget(msgCell *cell.Cell, msg *tlb.Message
 	return nil
 }
 
+// transactionValidateExtraCurrencyValueShape is the generated VarUInteger 32
+// validation of an extra-currency dictionary value. It only checks the shape;
+// canonicality and positivity are checked during SEND processing.
+func transactionValidateExtraCurrencyValueShape(value *cell.Slice) error {
+	size, err := value.LoadUInt(5)
+	if err != nil {
+		return err
+	}
+	if err := value.SkipBits(uint(size) * 8); err != nil {
+		return err
+	}
+	return transactionRequireEmptySlice(value)
+}
+
 // transactionValidateTypedDictionary performs one strong TL-B traversal,
 // stopping before entering a node beyond the caller's budget. Loading all
 // entries before checking the limit would expand shared subtrees unboundedly.
@@ -475,6 +479,12 @@ func transactionValidateTypedDictionary(root *cell.Cell, keyBits uint, budget *i
 			return err
 		}
 		if value.IsSpecial() {
+			// The reference loads a node before it looks at its kind, so a
+			// proof boundary is a virtualization error rather than a node of
+			// the wrong kind.
+			if transactionProofBoundary(value.RawCell()) {
+				return vmerr.Virtualization(1)
+			}
 			return errors.New("special typed dictionary node")
 		}
 
@@ -552,9 +562,14 @@ func transactionValidateTypedDictionary(root *cell.Cell, keyBits uint, budget *i
 }
 
 func transactionValidateStateInitCell(root *cell.Cell) error {
+	// The load must be traced. A StateInit that fails here is not read again,
+	// so nothing else would keep it in the proof of the transaction.
 	var stateInit cell.Slice
-	if err := root.BeginParseIntoWithoutTrace(&stateInit); err != nil {
+	if err := root.BeginParseInto(&stateInit); err != nil {
 		return err
+	}
+	if stateInit.IsSpecial() && transactionProofBoundary(stateInit.RawCell()) {
+		return vmerr.Virtualization(1)
 	}
 	if err := transactionValidateStateInit(&stateInit); err != nil {
 		return err

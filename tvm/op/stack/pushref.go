@@ -15,12 +15,13 @@ type OpPUSHREF struct {
 }
 
 func init() {
-	vm.List = append(vm.List, func() vm.OP { return PUSHREF(nil) })
+	prefix := helpers.SinglePrefixed(helpers.BytesPrefix(0x88))
+	vm.List = append(vm.List, func() vm.OP { return &OpPUSHREF{Prefixed: prefix} })
 }
 
 func PUSHREF(value *cell.Cell) *OpPUSHREF {
 	return &OpPUSHREF{
-		Prefixed: helpers.SinglePrefixed(helpers.UIntPrefix(0x88, 8)),
+		Prefixed: helpers.SinglePrefixed(helpers.BytesPrefix(0x88)),
 		value:    value,
 	}
 }

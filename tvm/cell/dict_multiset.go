@@ -3,7 +3,13 @@ package cell
 import (
 	"fmt"
 	"sort"
+	"sync"
 )
+
+// dictMultisetParallelMinKeys is the smallest batch share worth a goroutine in
+// Dictionary.Multiset: a fork runs its two sides at once only when each holds
+// that many keys, as AugmentedDictionary.Multiset does.
+const dictMultisetParallelMinKeys = 16
 
 // Multiset applies a whole batch of updates in one merged pass over the tree.
 // The batch is sorted by key and descended together with the existing nodes,
@@ -23,12 +29,25 @@ import (
 // side of a fork merges the surviving sibling in, even when a later insert of
 // the same batch puts a key straight back under it — which is why a proof
 // shipped by a batch producer cannot serve a sequential consumer.
-func (d *Dictionary) Multiset(updates []DictBulkKV) error {
+//
+// parallelism is optional and defaults to 1. A larger value bounds the number
+// of goroutines that rebuild disjoint subtrees at once; a fork splits them
+// between its sides by their keys. The result is the same tree whatever the
+// value. A traced dictionary is updated on one goroutine, so that its events
+// keep their order.
+func (d *Dictionary) Multiset(updates []DictBulkKV, parallelism ...int) error {
 	if d == nil {
 		return fmt.Errorf("dict is nil")
 	}
+	workers, err := augmentedBulkParallelism(parallelism)
+	if err != nil {
+		return err
+	}
 	if len(updates) == 0 {
 		return nil
+	}
+	if d.trace != nil || d.root != nil && d.root.Trace() != nil {
+		workers = 1
 	}
 
 	keyBytes := int(d.keySz+7) / 8
@@ -45,7 +64,7 @@ func (d *Dictionary) Multiset(updates []DictBulkKV) error {
 		}
 	}
 
-	root, err := d.multisetNode(d.tracedRoot(), updates, 0, 0)
+	root, err := d.multisetNode(d.tracedRoot(), updates, 0, 0, min(workers, len(updates)))
 	if err != nil {
 		return err
 	}
@@ -61,8 +80,9 @@ func (d *Dictionary) Multiset(updates []DictBulkKV) error {
 // label the caller has already consumed: branch resolves d.keySz-pos+skip
 // bits and the first skip of them are known to match the path walked so far.
 // A non-zero skip appears when the old node's label outlives the batch's
-// common prefix and the node is pushed down under a new fork.
-func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip uint) (*Cell, error) {
+// common prefix and the node is pushed down under a new fork. workers is how
+// many goroutines the subtree may use.
+func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip uint, workers int) (*Cell, error) {
 	remaining := d.keySz - pos
 	if branch == nil {
 		return d.multisetBuild(items, pos)
@@ -72,6 +92,54 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		return branch, nil
 	}
 
+	// The common internal node in a hash-keyed dictionary is hml_short$0
+	// with a zero-length label, followed by two refs. Its entire canonical
+	// shape can be checked without constructing a label or decoding any key.
+	if workers == 1 && remaining != 0 && skip == 0 && d.trace == nil && branch.meta == nil &&
+		branch.flags&(cellFlagSpecial|cellFlagLazy) == 0 && isEmptyLabelDictFork(branch, false) {
+		return d.multisetEmptyLabel(branch, items, pos)
+	}
+
+	return d.multisetLabeled(branch, items, pos, skip, workers)
+}
+
+func (d *Dictionary) multisetEmptyLabel(branch *Cell, items []DictBulkKV, pos uint) (*Cell, error) {
+	mid := 0
+	if keyBitAt(items[0].Key, pos) == 0 {
+		mid = len(items)
+		if mid > 1 && keyBitAt(items[mid-1].Key, pos) != 0 {
+			mid = splitBatchAt(items, pos)
+		}
+	}
+
+	left, right := branch.refs[0], branch.refs[1]
+	var err error
+	if mid != 0 {
+		left, err = d.multisetNode(left, items[:mid], pos+1, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if mid != len(items) {
+		right, err = d.multisetNode(right, items[mid:], pos+1, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if left == branch.refs[0] && right == branch.refs[1] {
+		return branch, nil
+	}
+	if left != nil && right != nil {
+		return storeEmptyFork(left, right)
+	}
+
+	empty := Slice{cell: branch}
+	return d.joinMultisetChildren(&empty, 0, left, right, d.keySz-pos)
+}
+
+func (d *Dictionary) multisetLabeled(branch *Cell, items []DictBulkKV, pos, skip uint, workers int) (*Cell, error) {
+	remaining := d.keySz - pos
 	node, err := d.parseMultisetNode(branch, remaining+skip, &branch)
 	if err != nil {
 		return nil, err
@@ -126,7 +194,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if keyBitAt(items[0].Key, pos+matched) == 0 {
 			left, right = newSide, oldSide
 		}
-		return d.storeFork(label.slice(0, matched), left, right, remaining)
+		return d.storeForkArena(nil, label.slice(0, matched), left, right, remaining)
 	}
 
 	// The batch's common prefix outlives the node's label: every key of the
@@ -141,7 +209,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if err != nil {
 			return nil, err
 		}
-		updated, err := d.multisetNode(target, items, pos+matched+1, 0)
+		updated, err := d.multisetNode(target, items, pos+matched+1, 0, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -169,7 +237,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if side != 0 {
 			own, fresh = fresh, own
 		}
-		moved, err := d.multisetNode(branch, own, pos+matched+1, skip+matched+1)
+		moved, err := d.multisetNode(branch, own, pos+matched+1, skip+matched+1, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -210,13 +278,35 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 	if err != nil {
 		return nil, err
 	}
-	left, err := d.multisetNode(leftRef, items[:mid], pos+matched+1, 0)
-	if err != nil {
-		return nil, err
-	}
-	right, err := d.multisetNode(rightRef, items[mid:], pos+matched+1, 0)
-	if err != nil {
-		return nil, err
+	var left, right *Cell
+	if workers > 1 && mid >= dictMultisetParallelMinKeys && len(items)-mid >= dictMultisetParallelMinKeys {
+		// The two sides share no node, and each gets its part of the workers
+		// by its keys. The left side reports its error first, as it does on
+		// one goroutine.
+		leftWorkers := max(1, min(workers*mid/len(items), workers-1))
+		var leftErr error
+		var wait sync.WaitGroup
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+
+			left, leftErr = d.multisetNode(leftRef, items[:mid], pos+matched+1, 0, leftWorkers)
+		}()
+		right, err = d.multisetNode(rightRef, items[mid:], pos+matched+1, 0, workers-leftWorkers)
+		wait.Wait()
+		if leftErr != nil {
+			return nil, leftErr
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if left, err = d.multisetNode(leftRef, items[:mid], pos+matched+1, 0, workers); err != nil {
+			return nil, err
+		}
+		if right, err = d.multisetNode(rightRef, items[mid:], pos+matched+1, 0, workers); err != nil {
+			return nil, err
+		}
 	}
 	if left == leftRef && right == rightRef {
 		if reuse, err := d.canReuseMultisetNode(&node, branch, remaining, skip); err != nil || reuse {
@@ -257,7 +347,7 @@ func multisetValueUnchanged(stored *Slice, value *Builder) bool {
 // surviving child pulled up under a merged edge label when one is gone.
 func (d *Dictionary) joinMultisetChildren(label *Slice, labelLen uint, left, right *Cell, remaining uint) (*Cell, error) {
 	if left != nil && right != nil {
-		return d.storeFork(label.slice(0, labelLen), left, right, remaining)
+		return d.storeForkArena(nil, label.slice(0, labelLen), left, right, remaining)
 	}
 	if left == nil && right == nil {
 		return nil, nil

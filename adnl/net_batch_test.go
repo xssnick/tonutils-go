@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -134,6 +136,124 @@ func TestSyncConnBatchesAvailablePackets(t *testing.T) {
 					}
 				}
 			}
+		})
+	}
+}
+
+func TestSyncConnBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn := newBatchTestPacketConn()
+		sizes := make(chan int, udpBatchSize)
+		var sent, received byte
+		batch := &batchTestConn{write: func(packets []syncPacket) (int, error) {
+			sizes <- len(packets)
+			for _, p := range packets {
+				if p.buf[0] != received {
+					t.Errorf("received packet %d, want %d", p.buf[0], received)
+				}
+				received++
+			}
+			return len(packets), nil
+		}}
+		s := newBatchTestSyncConn(conn, batch, 1)
+		go s.writer()
+		defer s.Close()
+
+		send := func(more bool) {
+			if _, err := s.enqueue(syncPacket{addr: conn.LocalAddr(), buf: []byte{sent}, more: more}); err != nil {
+				t.Fatal(err)
+			}
+			sent++
+			synctest.Wait()
+		}
+		check := func(want int) {
+			t.Helper()
+			synctest.Wait()
+			var got int
+			select {
+			case got = <-sizes:
+			default:
+			}
+			if got != want || len(sizes) != 0 {
+				t.Fatalf("batch size %d followed by %d more batches, want %d", got, len(sizes), want)
+			}
+		}
+
+		start := time.Now()
+		send(false)
+		check(1)
+		send(true)
+		send(true)
+		check(0)
+		send(false)
+		check(3)
+		for range udpBatchTarget {
+			send(true)
+		}
+		check(udpBatchTarget)
+		if time.Since(start) != 0 {
+			t.Fatal("writer waited for a deadline on a completed burst")
+		}
+
+		// An interrupted burst must expire from the first gap. A new
+		// packet cannot keep extending the wait for the previous one.
+		send(true)
+		time.Sleep(udpBatchWait / 2)
+		send(true)
+		check(0)
+		time.Sleep(udpBatchWait / 2)
+		check(2)
+
+		send(true)
+		check(0)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		check(0)
+		if time.Since(start) != udpBatchWait {
+			t.Fatal("close waited for a burst timer")
+		}
+	})
+}
+
+// Yield between packets to model a writer that frequently drains the queue
+// while the producer is still working. Count datagrams, not GSO segments.
+func BenchmarkSyncConnBurst(b *testing.B) {
+	for _, mode := range []string{"immediate", "hint"} {
+		b.Run(mode, func(b *testing.B) {
+			conn := newBatchTestPacketConn()
+			var calls, singles int
+			done := make(chan struct{})
+			batch := &batchTestConn{write: func(packets []syncPacket) (int, error) {
+				n := len(packets)
+				if packets[n-1].buf == nil {
+					defer close(done)
+					n--
+				}
+				if n > 0 {
+					calls++
+					if n == 1 {
+						singles++
+					}
+				}
+				return len(packets), nil
+			}}
+			s := newBatchTestSyncConn(conn, batch, 64)
+			go s.writer()
+			defer s.Close()
+			p := syncPacket{addr: conn.LocalAddr(), buf: make([]byte, 968)}
+			b.ReportAllocs()
+			for b.Loop() {
+				for i := range udpBatchSize {
+					p.more = mode == "hint" && i+1 < udpBatchSize
+					_, _ = s.enqueue(p)
+					runtime.Gosched()
+				}
+			}
+			_, _ = s.enqueue(syncPacket{})
+			<-done
+			b.ReportMetric(float64(b.N*udpBatchSize)/float64(calls), "packets/write")
+			b.ReportMetric(100*float64(singles)/float64(calls), "%single")
 		})
 	}
 }
@@ -301,12 +421,13 @@ func TestReadUDPPacketsBatchOwnership(t *testing.T) {
 		return 1, net.ErrClosed
 	}}
 
-	readUDPPackets(context.Background(), nil, batch, &pool, func(p *UDPPacket) bool {
+	readUDPPackets(context.Background(), nil, batch, &pool, func(pkts []*UDPPacket) int {
+		p := pkts[0]
 		if p.data[0] == 3 {
-			return false
+			return 0
 		}
 		published = append(published, p)
-		return true
+		return 1
 	})
 	if len(published) != 2 || published[0].data[0] != 1 || published[1].data[0] != 4 {
 		t.Fatalf("received packets were overwritten or lost: %v", published)

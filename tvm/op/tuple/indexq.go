@@ -34,7 +34,7 @@ func execIndexQuiet(state *vm.State, idx int) error {
 	if tup == nil || idx >= tup.Len() || idx < 0 {
 		return state.Stack.PushAny(nil)
 	}
-	val, err := tup.Index(idx)
+	val, err := tup.RawIndex(idx)
 	if err != nil {
 		return err
 	}

@@ -2,6 +2,7 @@ package tvm
 
 import (
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tlb"
@@ -130,5 +131,87 @@ func TestPrepareBlockchainConfigLoadsLazyWorkchains(t *testing.T) {
 	}
 	if !descr.AcceptMessages() || !descr.ValidAddressLength(256) {
 		t.Fatalf("unexpected basechain descriptor: %+v", descr)
+	}
+}
+
+func TestPreparedConfigStoragePricesPreserveC7Cursor(t *testing.T) {
+	dict := cell.NewDict(32)
+	for _, since := range []uint32{1 << 31, 1} {
+		price, err := tlb.ToCell(&tlb.ConfigStoragePrices{ValidSince: since, CellPrice: uint64(since)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = dict.SetIntKey(big.NewInt(int64(since)), price); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	root := buildTransactionConfigRoot(t, map[uint32]*cell.Cell{tlb.ConfigParamStoragePrices: dict.AsCell()})
+	var cfg PreparedBlockchainConfig
+	if err := cfg.prepareStoragePrices(tlb.BlockchainConfig{Root: lazyReparse(t, root)}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct{ now, since uint32 }{{1, 1}, {0, 1 << 31}, {1 << 31, 1 << 31}, {2, 1}} {
+		s := cfg.currentStoragePricesSlice(tc.now)
+		if s == nil {
+			t.Fatalf("no c7 storage prices at %d", tc.now)
+		}
+		var got tlb.ConfigStoragePrices
+		if err := tlb.LoadFromCell(&got, s); err != nil || got.ValidSince != tc.since || got.CellPrice != uint64(tc.since) || s.BitsLeft() != 0 {
+			t.Fatalf("at %d: price=%+v, want since=%d, err=%v", tc.now, got, tc.since, err)
+		}
+	}
+}
+
+func TestPreparedConfigWorkchainWalkErrors(t *testing.T) {
+	workchains := buildTransactionResult39WorkchainsConfig(t).MustBeginParse().MustLoadDict(32)
+	entry, err := workchains.LoadValueByUintKey(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	descriptor := entry.MustToCell()
+	bad := cell.BeginCell().EndCell()
+	prepare := func(dict *cell.Dictionary, strict bool) (*PreparedBlockchainConfig, error) {
+		t.Helper()
+		root := buildTransactionConfigRoot(t, map[uint32]*cell.Cell{
+			tlb.ConfigParamWorkchains: cell.BeginCell().MustStoreDict(dict).EndCell(),
+		})
+		var cfg PreparedBlockchainConfig
+		err := cfg.prepareWorkchains(tlb.BlockchainConfig{Root: lazyReparse(t, root)}, strict)
+		return &cfg, err
+	}
+
+	// A malformed descriptor is skipped individually in lenient mode.
+	dict := cell.NewDict(32)
+	if err = dict.SetIntKey(big.NewInt(0), bad); err != nil {
+		t.Fatal(err)
+	}
+	if err = dict.SetIntKey(big.NewInt(-1), descriptor); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = prepare(dict, true); err == nil || !strings.Contains(err.Error(), "workchain 0 descriptor") {
+		t.Fatalf("strict descriptor error: %v", err)
+	}
+	cfg, err := prepare(dict, false)
+	if err != nil || !cfg.hasWorkchains || len(cfg.workchains) != 1 || cfg.workchains[-1] == nil {
+		t.Fatalf("lenient workchains=%v, err=%v", cfg.workchains, err)
+	}
+
+	// A malformed right branch invalidates the whole walk, including an
+	// already decoded left entry. It also outranks an earlier entry error.
+	for _, first := range []*cell.Cell{descriptor, bad} {
+		left := cell.NewDict(31)
+		if err = left.SetIntKey(big.NewInt(0), first); err != nil {
+			t.Fatal(err)
+		}
+		root := cell.BeginCell().MustStoreUInt(0, 2).MustStoreRef(left.AsCell()).MustStoreRef(bad).EndCell()
+		if _, err = prepare(root.AsDict(32), true); err == nil || !strings.Contains(err.Error(), "workchains config dict") {
+			t.Fatalf("strict walk error: %v", err)
+		}
+		cfg, err = prepare(root.AsDict(32), false)
+		if err != nil || !cfg.hasWorkchains || len(cfg.workchains) != 0 {
+			t.Fatalf("partial workchains=%v, err=%v", cfg.workchains, err)
+		}
 	}
 }

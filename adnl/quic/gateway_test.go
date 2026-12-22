@@ -3,6 +3,7 @@ package quic
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"net"
 	"sync"
@@ -674,5 +675,50 @@ func TestGatewayDialDefaultResolvedSkipsResolverForLiveOutbound(t *testing.T) {
 	}
 	if got := resolverCalls.Load(); got != 0 {
 		t.Fatalf("resolver calls = %d, want 0", got)
+	}
+}
+
+func TestGatewayDialsByPeerIDAndLearnsKey(t *testing.T) {
+	server, err := NewGateway(mustKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.SetConnectionHandler(func(*Peer) error { return nil })
+	addr := startGateway(t, server)
+
+	client, err := NewGateway(mustKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var handlerKey ed25519.PublicKey
+	client.SetConnectionHandler(func(peer *Peer) error {
+		handlerKey = peer.PeerKey()
+		return nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resolve := func(context.Context) (string, error) { return addr, nil }
+
+	peer, err := client.DialDefaultResolvedPeerID(ctx, server.ID(), resolve)
+	if err != nil {
+		t.Fatalf("dial by id: %v", err)
+	}
+	if !peer.PeerKey().Equal(server.PublicKey()) || !handlerKey.Equal(server.PublicKey()) {
+		t.Fatal("peer dialed by id does not report the authenticated key")
+	}
+	same, err := client.DialDefault(ctx, server.PublicKey(), addr)
+	if err != nil || same != peer {
+		t.Fatalf("dial by key opened another path: %v", err)
+	}
+
+	otherID, err := idFromPublicKey(client.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.DialDefaultResolvedPeerID(ctx, otherID.bytes(), resolve); !errors.Is(err, ErrHandshakeFailed) {
+		t.Fatalf("dial of an endpoint owned by another id = %v, want %v", err, ErrHandshakeFailed)
 	}
 }

@@ -71,6 +71,7 @@ type Gateway struct {
 	identities *identityRegistry
 	admission  *streamAdmission
 	receive    *receiveAdmission
+	allowedIPs atomic.Pointer[ipv4Allowlist]
 
 	mu              sync.RWMutex
 	peers           map[pathKey]*Peer
@@ -238,7 +239,7 @@ func (g *Gateway) Serve(pc net.PacketConn) error {
 	g.signalStarted()
 	g.mu.Unlock()
 
-	err := srv.Serve(pc)
+	err := srv.Serve(g.filterPacketConn(pc))
 	closeErr := srv.Close()
 	if err == nil {
 		err = closeErr
@@ -409,7 +410,15 @@ func (g *Gateway) dialResolved(
 		return nil, g.abandonDial(p, created, err)
 	}
 
-	client, err := g.dialIdentity(ctx, addr, identity, peerKey)
+	if allowed := g.allowedIPs.Load(); allowed != nil {
+		endpoint, err := parseDialEndpoint(addr)
+		if err != nil || !allowed.permits(endpoint) {
+			p.dialMu.Unlock()
+			return nil, g.abandonDial(p, created, ErrIPNotAllowed)
+		}
+	}
+
+	client, err := g.dialIdentity(ctx, addr, identity, peerID)
 	if err != nil {
 		g.recordDialFailure(p, generation, err)
 		p.dialMu.Unlock()
@@ -441,7 +450,7 @@ func (g *Gateway) dialResolved(
 	return p, nil
 }
 
-func (g *Gateway) dialIdentity(ctx context.Context, addr string, local Identity, peer ed25519.PublicKey) (*Client, error) {
+func (g *Gateway) dialIdentity(ctx context.Context, addr string, local Identity, peer adnlID) (*Client, error) {
 	for {
 		g.mu.Lock()
 		switch g.mode {
@@ -452,7 +461,7 @@ func (g *Gateway) dialIdentity(ctx context.Context, addr string, local Identity,
 			g.signalStarted()
 			g.mu.Unlock()
 
-			transport, err := newClientTransport(g.limits)
+			transport, err := g.newClientTransport()
 
 			g.mu.Lock()
 			if g.mode == gatewayClientStarting {
@@ -545,6 +554,20 @@ func (g *Gateway) DialDefaultResolvedID(
 		return nil, fmt.Errorf("quic: invalid Ed25519 public key size %d", len(peerKey))
 	}
 	return g.dialResolved(ctx, g.identities.defaultIdentity(), adnlID(peerID), peerKey, resolve)
+}
+
+// DialDefaultResolvedPeerID is DialDefaultResolved for callers that know only
+// the peer's 32-byte ADNL short id. The handshake accepts no key but the one
+// the id is derived from; the returned peer reports it through PeerKey.
+func (g *Gateway) DialDefaultResolvedPeerID(
+	ctx context.Context,
+	peerID []byte,
+	resolve AddressResolver,
+) (*Peer, error) {
+	if len(peerID) != len(adnlID{}) {
+		return nil, fmt.Errorf("quic: invalid ADNL id size %d", len(peerID))
+	}
+	return g.dialResolved(ctx, g.identities.defaultIdentity(), adnlID(peerID), nil, resolve)
 }
 
 // Peer returns the currently known peer for a path, if any.
@@ -803,6 +826,9 @@ func (g *Gateway) registerInbound(ctx context.Context, local, peer adnlID, peerK
 
 	old, client, err := p.attachInboundConn(conn, peerKey, peer, g.limits.MaxObjectSize, receive)
 	if err != nil {
+		if created {
+			p.closeWithError(err)
+		}
 		return nil, err
 	}
 	g.recordHandshake(p)
@@ -861,6 +887,8 @@ const (
 type Peer struct {
 	gateway *Gateway
 	key     pathKey
+	// Guarded by mu. A path dialed by id alone learns the key from its first
+	// connection, before the path is handed to anyone.
 	peerKey ed25519.PublicKey
 
 	// Guarded by gateway.mu so an overlapping inbound success clears stale dial failures.
@@ -914,6 +942,9 @@ func (p *Peer) PeerID() []byte {
 
 // PeerKey returns a copy of the remote Ed25519 public key for this path.
 func (p *Peer) PeerKey() ed25519.PublicKey {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
 	return append(ed25519.PublicKey(nil), p.peerKey...)
 }
 
@@ -1169,7 +1200,7 @@ func (p *Peer) setOutbound(client *Client) (old *Client, changed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if p.closed.Load() {
+	if p.closed.Load() || !p.gateway.allowedIPs.Load().permits(client.conn.RemoteAddr()) {
 		return nil, false
 	}
 	if p.outbound != nil && p.outbound.conn == client.conn {
@@ -1177,6 +1208,7 @@ func (p *Peer) setOutbound(client *Client) (old *Client, changed bool) {
 	}
 	old = p.outbound
 	p.outbound = client
+	p.peerKey = client.peerKey
 	p.remoteAddr = client.conn.RemoteAddr().String()
 	return old, true
 }
@@ -1188,12 +1220,16 @@ func (p *Peer) attachInboundConn(conn *quicgo.Conn, peerKey ed25519.PublicKey, p
 	if p.closed.Load() {
 		return nil, nil, ErrPeerClosed
 	}
+	if !p.gateway.allowedIPs.Load().permits(conn.RemoteAddr()) {
+		return nil, nil, ErrIPNotAllowed
+	}
 	if p.inbound != nil && p.inbound.conn == conn {
 		return nil, nil, errors.New("quic: inbound connection is already attached")
 	}
 	client = &Client{conn: conn, peerKey: peerKey, peer: peer, maxObjectSize: maxObjectSize, receive: receive, messageUniStreams: p.gateway.limits.MessageUniStreams}
 	old = p.inbound
 	p.inbound = client
+	p.peerKey = client.peerKey
 	if p.remoteAddr == "" {
 		p.remoteAddr = conn.RemoteAddr().String()
 	}

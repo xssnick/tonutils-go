@@ -18,7 +18,7 @@ func LAST() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
-			val, err := tup.Index(tup.Len() - 1)
+			val, err := tup.RawIndex(tup.Len() - 1)
 			if err != nil {
 				return err
 			}

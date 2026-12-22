@@ -30,7 +30,7 @@ const (
 )
 
 // ActiveStats contains current request and transfer counts.
-// InboundStreams includes completed streams retained for duplicate completion handling.
+// InboundStreams excludes completed transfer IDs retained for duplicate replies.
 type ActiveStats struct {
 	Requests          int
 	OutboundTransfers int

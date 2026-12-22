@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"strings"
 	"testing"
@@ -320,6 +321,8 @@ func BenchmarkCombineMerkleProofSharedDiamond(b *testing.B) {
 }
 
 func TestMerkleProofCombineTablesCollisionsAndGrowth(t *testing.T) {
+	useIdentityTableSeed(t)
+
 	const entries = 96
 
 	var cells [entries]Cell
@@ -351,5 +354,137 @@ func TestMerkleProofCombineTablesCollisionsAndGrowth(t *testing.T) {
 		if stateTable.wasVisited(hash, (i+1)&3) {
 			t.Fatalf("state table matched wrong depth for entry %d", i)
 		}
+	}
+}
+
+// getOrInsert finds a key and its free slot with one probe. The slot belongs
+// to the bucket array that was probed: once an insert makes the table grow,
+// out of the inline array or again on the heap, the position has to be taken
+// from the new array, or the entry lands where no lookup looks for it.
+func TestMerkleProofCombineGetOrInsertAcrossGrowth(t *testing.T) {
+	// The identity seed reads the four leading bytes of the hash, so the
+	// layouts below are exact.
+	useIdentityTableSeed(t)
+
+	const entries = 200
+
+	for name, hashOf := range map[string]func(i int) Hash{
+		// Every key probes from one home slot.
+		"colliding": func(i int) Hash {
+			var hash Hash
+			hash[4] = byte(i + 1)
+
+			return hash
+		},
+		// The keys are spread over the whole fingerprint, so the bit a doubled
+		// table adds to the position differs from key to key.
+		"spread": func(i int) Hash {
+			var hash Hash
+			binary.LittleEndian.PutUint32(hash[:4], uint32(i+1)*0x9e3779b1)
+			hash[4] = byte(i + 1)
+
+			return hash
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var cells [entries]Cell
+			var cellTable merkleProofCombineCellTable
+			var stateTable merkleProofCombineStateTable
+			for i := range entries {
+				hash := hashOf(i)
+
+				info := cellTable.getOrInsert(hash)
+				if info.cell != nil {
+					t.Fatalf("cell table handed entry %d a used bucket", i)
+				}
+				info.cell = &cells[i]
+				if again := cellTable.getOrInsert(hash); again != info {
+					t.Fatalf("cell table inserted entry %d twice", i)
+				}
+
+				bucket := stateTable.getOrInsert(hash, i&3)
+				if bucket.ready != nil || bucket.visited {
+					t.Fatalf("state table handed entry %d a used bucket", i)
+				}
+				bucket.ready = &cells[i]
+				if again := stateTable.getOrInsert(hash, i&3); again != bucket {
+					t.Fatalf("state table inserted entry %d twice", i)
+				}
+
+				if cellTable.count != i+1 || stateTable.count != i+1 {
+					t.Fatalf("tables count %d and %d entries after %d keys", cellTable.count, stateTable.count, i+1)
+				}
+
+				for j := 0; j <= i; j += 1 + i/16 {
+					if got := cellTable.getOrInsert(hashOf(j)); got.cell != &cells[j] {
+						t.Fatalf("cell table lost entry %d after %d inserts", j, i+1)
+					}
+					if got := stateTable.getOrInsert(hashOf(j), j&3); got.ready != &cells[j] {
+						t.Fatalf("state table lost entry %d after %d inserts", j, i+1)
+					}
+				}
+			}
+
+			if cellTable.buckets == nil || stateTable.buckets == nil {
+				t.Fatal("the tables never left their inline buckets")
+			}
+			if cellTable.count != entries || stateTable.count != entries {
+				t.Fatalf("lookups of present keys inserted: %d and %d entries, want %d", cellTable.count, stateTable.count, entries)
+			}
+
+			used := 0
+			for i := range cellTable.buckets {
+				if cellTable.buckets[i].used {
+					used++
+				}
+			}
+			if used != entries {
+				t.Fatalf("%d cell buckets are used by %d entries", used, entries)
+			}
+
+			used = 0
+			for i := range stateTable.buckets {
+				if stateTable.buckets[i].used {
+					used++
+				}
+			}
+			if used != entries {
+				t.Fatalf("%d state buckets are used by %d entries", used, entries)
+			}
+		})
+	}
+}
+
+// A peer picks the hashes stored in pruned branches. Keys that agree in the
+// leading word must still spread over the table instead of forming one run.
+func TestMerkleProofCombineTablesSpreadChosenHashes(t *testing.T) {
+	const entries = 4096
+
+	var cellTable merkleProofCombineCellTable
+	var stateTable merkleProofCombineStateTable
+	for i := range entries {
+		var hash Hash
+		binary.LittleEndian.PutUint32(hash[28:], uint32(i))
+		cellTable.getOrInsert(hash)
+		stateTable.getOrInsert(hash, 0)
+	}
+
+	longest := func(size int, used func(int) bool) (longest int) {
+		run := 0
+		for i := range size {
+			if !used(i) {
+				run = 0
+				continue
+			}
+			run++
+			longest = max(longest, run)
+		}
+		return longest
+	}
+	if run := longest(len(cellTable.buckets), func(i int) bool { return cellTable.buckets[i].used }); run > entries/4 {
+		t.Fatalf("cell table keeps %d entries in one run", run)
+	}
+	if run := longest(len(stateTable.buckets), func(i int) bool { return stateTable.buckets[i].used }); run > entries/4 {
+		t.Fatalf("state table keeps %d entries in one run", run)
 	}
 }

@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"os"
 	"runtime"
@@ -20,9 +21,10 @@ const (
 )
 
 var (
-	benchmarkBOCSink   []byte
-	benchmarkCellSink  *Cell
-	benchmarkRootsSink []*Cell
+	benchmarkBOCSink      []byte
+	benchmarkFileHashSink [sha256.Size]byte
+	benchmarkCellSink     *Cell
+	benchmarkRootsSink    []*Cell
 )
 
 func BenchmarkBOCReferenceFixture(b *testing.B) {
@@ -239,7 +241,11 @@ func BenchmarkBOCReferenceFixture(b *testing.B) {
 		b.ResetTimer()
 
 		for i := 0; i < b.N; i++ {
-			benchmarkBOCSink = ComputeFileHash(root)
+			fileHash, err := ComputeFileHash(root)
+			if err != nil {
+				b.Fatalf("failed to compute file hash: %v", err)
+			}
+			benchmarkFileHashSink = fileHash
 		}
 	})
 

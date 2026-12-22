@@ -114,12 +114,9 @@ type ctrScratch struct {
 
 var ctrScratchPool = sync.Pool{New: func() any { return new(ctrScratch) }}
 
-// XORSharedStream applies the ADNL packet stream cipher to src and writes the
-// result to dst (they may be the same slice). It replaces
-// BuildSharedCipher(...).XORKeyStream(...) on the per-packet path: the returned
-// cipher.Stream forced the expanded AES block, the CTR state and the derived
-// key material onto the heap for the lifetime of a single call.
-func XORSharedStream(dst, src, key, checksum []byte) error {
+// The portable path uses crypto/aes and crypto/cipher. Keep it available
+// for non-AES-NI CPUs, instrumented builds, FIPS mode and larger messages.
+func xorSharedStreamGeneric(dst, src, key, checksum []byte) error {
 	s := ctrScratchPool.Get().(*ctrScratch)
 	defer ctrScratchPool.Put(s)
 

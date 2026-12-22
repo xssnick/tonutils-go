@@ -32,7 +32,7 @@ func pushPowConst(name string, prefix byte, nanAtMax bool, fn func(int) *big.Int
 			if nanAtMax && uint8(args) == 0xff {
 				return state.Stack.PushAny(vm.NaN{})
 			}
-			return state.Stack.PushInt(fn(bytePlusOneValue(args)))
+			return state.Stack.PushOwnedInt(fn(bytePlusOneValue(args)))
 		},
 	})
 }

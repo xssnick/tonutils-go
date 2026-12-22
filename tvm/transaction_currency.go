@@ -9,6 +9,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	"github.com/xssnick/tonutils-go/tvm/vm"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 func transactionCoinsNano(coins *tlb.Coins) *big.Int {
@@ -98,6 +99,13 @@ func transactionLoadedCell(root *cell.Cell) (*cell.Cell, error) {
 
 type transactionUsageCollector struct {
 	seen map[cell.Hash]struct{}
+	// deferBoundary counts a proof boundary as the leaf it is stored as
+	// instead of failing on it. Only the unlimited size walk of a send action
+	// below global version 18 sets it: the reference cuts that walk at a cell
+	// limit, so the boundary may be one it never loads, and the early walk of
+	// the same action has already recorded it for
+	// transactionSendBoundaryCheck to settle.
+	deferBoundary bool
 }
 
 func newTransactionUsageCollector() *transactionUsageCollector {
@@ -124,6 +132,11 @@ func (c *transactionUsageCollector) addCell(root *cell.Cell, skipRoot bool) (tra
 			return transactionUsage{}, nil
 		}
 		c.seen[key] = struct{}{}
+		// Only a cell reached through a reference is loaded by the reference
+		// walk, and it is loaded once, on the visit that counts it.
+		if loaded.IsSpecial() && !c.deferBoundary && transactionProofBoundary(loaded) {
+			return transactionUsage{}, vmerr.Virtualization(1)
+		}
 		res = transactionUsage{
 			cells: 1,
 			bits:  uint64(loaded.BitsSize()),

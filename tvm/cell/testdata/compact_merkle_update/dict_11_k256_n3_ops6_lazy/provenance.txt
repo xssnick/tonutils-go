@@ -1,0 +1,2 @@
+# to_cell_hash from_path loaded pruned first_to_path merkle_depth (first-visit DFS order of the right builder)
+e9eb0b5566d8cf8ff9f27f920eb4a6bc58796210d6dc5c4f4381fda6ef715506 2 0 1 2 0

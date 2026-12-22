@@ -15,7 +15,8 @@ type OpSDBEGINSCONST struct {
 }
 
 func init() {
-	vm.List = append(vm.List, func() vm.OP { return SDBEGINSCONST(cell.BeginCell().ToSlice(), false) })
+	empty := cell.BeginCell().ToSlice()
+	vm.List = append(vm.List, func() vm.OP { return &OpSDBEGINSCONST{value: empty} })
 }
 
 func SDBEGINSCONST(value *cell.Slice, quiet bool) *OpSDBEGINSCONST {

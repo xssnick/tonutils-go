@@ -42,8 +42,11 @@ func execSetIndex(state *vm.State, idx int) error {
 	if idx >= tup.Len() || idx < 0 {
 		return vmerr.Error(vmerr.CodeRangeCheck, "tuple index out of range")
 	}
-	if err := (&tup).Set(idx, val); err != nil {
+	if err = state.ConsumeTupleGasLen(tup.Len()); err != nil {
 		return err
 	}
-	return state.PushTupleCharged(tup)
+	if err = tup.Set(idx, val); err != nil {
+		return err
+	}
+	return state.Stack.PushTuple(tup)
 }

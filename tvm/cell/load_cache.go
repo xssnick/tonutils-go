@@ -19,7 +19,7 @@ func (c *cellLoadCache) lookup(hash Hash) *Cell {
 	if c.spill != nil {
 		return c.spill[hash]
 	}
-	pos := int(usageCellFingerprint(hash)) & (cellLoadCacheSlots - 1)
+	pos := int(TableFingerprint(hash)) & (cellLoadCacheSlots - 1)
 	for {
 		entry := c.inline[pos]
 		if entry == nil {
@@ -48,7 +48,7 @@ func (c *cellLoadCache) store(hash Hash, value *Cell) {
 		c.spill[hash] = value
 		return
 	}
-	pos := int(usageCellFingerprint(hash)) & (cellLoadCacheSlots - 1)
+	pos := int(TableFingerprint(hash)) & (cellLoadCacheSlots - 1)
 	for c.inline[pos] != nil {
 		pos = (pos + 1) & (cellLoadCacheSlots - 1)
 	}

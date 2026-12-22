@@ -1,6 +1,10 @@
 package cell
 
-import "fmt"
+import (
+	"fmt"
+	"sync"
+	"sync/atomic"
+)
 
 // CreateMerkleUpdate builds the state update from the recorded source tree to the
 // destination root the caller assembled.
@@ -84,16 +88,67 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 	memoHint int,
 	parallelism int,
 ) (*Cell, *Cell, *Cell, int, error) {
+	dest, err := rs.buildMerkleUpdateDestination(to, wantApplied, false, memoHint, parallelism)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	updateFrom, err := rs.buildMerkleUpdateSource(dest)
+	if err != nil {
+		return nil, nil, nil, 0, err
+	}
+	return updateFrom, dest.updateTo, dest.applied, dest.state.memoSize(), nil
+}
+
+// merkleUpdateDestination is the half of an update build both formats share:
+// the source graph, and the destination proof body pruned onto it.
+type merkleUpdateDestination struct {
+	graph       *sourceGraph
+	state       *merkleProofPruneBuildState
+	arena       *proofCellArena
+	updateTo    *Cell
+	applied     *Cell
+	parallelism int
+	// nestedMerkle says the destination walk went below a Merkle cell of the
+	// new state. Only the compact build records it.
+	nestedMerkle atomic.Bool
+	// deferred holds the hashes of source cells the compact destination walk
+	// pruned below three nested Merkle cells, where no boundary exists. Empty
+	// for any state that does not nest Merkle cells that deep.
+	deferredMu sync.Mutex
+	deferred   map[Hash]struct{}
+}
+
+// deferDeepBoundary records a source cell left unopened in the compact proof
+// body in place of a boundary of level four.
+func (d *merkleUpdateDestination) deferDeepBoundary(hash Hash) {
+	d.deferredMu.Lock()
+	if d.deferred == nil {
+		d.deferred = map[Hash]struct{}{}
+	}
+	d.deferred[hash] = struct{}{}
+	d.deferredMu.Unlock()
+}
+
+// buildMerkleUpdateDestination walks the source once and builds the
+// destination proof body. compact selects the leaf rule of the compact format.
+func (rs *ReadSet) buildMerkleUpdateDestination(
+	to *Cell,
+	wantApplied bool,
+	compact bool,
+	memoHint int,
+	parallelism int,
+) (*merkleUpdateDestination, error) {
 	if rs == nil || rs.source == nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to build merkle update: no source tree")
+		return nil, fmt.Errorf("failed to build merkle update: no source tree")
 	}
 	if to == nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to build merkle update: destination is nil")
+		return nil, fmt.Errorf("failed to build merkle update: destination is nil")
 	}
 	from := rs.source
 	if from.Level() != 0 || to.Level() != 0 {
-		return nil, nil, nil, 0, fmt.Errorf("roots have non-zero level")
+		return nil, fmt.Errorf("roots have non-zero level")
 	}
+	dest := &merkleUpdateDestination{}
 
 	// Building an update must not widen the record: a cell recorded during this
 	// call would grow the proof taken afterwards past the size the block was
@@ -117,10 +172,13 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 	// onto — the same walk that later says which cells the source proof carries.
 	graph, graphErr := rs.buildSourceGraph(parallelism)
 	if graphErr != nil {
-		return nil, nil, nil, 0, graphErr
+		return nil, graphErr
 	}
 
-	prune := func(_ *Cell, _ int, hash Hash) (*Cell, bool, error) {
+	prune := func(_ *Cell, merkleDepth int, hash Hash) (*Cell, bool, error) {
+		if compact && merkleDepth != 0 && !dest.nestedMerkle.Load() {
+			dest.nestedMerkle.Store(true)
+		}
 		source, idx, known := graph.held(hash)
 		if !known {
 			return nil, false, nil
@@ -162,7 +220,13 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 		// blocks are valid and each validates under either parent shape, so
 		// anything that recollates and compares hashes must fix the parent shape
 		// first.
-		if !source.IsLazy() && source.refsCount() == 0 {
+		//
+		// The compact format narrows the exception the way its reference
+		// builder does (CompactMerkleUpdate.cpp:261-266): a loaded childless
+		// cell stays whole only when a boundary would not be smaller, that is
+		// with at most 280 data bits, or when it has a level of its own.
+		if !source.IsLazy() && source.refsCount() == 0 &&
+			(!compact || source.bitsSz <= compactMerkleUpdateLeafBits || source.Level() > 0) {
 			return nil, false, nil
 		}
 		appliedSource := graph.markBoundary(idx, wantApplied)
@@ -175,11 +239,24 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 	// Both proofs end up inside the same update, so they are built from one arena
 	// and released together with it.
 	arena := &proofCellArena{}
-	buildState := merkleProofPruneBuildState{
+	buildState := &merkleProofPruneBuildState{
 		shouldPrune:   prune,
 		wantApplied:   wantApplied,
 		resolveLoaded: rs.recordedCell,
 		arena:         arena,
+		// The classic callback never declines a resident leaf, so the flag is
+		// inert there. The compact one does, for a leaf of more than 280 bits,
+		// and that leaf must become a boundary rather than be kept whole.
+		pruneUnloadedLeaves: compact,
+	}
+	if compact {
+		// The reference compact builder memoises by hash alone, so it does not
+		// descend a cell it meets again at another Merkle depth and never
+		// reaches what lies below it there. This walk memoises by hash and
+		// depth and does descend; a boundary it cannot cut down there must not
+		// fail a build the reference completes. The relink pass, which applies
+		// the reference rule, fails the build if such a position survives it.
+		buildState.deferDeepBoundary = dest.deferDeepBoundary
 	}
 	// The caller's estimate when there is one; the record's size otherwise, which
 	// is the ceiling this walk used to be sized at unconditionally — it cannot
@@ -212,13 +289,26 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 	// over four block shapes they were 0.36-0.40 of it while the record was three
 	// times the size of either. Half the memo covers the measured spread with room
 	// left and is never reached, so the map is never rehashed.
-	if buildState.parallel == nil {
+	//
+	// The compact format has no source proof to hand them to.
+	if buildState.parallel == nil && !compact {
 		buildState.prunedShared = make(map[proofBodyKey]*Cell, memoSize/2+1)
 	}
 	updateTo, applied, err := buildState.build(to, to.Level())
 	if err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to build merkle update destination proof: %w", err)
+		return nil, fmt.Errorf("failed to build merkle update destination proof: %w", err)
 	}
+
+	dest.graph, dest.state, dest.arena = graph, buildState, arena
+	dest.updateTo, dest.applied, dest.parallelism = updateTo, applied, parallelism
+	return dest, nil
+}
+
+// buildMerkleUpdateSource builds the source proof body of a classic update
+// over the boundaries the destination walk marked.
+func (rs *ReadSet) buildMerkleUpdateSource(dest *merkleUpdateDestination) (*Cell, error) {
+	graph, buildState, arena, parallelism := dest.graph, dest.state, dest.arena, dest.parallelism
+	from := rs.source
 
 	kept := graph.boundaryAncestors()
 	sourceState := &proofBodyBuildState{
@@ -278,7 +368,7 @@ func (rs *ReadSet) createMerkleUpdateRaw(
 	}
 	updateFrom, err := buildRecordedProofBody(from, sourceState, from.Level())
 	if err != nil {
-		return nil, nil, nil, 0, fmt.Errorf("failed to build merkle update source proof: %w", err)
+		return nil, fmt.Errorf("failed to build merkle update source proof: %w", err)
 	}
-	return updateFrom, updateTo, applied, buildState.memoSize(), nil
+	return updateFrom, nil
 }

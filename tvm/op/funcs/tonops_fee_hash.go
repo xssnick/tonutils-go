@@ -50,7 +50,7 @@ func unpackedConfigSlice(state *vm.State, idx int) (*cell.Slice, error) {
 	if !ok || sl == nil {
 		return nil, vmerr.Error(vmerr.CodeTypeCheck)
 	}
-	return sl.Copy(), nil
+	return sl, nil
 }
 
 func parseTonStoragePrices(sl *cell.Slice) (*tlb.ConfigStoragePrices, error) {
@@ -118,7 +118,7 @@ func getTonStoragePrices(state *vm.State) (*tlb.ConfigStoragePrices, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, err := cfg.Index(0)
+	v, err := cfg.RawIndex(0)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +128,7 @@ func getTonStoragePrices(state *vm.State) (*tlb.ConfigStoragePrices, error) {
 	if !ok || sl == nil {
 		return nil, nil
 	}
-	return parseTonStoragePrices(sl.Copy())
+	return parseTonStoragePrices(sl)
 }
 
 func ceilShiftRight(x *big.Int, bits uint) *big.Int {
@@ -261,7 +261,7 @@ func GETGASFEE() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
-			return state.Stack.PushInt(prices.ComputeGasPrice(gas))
+			return state.Stack.PushOwnedInt(prices.ComputeGasPrice(gas))
 		},
 		Name:       "GETGASFEE",
 		BitPrefix:  helpers.BytesPrefix(0xF8, 0x36),
@@ -298,7 +298,7 @@ func GETSTORAGEFEE() *helpers.SimpleOP {
 			if prices == nil {
 				return state.Stack.PushSmallInt(0)
 			}
-			return state.Stack.PushInt(prices.ComputeStorageFee(isMasterchain, delta, bits, cellsCnt))
+			return state.Stack.PushOwnedInt(prices.ComputeStorageFee(isMasterchain, delta, bits, cellsCnt))
 		},
 		Name:       "GETSTORAGEFEE",
 		BitPrefix:  helpers.BytesPrefix(0xF8, 0x37),
@@ -328,7 +328,7 @@ func GETFORWARDFEE() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
-			return state.Stack.PushInt(prices.ComputeForwardFee(cellsCnt, bits))
+			return state.Stack.PushOwnedInt(prices.ComputeForwardFee(cellsCnt, bits))
 		},
 		Name:       "GETFORWARDFEE",
 		BitPrefix:  helpers.BytesPrefix(0xF8, 0x38),
@@ -489,7 +489,7 @@ func GETEXTRABALANCE() *helpers.SimpleOP {
 			if err != nil {
 				return vmerr.Error(vmerr.CodeCellUnderflow, err.Error())
 			}
-			return state.Stack.PushInt(amount)
+			return state.Stack.PushOwnedInt(amount)
 		},
 		Name:       "GETEXTRABALANCE",
 		BitPrefix:  helpers.BytesPrefix(0xF8, 0x80),

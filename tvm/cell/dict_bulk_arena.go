@@ -107,6 +107,10 @@ func storeDictNodeArena(arena *dictBuildArena, label *Slice, payload *Builder, k
 		return nil, err
 	}
 
+	return finishDictNode(arena, b)
+}
+
+func finishDictNode(arena *dictBuildArena, b *Builder) (*Cell, error) {
 	cell, buf := arena.take(b.usedBytes())
 	if cell == nil {
 		return b.EndCellSpecial(false)
@@ -122,20 +126,10 @@ func storeDictNodeArena(arena *dictBuildArena, label *Slice, payload *Builder, k
 	return cell, nil
 }
 
-// endNodeCellArena is (*Builder).EndCell with the allocation redirected into
-// arena when one is armed and has room. It keeps EndCell's exact semantics —
-// the trace refuses the creation before the cell exists, and a failure panics
-// the same way — so the two paths stay interchangeable node for node. A spent
-// or absent arena falls back to the ordinary allocating EndCell.
+// Like EndCell, this variant panics if the trace or finalization fails.
 func endNodeCellArena(b *Builder, arena *dictBuildArena) *Cell {
-	cell, buf := arena.take(b.usedBytes())
-	if cell == nil {
-		return b.EndCell()
-	}
-	if err := b.trace.NotifyCreate(); err != nil {
-		panic(err)
-	}
-	if err := finalizeCellInto(cell, buf, b, false); err != nil {
+	cell, err := finishDictNode(arena, b)
+	if err != nil {
 		panic(err)
 	}
 	return cell
@@ -148,13 +142,36 @@ func (d *Dictionary) storeLeafArena(arena *dictBuildArena, keyPfx *Slice, value 
 	return storeDictNodeArena(arena, keyPfx, value, keyOffset, d.trace)
 }
 
+// storeEmptyFork is the ordinary untraced 00 fork. Its two zero bits
+// already reside in the freshly allocated payload.
+func storeEmptyFork(left, right *Cell) (*Cell, error) {
+	c := newCellWithData(1)
+	c.bitsSz = 2
+	c.refs[0], c.refs[1] = left, right
+	c.setRefsCount(2)
+
+	if err := c.refreshLevelMaskForRefs(); err != nil {
+		return nil, err
+	}
+	if err := c.calculateHashes(); err != nil {
+		return nil, err
+	}
+
+	return c, nil
+}
+
 func (d *Dictionary) storeForkArena(arena *dictBuildArena, label *Slice, left, right *Cell, keyOffset uint) (*Cell, error) {
-	b := BeginCell().SetTrace(d.trace)
-	if err := b.StoreRefUncheckedDepth(left); err != nil {
+	if left == nil || right == nil {
+		return nil, ErrRefCannotBeNil
+	}
+	if arena == nil && d.trace == nil && label.BitsLeft() == 0 {
+		return storeEmptyFork(left, right)
+	}
+	var b Builder
+	b.trace = d.trace
+	b.refs[0], b.refs[1], b.refsNum = left, right, 2
+	if err := storeDictLabel(&b, label, keyOffset); err != nil {
 		return nil, err
 	}
-	if err := b.StoreRefUncheckedDepth(right); err != nil {
-		return nil, err
-	}
-	return storeDictNodeArena(arena, label, b, keyOffset, d.trace)
+	return finishDictNode(arena, &b)
 }

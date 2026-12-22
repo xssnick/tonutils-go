@@ -8,16 +8,18 @@ import (
 	"github.com/xssnick/tonutils-go/tl"
 )
 
+var answerID, messagePartV2ID uint32
+
 func init() {
 	tl.Register(Query{}, "rldp.query query_id:int256 max_answer_size:long timeout:int data:bytes = rldp.Message")
-	tl.Register(Answer{}, "rldp.answer query_id:int256 data:bytes = rldp.Message")
+	answerID = tl.Register(Answer{}, "rldp.answer query_id:int256 data:bytes = rldp.Message")
 	tl.Register(Message{}, "rldp.message id:int256 data:bytes = rldp.Message")
 	tl.Register(Confirm{}, "rldp.confirm transfer_id:int256 part:int seqno:int = rldp.MessagePart")
 	tl.Register(ConfirmV2{}, "rldp2.confirm transfer_id:int256 part:int max_seqno:int received_mask:int received_count:int = rldp2.MessagePart")
 	tl.Register(Complete{}, "rldp.complete transfer_id:int256 part:int = rldp.MessagePart")
 	tl.Register(CompleteV2{}, "rldp2.complete transfer_id:int256 part:int = rldp2.MessagePart")
 	tl.Register(MessagePart{}, "rldp.messagePart transfer_id:int256 fec_type:fec.Type part:int total_size:long seqno:int data:bytes = rldp.MessagePart")
-	tl.Register(MessagePartV2{}, "rldp2.messagePart transfer_id:int256 fec_type:fec.Type part:int total_size:long seqno:int data:bytes = rldp2.MessagePart")
+	messagePartV2ID = tl.Register(MessagePartV2{}, "rldp2.messagePart transfer_id:int256 fec_type:fec.Type part:int total_size:long seqno:int data:bytes = rldp2.MessagePart")
 }
 
 type Query struct {
@@ -30,6 +32,27 @@ type Query struct {
 type Answer struct {
 	ID   []byte `tl:"int256"`
 	Data []byte `tl:"bytes"`
+}
+
+// Reserve the usual four-byte TL length before appending the boxed payload.
+// RemapSliceAsTLBytes also handles short and extended length fields.
+func serializeAnswer(queryID []byte, answer tl.Serializable) ([]byte, error) {
+	if len(queryID) != 32 && len(queryID) != 0 {
+		return nil, fmt.Errorf("invalid int256 size %d for query ID", len(queryID))
+	}
+
+	const header = 4 + 32
+	data := make([]byte, header+4, 128)
+	binary.LittleEndian.PutUint32(data, answerID)
+	copy(data[4:header], queryID)
+	data, err := tl.Append(data, answer, true)
+	if err != nil {
+		return nil, err
+	}
+	if uint64(len(data)-header-4) >= 1<<32 {
+		return nil, errors.New("answer exceeds TL bytes length limit")
+	}
+	return tl.RemapSliceAsTLBytes(data, header), nil
 }
 
 type Message struct {
@@ -167,9 +190,14 @@ func (m *MessagePart) ParseNoCopy(data []byte) ([]byte, error) {
 }
 
 func (m *MessagePart) Serialize(buf *bytes.Buffer) error {
+	// Both supported FEC constructors are fixed-size TL leaves. Encode the
+	// boxed header directly instead of invoking TL reflection per symbol.
+	var header [16]byte
 	switch m.FecType.(type) {
 	case FECRaptorQ:
+		binary.LittleEndian.PutUint32(header[:], idFECRaptorQ)
 	case FECRoundRobin:
+		binary.LittleEndian.PutUint32(header[:], idFECRoundRobin)
 	default:
 		return errors.New("invalid fec type")
 	}
@@ -182,10 +210,10 @@ func (m *MessagePart) Serialize(buf *bytes.Buffer) error {
 		buf.Write(m.TransferID)
 	}
 
-	_, err := tl.Serialize(m.FecType, true, buf)
-	if err != nil {
-		return err
-	}
+	binary.LittleEndian.PutUint32(header[4:], m.FecType.GetDataSize())
+	binary.LittleEndian.PutUint32(header[8:], m.FecType.GetSymbolSize())
+	binary.LittleEndian.PutUint32(header[12:], m.FecType.GetSymbolsCount())
+	buf.Write(header[:])
 
 	tmp := make([]byte, 16)
 	binary.LittleEndian.PutUint32(tmp, m.Part)
@@ -258,31 +286,6 @@ func (m *MessagePartV2) ParseNoCopy(data []byte) ([]byte, error) {
 }
 
 func (m *MessagePartV2) Serialize(buf *bytes.Buffer) error {
-	switch m.FecType.(type) {
-	case FECRaptorQ:
-	case FECRoundRobin:
-	default:
-		return errors.New("invalid fec type")
-	}
-
-	if len(m.TransferID) == 0 {
-		buf.Write(make([]byte, 32))
-	} else if len(m.TransferID) != 32 {
-		return errors.New("invalid transfer id")
-	} else {
-		buf.Write(m.TransferID)
-	}
-
-	_, err := tl.Serialize(m.FecType, true, buf)
-	if err != nil {
-		return err
-	}
-
-	tmp := make([]byte, 16)
-	binary.LittleEndian.PutUint32(tmp, m.Part)
-	binary.LittleEndian.PutUint64(tmp[4:], m.TotalSize)
-	binary.LittleEndian.PutUint32(tmp[12:], m.Seqno)
-	buf.Write(tmp)
-
-	return tl.ToBytesToBuffer(buf, m.Data)
+	// The boxed constructor differs, but the body is identical to v1.
+	return (*MessagePart)(m).Serialize(buf)
 }

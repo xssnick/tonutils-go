@@ -21,7 +21,18 @@ var ldiOp = helpers.NewArgOP(&helpers.ArgOP{
 			return err
 		}
 
-		i, err := s0.LoadBigInt(uint(args) + 1)
+		width := uint(args) + 1
+		if width <= 64 {
+			x, err := s0.LoadInt(width)
+			if err != nil {
+				return err
+			}
+			if err = state.Stack.PushSmallInt(x); err != nil {
+				return err
+			}
+			return state.Stack.PushOwnedSlice(s0)
+		}
+		i, err := s0.LoadBigInt(width)
 		if err != nil {
 			return err
 		}

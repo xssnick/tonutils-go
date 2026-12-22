@@ -10,12 +10,15 @@ import (
 // repeated InitForExecution calls during the same execution. A pooled State
 // must therefore replace or explicitly reset its CellManager before reuse.
 type CellManager struct {
-	state              *State
-	loaded             cellLoadSet
-	pendingErr         error
-	trace              *cell.Trace
-	loadTrace          *cell.Trace
-	alreadyLoadedTrace *cell.Trace
+	state      *State
+	loaded     cellLoadSet
+	pendingErr error
+	trace      *cell.Trace
+	aux        *cellManagerTraces
+}
+
+type cellManagerTraces struct {
+	load, alreadyLoaded *cell.Trace
 }
 
 const cellLoadInlineCapacity = 8
@@ -29,13 +32,12 @@ type cellLoadSet struct {
 	count  uint8
 }
 
-// LoadedCells is an immutable snapshot of the cells loaded by one VM
-// execution. The common short execution stays allocation-free; spilled
-// snapshots share a map which the finished execution no longer mutates.
+// LoadedCells is an immutable snapshot. The set may be copied several times
+// through the execution results, so retain only the used hashes and never
+// a view into the State itself. A spilled map is shared as before.
 type LoadedCells struct {
-	inline [cellLoadInlineCapacity]cell.Hash
+	inline []cell.Hash
 	spill  map[cell.Hash]struct{}
-	count  uint8
 }
 
 // Contains reports whether the VM loaded the cell with key.
@@ -44,8 +46,8 @@ func (s LoadedCells) Contains(key cell.Hash) bool {
 		_, ok := s.spill[key]
 		return ok
 	}
-	for i := uint8(0); i < s.count; i++ {
-		if s.inline[i] == key {
+	for i := range s.inline {
+		if s.inline[i][0] == key[0] && s.inline[i] == key {
 			return true
 		}
 	}
@@ -62,7 +64,7 @@ func (s *cellLoadSet) add(key cell.Hash) bool {
 	}
 
 	for i := uint8(0); i < s.count; i++ {
-		if s.inline[i] == key {
+		if s.inline[i][0] == key[0] && s.inline[i] == key {
 			return false
 		}
 	}
@@ -86,7 +88,7 @@ func (s *cellLoadSet) contains(key cell.Hash) bool {
 		return ok
 	}
 	for i := uint8(0); i < s.count; i++ {
-		if s.inline[i] == key {
+		if s.inline[i][0] == key[0] && s.inline[i] == key {
 			return true
 		}
 	}
@@ -102,11 +104,12 @@ func (m *CellManager) Init(state *State) {
 // both complete and constant-time compared with rebuilding the result graph.
 func (m *CellManager) FinishExecution() {
 	m.trace.DetachListener()
-	m.loadTrace.DetachListener()
-	m.alreadyLoadedTrace.DetachListener()
+	if m.aux != nil {
+		m.aux.load.DetachListener()
+		m.aux.alreadyLoaded.DetachListener()
+		m.aux = nil
+	}
 	m.trace = nil
-	m.loadTrace = nil
-	m.alreadyLoadedTrace = nil
 	m.pendingErr = nil
 	m.state = nil
 }
@@ -186,10 +189,13 @@ func (m *CellManager) TraceAlreadyLoaded() *cell.Trace {
 	if m == nil {
 		return nil
 	}
-	if m.alreadyLoadedTrace == nil {
-		m.alreadyLoadedTrace = cell.NewTraceForListener((*cellManagerAlreadyLoadedTrace)(m))
+	if m.aux == nil {
+		m.aux = new(cellManagerTraces)
 	}
-	return m.alreadyLoadedTrace
+	if m.aux.alreadyLoaded == nil {
+		m.aux.alreadyLoaded = cell.NewTraceForListener((*cellManagerAlreadyLoadedTrace)(m))
+	}
+	return m.aux.alreadyLoaded
 }
 
 // cellManagerLoadTrace adapts CellManager as the load-only trace listener: it
@@ -214,10 +220,13 @@ func (m *CellManager) LoadTrace() *cell.Trace {
 	if m == nil {
 		return nil
 	}
-	if m.loadTrace == nil {
-		m.loadTrace = cell.NewTraceForListener((*cellManagerLoadTrace)(m))
+	if m.aux == nil {
+		m.aux = new(cellManagerTraces)
 	}
-	return m.loadTrace
+	if m.aux.load == nil {
+		m.aux.load = cell.NewTraceForListener((*cellManagerLoadTrace)(m))
+	}
+	return m.aux.load
 }
 
 func (m *CellManager) RegisterCellLoad(cl *cell.Cell) error {
@@ -271,11 +280,10 @@ func (m *CellManager) LoadedCells() LoadedCells {
 	if m == nil {
 		return LoadedCells{}
 	}
-	return LoadedCells{
-		inline: m.loaded.inline,
-		spill:  m.loaded.spill,
-		count:  m.loaded.count,
+	if m.loaded.spill != nil {
+		return LoadedCells{spill: m.loaded.spill}
 	}
+	return LoadedCells{inline: append([]cell.Hash(nil), m.loaded.inline[:m.loaded.count]...)}
 }
 
 func (m *CellManager) RegisterCellCreate() error {

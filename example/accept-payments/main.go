@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
+	"log"
+	"time"
+
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/liteclient"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/ton"
 	"github.com/xssnick/tonutils-go/ton/jetton"
-	"log"
-	"time"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func main() {
@@ -82,19 +85,18 @@ func main() {
 				}
 			}
 
-			if !ti.ExtraCurrencies.IsEmpty() {
-				kv, err := ti.ExtraCurrencies.LoadAll()
+			err := ti.ExtraCurrencies.ForEachRaw(func(key []byte, value cell.Slice) error {
+				amount, err := value.LoadVarUInt(32)
 				if err != nil {
-					log.Fatalln("load extra currencies err: ", err.Error())
-					return
+					return err
 				}
 
-				for _, dictKV := range kv {
-					currencyId := dictKV.Key.MustLoadUInt(32)
-					amount := dictKV.Value.MustLoadVarUInt(32)
-
-					log.Println("received", amount.String(), "ExtraCurrency with id", currencyId, "from", src.String())
-				}
+				id := binary.BigEndian.Uint32(key)
+				log.Printf("received %s of extra currency %d from %s", amount, id, src)
+				return nil
+			})
+			if err != nil {
+				log.Fatalln("failed to read extra currencies:", err)
 			}
 
 			// verify that event sender is our jetton wallet

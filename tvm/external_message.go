@@ -227,6 +227,11 @@ func (tvm *TVM) executeMessageEmulation(code, data *cell.Cell, c7In emulationC7I
 		if _, ok := vmerr.ErrorCode(execErr); !ok {
 			return nil, execErr
 		}
+		if options.virtualizationFatal {
+			if _, ok := vmerr.AsVirtualization(execErr); ok {
+				return nil, execErr
+			}
+		}
 	}
 
 	out := &MessageExecutionResult{

@@ -4,7 +4,7 @@
 
 [![Based on TON][ton-svg]][ton]
 [![Telegram Channel][tgc-svg]][tg-channel]
-![Coverage](https://img.shields.io/badge/Coverage-82.0%25-brightgreen)
+![Coverage](https://img.shields.io/badge/Coverage-83.0%25-brightgreen)
 
 Golang library for interacting with TON blockchain.
 
@@ -616,31 +616,27 @@ fmt.Println(firstByte)                     // 171
 fmt.Println(child.MustLoadUInt(16))       // 52719
 ```
 
-If you need to iterate over all values, use `LoadAll`:
+Use `ForEachRaw` to visit entries in unsigned key order. For the 32-bit keys above, decode the key with `encoding/binary`.
 
 ```golang
-items, err := dict.LoadAll()
-if err != nil {
-    panic(err)
+visit := func(key []byte, value cell.Slice) error {
+    first, err := value.LoadUInt(8)
+    if err != nil {
+        return err
+    }
+
+    fmt.Printf("key %d, first byte %#x\n", binary.BigEndian.Uint32(key), first)
+    return nil
 }
-
-for _, item := range items {
-    keyCell, err := item.Key.ToCell()
-    if err != nil {
-        panic(err)
-    }
-    valueCell, err := item.Value.ToCell()
-    if err != nil {
-        panic(err)
-    }
-
-    fmt.Println("key:", keyCell.DumpBits())
-    fmt.Println("value:", valueCell.Dump())
+if err := dict.ForEachRaw(visit); err != nil {
+    panic(err)
 }
 ```
 
-`LoadAll` and `Range` allow up to `cell.DefaultDictWalkBudget` logical node visits and return `cell.ErrDictWalkLimit` if the traversal needs more.
-For a larger local dictionary, set `budget := cell.DictWalkBudget(maxVisits)` and call `dict.LoadAllWithBudget(&budget)`. Passing the same budget to nested walks bounds their combined work.
+The key is read-only and valid only during the callback. Copy it if you need to keep it. Each value has its own cursor. Returning an error stops the walk.
+
+`ForEachRaw` and `Range` allow up to `cell.DefaultDictWalkBudget` logical node visits and return `cell.ErrDictWalkLimit` if the traversal needs more.
+For a larger local dictionary, set `budget := cell.DictWalkBudget(maxVisits)` and call `dict.ForEachRawWithBudget(&budget, false, visit)`. Passing the same budget to nested walks bounds their combined work. Set the second argument to `true` to skip pruned branches in proofs.
 
 ##### BoC
 

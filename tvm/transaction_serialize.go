@@ -31,28 +31,27 @@ func buildTransactionAccountStateCell(addr *address.Address, storageUsed tlb.Sto
 }
 
 func buildTransactionAccountStorageCell(status tlb.AccountStatus, lastTxLT uint64, balance *big.Int, extraCurrencies *cell.Dictionary, stateInit *tlb.StateInit, stateHash []byte) (*cell.Cell, error) {
-	builder, err := buildTransactionAccountStorageBuilder(status, lastTxLT, balance, extraCurrencies, stateInit, stateHash)
-	if err != nil {
+	var builder cell.Builder
+	if err := storeTransactionAccountStorage(&builder, status, lastTxLT, balance, extraCurrencies, stateInit, stateHash); err != nil {
 		return nil, err
 	}
 	return builder.EndCell(), nil
 }
 
-func buildTransactionAccountStorageBuilder(status tlb.AccountStatus, lastTxLT uint64, balance *big.Int, extraCurrencies *cell.Dictionary, stateInit *tlb.StateInit, stateHash []byte) (*cell.Builder, error) {
-	builder := cell.BeginCell().
-		MustStoreUInt(lastTxLT, 64)
+func storeTransactionAccountStorage(builder *cell.Builder, status tlb.AccountStatus, lastTxLT uint64, balance *big.Int, extraCurrencies *cell.Dictionary, stateInit *tlb.StateInit, stateHash []byte) error {
+	builder.MustStoreUInt(lastTxLT, 64)
 	if err := builder.StoreBigCoins(balance); err != nil {
-		return nil, fmt.Errorf("failed to serialize account balance: %w", err)
+		return fmt.Errorf("failed to serialize account balance: %w", err)
 	}
 	if err := builder.StoreDict(extraCurrencies); err != nil {
-		return nil, fmt.Errorf("failed to serialize extra currencies: %w", err)
+		return fmt.Errorf("failed to serialize extra currencies: %w", err)
 	}
 
 	switch status {
 	case tlb.AccountStatusActive:
 		builder.MustStoreBoolBit(true)
 		if err := storeTransactionStateInit(builder, stateInit); err != nil {
-			return nil, fmt.Errorf("failed to serialize state init: %w", err)
+			return fmt.Errorf("failed to serialize state init: %w", err)
 		}
 	case tlb.AccountStatusFrozen:
 		builder.
@@ -64,12 +63,12 @@ func buildTransactionAccountStorageBuilder(status tlb.AccountStatus, lastTxLT ui
 			MustStoreBoolBit(false).
 			MustStoreBoolBit(false)
 	case tlb.AccountStatusNonExist:
-		return nil, fmt.Errorf("non-existing account cannot be serialized as account storage")
+		return fmt.Errorf("non-existing account cannot be serialized as account storage")
 	default:
-		return nil, fmt.Errorf("unknown account status %s", status)
+		return fmt.Errorf("unknown account status %s", status)
 	}
 
-	return builder, nil
+	return nil
 }
 
 func buildTransactionStateInitCell(stateInit *tlb.StateInit) (*cell.Cell, error) {

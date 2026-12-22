@@ -50,7 +50,7 @@ func BenchmarkContinuationBuildCallStackPassAll(b *testing.B) {
 			}
 			st := &Stack{}
 			state := &State{}
-			plan := continuationStackPlan{passArgs: -1, cp: -1}
+			plan := continuationStackPlan{cp: -1}
 
 			b.ReportAllocs()
 			for b.Loop() {

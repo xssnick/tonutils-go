@@ -68,6 +68,10 @@ type BroadcastReceiver struct {
 	handler        atomic.Pointer[broadcastHandler]
 	precheck       atomic.Pointer[broadcastPrecheckHandler]
 
+	// twoStepSignOverlayID selects the V2 two-step to-sign objects, which bind
+	// the overlay id, for everything this receiver verifies and sends.
+	twoStepSignOverlayID atomic.Bool
+
 	active atomic.Bool
 	closed atomic.Bool
 
@@ -220,6 +224,31 @@ func (r *BroadcastReceiver) EnableBroadcastTwoStep(localID []byte, peerSet Broad
 
 func (r *BroadcastReceiver) DisableBroadcastTwoStep() {
 	r.twoStepConfig.Store(nil)
+}
+
+// SetBroadcastTwoStepSignOverlayID selects what two-step broadcast signatures
+// of this overlay cover, for the broadcasts the receiver verifies and for the
+// ones it sends through SendBroadcastTwoStep alike. Enabled, a signature covers
+// overlay.broadcastTwostepSimple.toSignV2 or overlay.broadcastTwostepFec.toSignV2,
+// which carry the overlay short id, so it cannot be replayed into another
+// overlay that authorizes the same key. Disabled, the default, it covers the
+// original toSign objects.
+//
+// This is OverlayOptions::twostep_sign_overlay_id_ of the C++ node. The two
+// forms never verify as one another, so every member of an overlay has to make
+// the same choice, and it is meant to be made once, before the overlay carries
+// traffic.
+func (r *BroadcastReceiver) SetBroadcastTwoStepSignOverlayID(enabled bool) {
+	r.twoStepSignOverlayID.Store(enabled)
+}
+
+// twoStepSignedOverlayID returns the overlay short id two-step signatures bind,
+// or nil for an overlay that signs the original overlay-unbound objects.
+func (r *BroadcastReceiver) twoStepSignedOverlayID() []byte {
+	if r.twoStepSignOverlayID.Load() {
+		return r.overlayId
+	}
+	return nil
 }
 
 func (r *BroadcastReceiver) SetBroadcastTwoStepLimits(maxActiveStreams int, maxActiveBytes int64) {

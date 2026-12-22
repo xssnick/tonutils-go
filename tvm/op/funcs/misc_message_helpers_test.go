@@ -1280,3 +1280,33 @@ func sizeLimitsV2Slice(maxMsgBits, maxMsgCells uint32) *cell.Slice {
 		MustStoreUInt(0, 1).      // max_transaction_library_loads: nothing
 		ToSlice()
 }
+
+func TestLDStdAddrUnalignedWithRefs(t *testing.T) {
+	ref := cell.BeginCell().MustStoreBoolBit(true).EndCell()
+	addr := address.NewAddress(0, 255, bytes.Repeat([]byte{0xa5}, 32))
+	want := cell.BeginCell().MustStoreAddr(addr).ToSlice()
+	for offset := uint(0); offset < 8; offset++ {
+		src := cell.BeginCell().MustStoreUInt(0, offset).MustStoreAddr(addr).
+			MustStoreUInt(5, 3).MustStoreRef(ref).ToSlice()
+		_ = src.SkipBits(offset)
+		st := newFuncTestState(t, nil)
+		if err := st.Stack.PushSlice(src); err != nil {
+			t.Fatal(err)
+		}
+		if err := LDSTDADDR().Interpret(st); err != nil {
+			t.Fatal(err)
+		}
+
+		rest, err := st.Stack.PopSlice()
+		if err != nil || rest.BitsLeft() != 3 || rest.MustLoadUInt(3) != 5 || rest.RefsNum() != 1 {
+			t.Fatalf("offset %d: wrong remainder: %v", offset, err)
+		}
+		if got, err := rest.LoadRefCell(); err != nil || got.HashKey() != ref.HashKey() || got.Trace() == nil {
+			t.Fatalf("offset %d: lost reference: %v", offset, err)
+		}
+		got, err := st.Stack.PopSlice()
+		if err != nil || !got.BitsEqual(want) || got.RefsNum() != 0 || src.BitsLeft() != 270 {
+			t.Fatalf("offset %d: wrong address or modified input: %v", offset, err)
+		}
+	}
+}

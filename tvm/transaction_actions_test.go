@@ -473,7 +473,7 @@ func TestTransactionMaxMerkleDepthNestedProofs(t *testing.T) {
 
 func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 	t.Run("nil message is invalid", func(t *testing.T) {
-		_, err := transactionValidateRelaxedActionMessageCurrencies(nil, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(nil, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected invalid relaxed message, got %v", err)
 		}
@@ -483,7 +483,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 		externalOut := transactionTestMessageWithReferencedStateInit(
 			cell.BeginCell().MustStoreUInt(0, 5).EndCell(), true,
 		)
-		if _, err := transactionValidateRelaxedActionMessageCurrencies(externalOut, true); err != nil {
+		if _, err := transactionValidateRelaxedActionMessageCurrencies(externalOut, true, nil); err != nil {
 			t.Fatalf("external out relaxed message should be accepted: %v", err)
 		}
 
@@ -491,7 +491,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 			MustStoreBoolBit(true).
 			MustStoreBoolBit(false).
 			EndCell()
-		_, err := transactionValidateRelaxedActionMessageCurrencies(externalIn, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(externalIn, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected external in relaxed message error, got %v", err)
 		}
@@ -505,7 +505,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 			b.MustStoreBigCoins(big.NewInt(0))
 		})
 
-		res, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		res, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if err != nil {
 			t.Fatalf("non-canonical value should keep message structurally valid: %v", err)
 		}
@@ -521,7 +521,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 			b.MustStoreUInt(1, 4).MustStoreUInt(0, 8)
 		})
 
-		res, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		res, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if err != nil {
 			t.Fatalf("extra flags should not be fatal: %v", err)
 		}
@@ -533,7 +533,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 	t.Run("reports truncated extra flags as invalid relaxed message", func(t *testing.T) {
 		msg := transactionTestTruncatedRelaxedInternalMessage()
 
-		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected invalid relaxed message, got %v", err)
 		}
@@ -542,7 +542,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 	t.Run("reports truncated extra currency marker as invalid relaxed message", func(t *testing.T) {
 		msg := transactionTestTruncatedRelaxedInternalMessageExtraCurrencyMarker()
 
-		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected invalid relaxed message, got %v", err)
 		}
@@ -551,7 +551,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 	t.Run("reports truncated fwd fee as invalid relaxed message", func(t *testing.T) {
 		msg := transactionTestTruncatedRelaxedInternalMessageFwdFee()
 
-		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected invalid relaxed message, got %v", err)
 		}
@@ -564,7 +564,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 		}
 		msg := transactionTestRelaxedInternalMessageWithExtra(extra, false)
 
-		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if err == nil || err.Error() != "extra currency value has trailing data" {
 			t.Fatalf("expected extra currency trailing data error, got %v", err)
 		}
@@ -582,7 +582,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 			extra := transactionMalformedExtraCurrencyFork(t, malformed.extraBit, malformed.extraRef)
 			msg := transactionTestRelaxedInternalMessageWithExtra(extra, false)
 
-			if _, err := transactionValidateRelaxedActionMessageCurrencies(msg, true); !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
+			if _, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil); !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 				t.Fatalf("malformed extra-currency fork error = %v, want invalid relaxed message", err)
 			}
 		})
@@ -591,7 +591,7 @@ func TestTransactionValidateRelaxedActionMessageCurrencies(t *testing.T) {
 	t.Run("reports trailing data after body ref", func(t *testing.T) {
 		msg := transactionTestRelaxedInternalMessageWithExtra(nil, true)
 
-		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+		_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 		if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 			t.Fatalf("expected trailing body data error, got %v", err)
 		}
@@ -674,7 +674,7 @@ func TestTransactionReferencedStateInitRequiresExactExhaustion(t *testing.T) {
 		}
 		t.Run(name+" exact", func(t *testing.T) {
 			msg := transactionTestMessageWithReferencedStateInit(exact, external)
-			validation, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+			validation, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -700,7 +700,7 @@ func TestTransactionReferencedStateInitRequiresExactExhaustion(t *testing.T) {
 		} {
 			t.Run(name+" "+malformed.name, func(t *testing.T) {
 				msg := transactionTestMessageWithReferencedStateInit(malformed.state, external)
-				if _, err := transactionValidateRelaxedActionMessageCurrencies(msg, true); !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
+				if _, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil); !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 					t.Fatalf("validation error = %v", err)
 				}
 
@@ -730,7 +730,7 @@ func TestTransactionRelaxedActionMessageAcceptsStructurallyValidVariableAddress(
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			msg := transactionTestInternalMessageWithVariableDestination(tc.workchain, tc.addrBits)
-			_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true)
+			_, err := transactionValidateRelaxedActionMessageCurrencies(msg, true, nil)
 			if err != nil {
 				t.Fatalf("structurally valid variable address rejected: %v", err)
 			}
@@ -802,7 +802,7 @@ func TestTransactionValidateRelaxedActionMessageTailEdges(t *testing.T) {
 	if err := transactionStoreMessageBody(okTail, nil, false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := transactionValidateRelaxedActionMessageTail(okTail.EndCell().MustBeginParse(), false); err != nil {
+	if _, err := transactionValidateRelaxedActionMessageTail(okTail.EndCell().MustBeginParse(), false, nil); err != nil {
 		t.Fatalf("valid inline init/body tail failed: %v", err)
 	}
 
@@ -820,7 +820,7 @@ func TestTransactionValidateRelaxedActionMessageTailEdges(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := transactionValidateRelaxedActionMessageTail(tc.tail.MustBeginParse(), false)
+			_, err := transactionValidateRelaxedActionMessageTail(tc.tail.MustBeginParse(), false, nil)
 			if !errors.Is(err, errTransactionInvalidRelaxedActionMessage) {
 				t.Fatalf("expected invalid relaxed tail, got %v", err)
 			}

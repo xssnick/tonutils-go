@@ -51,6 +51,57 @@ func dictRootHash(d *Dictionary) []byte {
 	return root.Hash()
 }
 
+func TestMultisetEmptyLabelForkDepthAndTrace(t *testing.T) {
+	base, err := NewDictFromItems(1, []DictBulkKV{
+		{Key: []byte{0}, Value: BeginCell()},
+		{Key: []byte{0x80}, Value: BeginCell()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The payload still needs room for the leaf and the empty-label fork.
+	ref := BeginCell().EndCell()
+	for range maxDepth - 2 {
+		ref = BeginCell().MustStoreRef(ref).EndCell()
+	}
+	batch := []DictBulkKV{{Key: []byte{0x80}, Value: BeginCell().MustStoreRef(ref)}}
+	d := base.Copy()
+	if err := d.Multiset(batch); err != nil {
+		t.Fatal(err)
+	}
+	if d.root.Depth() != maxDepth || d.root.refs[0] != base.root.refs[0] {
+		t.Fatal("expected maximum depth and unchanged left branch")
+	}
+	refCellHasher{}.require(t, "empty-label fork", d.root)
+
+	// With tracing, both writes must be observable, including a refusal
+	// after the new leaf has already been built.
+	for _, failAt := range []int{0, 2} {
+		trace := newMultisetReuseTrace()
+		trace.failCreateAt, trace.err = failAt, errors.New("refused fork")
+		traced := base.Copy().SetTrace(trace.trace)
+		before := traced.root
+		err := traced.Multiset(batch)
+		if trace.creates != 2 {
+			t.Fatalf("creates=%d err=%v", trace.creates, err)
+		}
+		if failAt == 0 {
+			if err != nil || traced.root.HashKey() != d.root.HashKey() {
+				t.Fatalf("traced root differs from untraced root: %v", err)
+			}
+		} else if !errors.Is(err, trace.err) || traced.root != before {
+			t.Fatalf("refused fork: err=%v unchanged=%t", err, traced.root == before)
+		}
+	}
+
+	before := d.root
+	batch[0].Value = BeginCell().MustStoreRef(BeginCell().MustStoreRef(ref).EndCell())
+	if err := d.Multiset(batch); !errors.Is(err, ErrCellDepthLimit) || d.root != before {
+		t.Fatalf("too deep: err=%v unchanged=%t", err, d.root == before)
+	}
+}
+
 // TestMultisetMatchesSequentialUpdates is the correctness gate: over many
 // random tree shapes and batches — inserts, overwrites, deletes and deletes
 // that empty whole subtrees — the batch pass must produce the byte-identical

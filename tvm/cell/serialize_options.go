@@ -128,25 +128,6 @@ func (c *Cell) AppendBOCWithOptions(dst []byte, opts BOCSerializeOptions) ([]byt
 	return AppendBOCWithOptions(dst, []*Cell{c}, opts)
 }
 
-// ComputeFileHash returns the hash of the network block BOC encoding.
-func ComputeFileHash(root *Cell) []byte {
-	if root == nil {
-		return nil
-	}
-
-	opts := BOCSerializeOptions{
-		WithCRC32C:    true,
-		WithIndex:     true,
-		WithCacheBits: true,
-		WithIntHashes: true,
-	}
-
-	scratch := acquireBOCScratch()
-	defer releaseBOCScratch(scratch)
-
-	return scratch.fileHash(root, opts)
-}
-
 type bocRoot struct {
 	cell *Cell
 	idx  uint32
@@ -915,10 +896,10 @@ func (w *bocHashWriter) flush() {
 	w.pos = 0
 }
 
-func (s *bocSerializer) computeFileHash(mode int) ([]byte, bool) {
+func (s *bocSerializer) computeFileHash(mode int) ([sha256.Size]byte, error) {
 	info, ok := s.estimateSerializedSize(mode)
 	if !ok {
-		return nil, false
+		return [sha256.Size]byte{}, fmt.Errorf("failed to serialize boc")
 	}
 
 	h := sha256.New()
@@ -985,7 +966,8 @@ func (s *bocSerializer) computeFileHash(mode int) ([]byte, bool) {
 	w.flush()
 
 	var out [sha256.Size]byte
-	return h.Sum(out[:0]), true
+	h.Sum(out[:0])
+	return out, nil
 }
 
 func (s *bocSerializer) shouldSerializeHashes(item *bocSerializeItem, mode int) bool {

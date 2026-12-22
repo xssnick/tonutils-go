@@ -519,24 +519,33 @@ func (m *MessagesList) ToSlice() ([]Message, error) {
 		return nil, nil
 	}
 
-	kvs, err := m.List.LoadAll()
+	var list []Message
+	var messageErr error
+	err := m.List.ForEachRaw(func(_ []byte, value cell.Slice) error {
+		// A malformed dictionary takes precedence over a bad message.
+		if messageErr != nil {
+			return nil
+		}
+
+		var ms cell.Slice
+		if err := value.LoadRefInto(&ms); err != nil {
+			messageErr = fmt.Errorf("failed to load ref of message %d: %w", len(list), err)
+			return nil
+		}
+
+		var msg Message
+		if err := msg.LoadFromCell(&ms); err != nil {
+			messageErr = fmt.Errorf("failed to parse message %d: %w", len(list), err)
+			return nil
+		}
+		list = append(list, msg)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load messages dict: %w", err)
 	}
-
-	var list []Message
-	for i, kv := range kvs {
-		var msg Message
-		ms, err := kv.Value.LoadRef()
-		if err != nil {
-			return nil, fmt.Errorf("failed to load ref of message %d: %w", i, err)
-		}
-
-		err = msg.LoadFromCell(ms)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse message %d: %w", i, err)
-		}
-		list = append(list, msg)
+	if messageErr != nil {
+		return nil, messageErr
 	}
 	return list, nil
 }

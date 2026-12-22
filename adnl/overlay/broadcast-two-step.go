@@ -933,7 +933,7 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepSimpleAdmission(
 	if err = a.runBroadcastPrecheck(precheck); err != nil {
 		return fmt.Errorf("two-step broadcast precheck failed: %w", err)
 	}
-	if err = verifyBroadcastTwoStepSimpleSignature(t.Source, broadcastID, t.Data, t.Signature); err != nil {
+	if err = verifyBroadcastTwoStepSimpleSignature(t.Source, a.twoStepSignedOverlayID(), broadcastID, t.Data, t.Signature); err != nil {
 		return err
 	}
 	precheck.SignatureChecked = true
@@ -1043,11 +1043,13 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 		checkedNewStream = true
 	}
 
-	// The identity binds every signed broadcast parameter, including part size.
+	// The identity binds every signed broadcast parameter, including part size,
+	// and the fingerprint adds the overlay id when this overlay signs it along.
 	// Only an exact match with bytes verified earlier in this live stream can
 	// bypass serialization and Ed25519 verification. A changed signature or
 	// symbol still takes the ordinary verification path.
-	fingerprint := broadcastTwoStepPartFingerprint(broadcastID, sourceKey, t.Seqno, t.Part, t.Signature)
+	signedOverlayID := a.twoStepSignedOverlayID()
+	fingerprint := broadcastTwoStepPartFingerprint(signedOverlayID, broadcastID, sourceKey, t.Seqno, t.Part, t.Signature)
 	verified := false
 	if stream != nil && lockLiveTwoStepStream(stream) {
 		previous, seen := stream.seenParts[t.Seqno]
@@ -1055,7 +1057,7 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 		stream.mx.Unlock()
 	}
 	if !verified {
-		if err := verifyBroadcastTwoStepFECSignature(t.Source, broadcastID, t.Seqno, t.Part, t.Signature); err != nil {
+		if err := verifyBroadcastTwoStepFECSignature(t.Source, signedOverlayID, broadcastID, t.Seqno, t.Part, t.Signature); err != nil {
 			return twoStepFECPartResult{err: err}
 		}
 	}

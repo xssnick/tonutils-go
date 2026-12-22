@@ -12,6 +12,28 @@ import (
 	"testing"
 )
 
+func TestFinalizedCellPayloadBoundaries(t *testing.T) {
+	root, _, virtual := buildVirtualizedProofBody(t)
+	data := bytes.Repeat([]byte{0xAB}, maxCellDataBytes)
+	memo := refCellHasher{}
+	for _, width := range []uint{0, 1, 63, 64, 65, 192, 193, 319, 320, 321, 448, 449, 1023} {
+		b := BeginCell().MustStoreSlice(data, width).MustStoreRef(root.refs[0])
+		c := b.EndCell()
+		if len(c.data) != int((width+7)/8) || cap(c.data) != len(c.data) {
+			t.Fatalf("width=%d length=%d cap=%d", width, len(c.data), cap(c.data))
+		}
+		clear(b.data[:])
+		memo.require(t, "finalized payload", c)
+
+		// The pruned child's level-zero view has the same hash and depth
+		// as the original child, even if its stored metadata differs.
+		view := BeginCell().MustStoreSlice(data, width).MustStoreRef(virtual).EndCell()
+		if c.HashKey() != view.HashKey() || c.Depth() != view.Depth() {
+			t.Fatalf("width=%d: virtualized child changed parent hash or depth", width)
+		}
+	}
+}
+
 func TestSliceBitsEqualSameOffsetExhaustive(t *testing.T) {
 	for offset := uint(0); offset < 8; offset++ {
 		for bitLen := uint(0); bitLen <= 1023; bitLen++ {

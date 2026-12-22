@@ -127,7 +127,7 @@ func runReferenceOrdinaryTransactionWithConfigB64AndOptions(shard *tlb.ShardAcco
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference transaction emulator returned nil")
 	}
-	defer C.free(unsafe.Pointer(resPtr))
+	defer C.string_destroy(resPtr)
 
 	var raw referenceTransactionJSON
 	if err = json.Unmarshal([]byte(C.GoString(resPtr)), &raw); err != nil {

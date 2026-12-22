@@ -38,6 +38,9 @@ func TestTraceDetachListenerIsInertAndCanonical(t *testing.T) {
 	})
 	combined := CombineTraces(listenerTrace, hookTrace)
 	cl := BeginCell().EndCell()
+	if !listenerTrace.IsActive() || !hookTrace.IsActive() || !combined.IsActive() || (*Trace)(nil).IsActive() {
+		t.Fatal("unexpected active trace state")
+	}
 
 	combined.NotifyLoad(cl)
 	if err := combined.NotifyCreate(); err != nil {
@@ -48,7 +51,7 @@ func TestTraceDetachListenerIsInertAndCanonical(t *testing.T) {
 	}
 
 	listenerTrace.DetachListener()
-	if listenerTrace.backend != nil || listenerTrace.kind != traceKindEmpty {
+	if listenerTrace.backend != nil || listenerTrace.kind != traceKindEmpty || listenerTrace.IsActive() {
 		t.Fatalf("detached trace still owns listener: %+v", listenerTrace)
 	}
 	if child := listenerTrace.Child(0); child != nil {
@@ -59,6 +62,9 @@ func TestTraceDetachListenerIsInertAndCanonical(t *testing.T) {
 	}
 	if got := CombineTraces(listenerTrace); got != nil {
 		t.Fatalf("single detached trace canonicalized to %p, want nil", got)
+	}
+	if got := CombineTraces(combined, combined); got != hookTrace {
+		t.Fatalf("duplicate pair retained a detached listener: got %p, want %p", got, hookTrace)
 	}
 
 	combined.NotifyLoad(cl)

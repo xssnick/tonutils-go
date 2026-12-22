@@ -24,18 +24,12 @@ func unpackArgPair(args uint64) (first, second int) {
 	return int(int32(args >> 32)), int(int32(args))
 }
 
-func loadContinuationFromCodeCell(state *vm.State, code *cell.Cell, trace *cell.Trace) (vm.Continuation, error) {
-	sl := new(cell.Slice)
-	if err := state.Cells.BeginParseIntoWithTrace(code, trace, sl); err != nil {
-		return nil, err
+func callCodeCell(state *vm.State, code *cell.Cell, trace *cell.Trace) error {
+	var target cell.Slice
+	if err := state.Cells.BeginParseIntoWithTrace(code, trace, &target); err != nil {
+		return err
 	}
-	return &vm.OrdinaryContinuation{
-		Data: vm.ControlData{
-			NumArgs: vm.ControlDataAllArgs,
-			CP:      state.CP,
-		},
-		Code: sl,
-	}, nil
+	return state.CallCode(&target)
 }
 
 func jumpToCodeCell(state *vm.State, code *cell.Cell, trace *cell.Trace) error {
@@ -110,7 +104,22 @@ type refCodeOp struct {
 	serializeSuffix   func() *cell.Builder
 	deserializeSuffix func(*cell.Slice) error
 	action            func(*vm.State, []*cell.Cell, []*cell.Trace) error
+	single            func(*vm.State, *cell.Cell, *cell.Trace) error
 	refTraces         [4]*cell.Trace
+}
+
+// SingleRefAction exposes the stateless action of a 16-bit instruction
+// followed by exactly one reference. Suffix-bearing operations and operations
+// with multiple references continue to use their full decoder.
+func (op *refCodeOp) SingleRefAction() func(*vm.State, *cell.Cell, *cell.Trace) error {
+	if op.prefix.Bits != 16 || op.refsNum != 1 {
+		return nil
+	}
+	return op.single
+}
+
+func singleRefOp(name string, prefix helpers.BitPrefix, code *cell.Cell, action func(*vm.State, *cell.Cell, *cell.Trace) error) vm.OP {
+	return bindRefCodeOp(&refCodeOp{name: name, prefix: prefix, refsNum: 1, single: action}, code)
 }
 
 func newRefCodeOp(name string, prefix helpers.BitPrefix, refsCount int, action func(*vm.State, []*cell.Cell, []*cell.Trace) error) *refCodeOp {
@@ -199,6 +208,9 @@ func (op *refCodeOp) Interpret(state *vm.State) error {
 		if op.refs[i] == nil {
 			return vmerr.Error(vmerr.CodeInvalidOpcode, fmt.Sprintf("no references left for a %s instruction", op.name))
 		}
+	}
+	if op.single != nil {
+		return op.single(state, op.refs[0], op.refTraces[0])
 	}
 	return op.action(state, op.refs[:op.refsNum], op.refTraces[:op.refsNum])
 }

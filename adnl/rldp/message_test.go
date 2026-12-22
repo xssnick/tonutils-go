@@ -44,7 +44,8 @@ func TestRLDP_SendMessageWireFraming(t *testing.T) {
 			}
 			if decoder == nil {
 				var err error
-				decoder, err = createFECDecoder(part.FecType, part.TotalSize)
+				stream := decoderStream{totalSize: part.TotalSize}
+				decoder, err = stream.createFECDecoder(part.FecType)
 				if err != nil {
 					return err
 				}

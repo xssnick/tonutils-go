@@ -1,6 +1,7 @@
 package tlb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -92,32 +93,32 @@ type extraCurrencyEntry struct {
 	value *cell.Cell // raw leaf payload, VarUIntegerPos 32
 }
 
-// loadExtraCurrencyEntries returns raw dict entries ordered by dictionary walk.
-// Values are kept as raw payload cells so untouched entries can be re-stored
-// without changing their encoding.
-func loadExtraCurrencyEntries(d *cell.Dictionary) ([]extraCurrencyEntry, error) {
-	if d == nil || d.IsEmpty() {
-		return nil, nil
-	}
+// Preserve the raw payload of untouched currencies, including any trailing data.
+func forEachExtraCurrency(d *cell.Dictionary, visit func(uint32, *cell.Cell)) error {
+	var entryErr error
+	err := d.ForEachRaw(func(key []byte, value cell.Slice) error {
+		if entryErr != nil {
+			return nil
+		}
+		// Sub accepts caller-built dictionaries. A 31-bit key also occupies
+		// four bytes, so check the bit count before reading the first 32 bits.
+		if bits := d.GetKeySize(); bits < 32 {
+			entryErr = fmt.Errorf("failed to load extra currency id: %w", cell.ErrNotEnoughData(int(bits), 32))
+			return nil
+		}
 
-	items, err := d.LoadAll()
+		payload, err := value.ToCell()
+		if err != nil {
+			entryErr = fmt.Errorf("failed to capture extra currency value: %w", err)
+			return nil
+		}
+		visit(binary.BigEndian.Uint32(key), payload)
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to load extra currency dict: %w", err)
+		return fmt.Errorf("failed to load extra currency dict: %w", err)
 	}
-
-	entries := make([]extraCurrencyEntry, 0, len(items))
-	for _, item := range items {
-		key, err := item.Key.LoadUInt(32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load extra currency id: %w", err)
-		}
-		value, err := item.Value.ToCell()
-		if err != nil {
-			return nil, fmt.Errorf("failed to capture extra currency value: %w", err)
-		}
-		entries = append(entries, extraCurrencyEntry{key: uint32(key), value: value})
-	}
-	return entries, nil
+	return entryErr
 }
 
 // loadExtraCurrencyAmount parses a canonical positive VarUInteger 32 payload.
@@ -206,18 +207,20 @@ func subExtraCurrencyDicts(a, b *cell.Dictionary) (*cell.Dictionary, bool, error
 		return nil, false, nil
 	}
 
-	left, err := loadExtraCurrencyEntries(a)
-	if err != nil {
-		return nil, false, err
-	}
-	right, err := loadExtraCurrencyEntries(b)
+	var left []extraCurrencyEntry
+	err := forEachExtraCurrency(a, func(key uint32, value *cell.Cell) {
+		left = append(left, extraCurrencyEntry{key: key, value: value})
+	})
 	if err != nil {
 		return nil, false, err
 	}
 
-	rightByKey := make(map[uint32]*cell.Cell, len(right))
-	for _, e := range right {
-		rightByKey[e.key] = e.value
+	rightByKey := make(map[uint32]*cell.Cell)
+	err = forEachExtraCurrency(b, func(key uint32, value *cell.Cell) {
+		rightByKey[key] = value
+	})
+	if err != nil {
+		return nil, false, err
 	}
 
 	result := cell.NewDict(32)

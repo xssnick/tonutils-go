@@ -230,3 +230,15 @@ func assertPushRefErrorCode(t *testing.T, err error, want int64) {
 		t.Fatalf("error = %v, want VM error %d", err, want)
 	}
 }
+
+func TestPushRefPrefixOwnership(t *testing.T) {
+	a, b := PUSHREF(nil), PUSHREF(nil)
+	a.Prefixes[0].Data[0] = 0
+	a.Prefixes[0].Bits = 0
+	for _, op := range []*OpPUSHREF{b, PUSHREF(nil)} {
+		prefix := op.Prefixes[0]
+		if prefix.Bits != 8 || prefix.Data[0] != 0x88 {
+			t.Fatal("PUSHREF instances share mutable prefixes")
+		}
+	}
+}

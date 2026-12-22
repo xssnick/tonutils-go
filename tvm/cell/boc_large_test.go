@@ -564,10 +564,10 @@ func BenchmarkLargeBOCHashIndex(b *testing.B) {
 			}
 			for j, hash := range hashes {
 				s.cellList = append(s.cellList, largeBOCItem{hash: hash})
-				s.cellIndex.set(hash, uint32(j), s)
+				s.cellIndex.set(largeBOCHashFingerprint(hash), uint32(j), s)
 			}
 			for _, hash := range hashes {
-				if _, ok := s.cellIndex.get(hash, s); !ok {
+				if _, ok := s.cellIndex.get(largeBOCHashFingerprint(hash), hash, s); !ok {
 					b.Fatal("missing record")
 				}
 			}

@@ -81,8 +81,10 @@ type BBRv2Options struct {
 }
 
 type BBRv2Controller struct {
-	limiter *TokenBucket
-	opts    BBRv2Options
+	limiter   *TokenBucket
+	opts      BBRv2Options
+	partRate  atomic.Int64
+	fastStart bool // RLDPv2 can measure the initial flight using per-symbol feedback.
 
 	// Accumulators for input deltas
 	_total   atomic.Int64
@@ -181,6 +183,26 @@ func NewBBRv2Controller(l *TokenBucket, o BBRv2Options) *BBRv2Controller {
 	return c
 }
 
+// seedPacing runs only during construction, before publishing the client.
+// Raise the refill rate, but never add tokens or import the other flow's
+// congestion window, loss counters, or RTT samples.
+func (c *BBRv2Controller) seedPacing(rate int64) {
+	start := c.pacingRate.Load()
+	if c.opts.MaxRate > 0 {
+		rate = min(rate, c.opts.MaxRate)
+	}
+	if rate <= start {
+		return
+	}
+	if start <= math.MaxInt64/8 {
+		rate = min(rate, 8*start)
+	}
+	c.btlbw.Store(rate)
+	c.pacingRate.Store(rate)
+	c.hiInflight.Store(rateToInflight(rate, c.minRTT.Load()))
+	c.limiter.SetRate(rate)
+}
+
 func applyBBRDefaults(o *BBRv2Options) {
 	if o.BtlBwWindowSec == 0 {
 		o.BtlBwWindowSec = 10
@@ -266,14 +288,16 @@ func (c *BBRv2Controller) OnNewSendBurst() {
 }
 
 func (c *BBRv2Controller) ObserveDelta(total, recv int64) {
-	if total == 0 {
+	if total == 0 && recv == 0 {
 		return
 	}
 	c.markActive(nowMs())
 	c._total.Add(total)
 	c._recv.Add(recv)
 	c._samples.Add(1)
-	c.maybeUpdate()
+	if total != 0 {
+		c.maybeUpdate()
+	}
 }
 
 func (c *BBRv2Controller) ObserveRTT(rttMs int64) {
@@ -304,8 +328,22 @@ func (c *BBRv2Controller) maybeUpdate() {
 	now := nowMs()
 
 	last := c.lastProc.Load()
-	if last+c.opts.MinSampleMs > now {
-		return
+	// The first large RLDPv2 flight can finish before a regular sample.
+	// Wait at least half a window and two measured RTTs. Later samples
+	// and senders without enough feedback keep the normal cadence.
+	const firstFlightBytes = 64 << 10
+	early := now-last < c.opts.MinSampleMs
+	if early {
+		if !c.fastStart || now-last < c.opts.MinSampleMs/2 ||
+			c.lastSampleTot.Load() != 0 || c.minRTTProvisional.Load() ||
+			now-last < 2*c.minRTT.Load() {
+			return
+		}
+		// Let the regular window handle sparse or lossy feedback.
+		total, received := c._total.Load(), c._recv.Load()
+		if received < firstFlightBytes || total-received > total/50 {
+			return
+		}
 	}
 	if !c.lastProc.CompareAndSwap(last, now) {
 		return
@@ -346,7 +384,13 @@ func (c *BBRv2Controller) maybeUpdate() {
 		const minAckForRateUpdate = 128 * 1024
 		// Fast peers keep the short sampling path. Smaller ACK windows are averaged
 		// long enough to update slower peers without amplifying ACK compression.
-		if acked >= minAckForRateUpdate {
+		if early {
+			// Bound the effect of a compressed initial ACK train.
+			if acked >= firstFlightBytes && lost <= total/50 {
+				c.updateBtlBw(min(ackRate, 2*c.btlbw.Load()), now)
+			}
+			c.rateAckTs.Store(now)
+		} else if acked >= minAckForRateUpdate {
 			c.rateAcked.Store(0)
 			c.rateAckTs.Store(now)
 			c.updateBtlBw(ackRate, now)
@@ -365,6 +409,24 @@ func (c *BBRv2Controller) maybeUpdate() {
 	}
 
 	c.checkProbeRTT(now, acked)
+	// A per-part delivery interval excludes the quiet time between
+	// sequential requests. It can raise the estimate but cannot by
+	// itself declare a plateau or override loss and ProbeRTT controls.
+	if rate := c.partRate.Swap(0); rate > 0 && lost <= total/50 && c.state.Load() != 3 {
+		rate = min(rate, 2*c.btlbw.Load())
+		if c.opts.MaxRate > 0 {
+			rate = min(rate, c.opts.MaxRate)
+		}
+		if rate > c.btlbw.Load() {
+			c.btlbw.Store(rate)
+		}
+		if c.state.Load() == 0 {
+			hi := rateToInflight(min(2*rate, 2*c.pacingRate.Load()), max(c.minRTT.Load(), 1))
+			if hi > c.hiInflight.Load() {
+				c.hiInflight.Store(hi)
+			}
+		}
+	}
 	lossRate := c.updateModelAndRate(now)
 
 	if BBRLogger != nil && now-c.dbgLast.Load() >= 1000 {
@@ -388,6 +450,15 @@ func (c *BBRv2Controller) resetForNewFlow(now int64) {
 	c.fullBWCount.Store(0)
 	c.lossTotal.Store(0)
 	c.lossLost.Store(0)
+	// A partial pre-idle sample must not be timed against the new flight.
+	c.lastProc.Store(now)
+	c._total.Store(0)
+	c._recv.Store(0)
+	c._samples.Store(0)
+	c.partRate.Store(0)
+	// The next ACK refreshes the feedback timestamp, but it cannot
+	// validate the delivery rate measured before the idle period.
+	c.deliveryRate.Store(0)
 	c.rateAcked.Store(0)
 	c.rateAckTs.Store(now)
 	c.minRTTProvisional.Store(true)
@@ -451,31 +522,27 @@ func (c *BBRv2Controller) updateBtlBw(sample int64, now int64) {
 	// the flag marks the current state, the grace window covers acks for data sent right after it was set
 	appLimited := c.appLimited.Load() || now < c.appLimitedUntil.Load()
 
-	if !appLimited {
-		cur := c.btlbw.Load()
-		if sample > cur {
-			c.btlbw.Store(sample)
-		}
-
-		// full bandwidth reached
-		if cur > 0 {
-			if float64(sample) < float64(cur)*1.25 {
-				if c.fullBWCount.Add(1) >= 3 && c.fullBW.Load() == 0 {
-					c.fullBW.Store(cur)
-				}
-			} else {
-				c.fullBWCount.Store(0)
-				c.fullBW.Store(0)
-				c.btlbw.Store(max64(cur, sample))
-			}
-		}
+	// A delivery sample is still a lower bound on the path capacity
+	// during short gaps between requests. It cannot indicate a plateau.
+	cur := c.btlbw.Load()
+	if sample > cur {
+		c.btlbw.Store(sample)
 	}
-
-	// an app-limited window carries no information about the path, so it must not age the max either;
-	// the window still moves, otherwise it banks up and fires once the peer starts asking again
 	if appLimited {
+		// Do not age the max or bank decay during gaps between requests.
 		c.lastBtlBwDecay.Store(now)
 		return
+	}
+
+	if cur > 0 {
+		if float64(sample) < float64(cur)*1.25 {
+			if c.fullBWCount.Add(1) >= 3 && c.fullBW.Load() == 0 {
+				c.fullBW.Store(cur)
+			}
+		} else {
+			c.fullBWCount.Store(0)
+			c.fullBW.Store(0)
+		}
 	}
 
 	// Soft decay of an overly old max (emulates a time window)

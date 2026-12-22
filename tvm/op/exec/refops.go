@@ -20,96 +20,80 @@ func init() {
 }
 
 func CALLREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("CALLREF", helpers.BytesPrefix(0xDB, 0x3C), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
-		cont, err := loadContinuationFromCodeCell(state, refs[0], traces[0])
-		if err != nil {
-			return err
-		}
-		return state.Call(cont)
-	}), code)
+	return singleRefOp("CALLREF", helpers.BytesPrefix(0xDB, 0x3C), code, callCodeCell)
 }
 
 func JMPREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("JMPREF", helpers.BytesPrefix(0xDB, 0x3D), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
-		return jumpToCodeCell(state, refs[0], traces[0])
-	}), code)
+	return singleRefOp("JMPREF", helpers.BytesPrefix(0xDB, 0x3D), code, jumpToCodeCell)
 }
 
 func JMPREFDATA(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("JMPREFDATA", helpers.BytesPrefix(0xDB, 0x3E), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("JMPREFDATA", helpers.BytesPrefix(0xDB, 0x3E), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		var target cell.Slice
-		if err := state.Cells.BeginParseIntoWithTrace(refs[0], traces[0], &target); err != nil {
+		if err := state.Cells.BeginParseIntoWithTrace(ref, trace, &target); err != nil {
 			return err
 		}
 		if err := pushCurrentCode(state); err != nil {
 			return err
 		}
 		return state.JumpToCode(&target, state.CP)
-	}), code)
+	})
 }
 
 func IFREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFREF", helpers.BytesPrefix(0xE3, 0x00), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFREF", helpers.BytesPrefix(0xE3, 0x00), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		cond, err := state.Stack.PopBool()
 		if err != nil {
 			return err
 		}
 		if cond {
-			cont, err := loadContinuationFromCodeCell(state, refs[0], traces[0])
-			if err != nil {
-				return err
-			}
-			return state.Call(cont)
+			return callCodeCell(state, ref, trace)
 		}
 		return nil
-	}), code)
+	})
 }
 
 func IFNOTREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFNOTREF", helpers.BytesPrefix(0xE3, 0x01), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFNOTREF", helpers.BytesPrefix(0xE3, 0x01), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		cond, err := state.Stack.PopBool()
 		if err != nil {
 			return err
 		}
 		if !cond {
-			cont, err := loadContinuationFromCodeCell(state, refs[0], traces[0])
-			if err != nil {
-				return err
-			}
-			return state.Call(cont)
+			return callCodeCell(state, ref, trace)
 		}
 		return nil
-	}), code)
+	})
 }
 
 func IFJMPREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFJMPREF", helpers.BytesPrefix(0xE3, 0x02), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFJMPREF", helpers.BytesPrefix(0xE3, 0x02), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		cond, err := state.Stack.PopBool()
 		if err != nil {
 			return err
 		}
 		if cond {
-			return jumpToCodeCell(state, refs[0], traces[0])
+			return jumpToCodeCell(state, ref, trace)
 		}
 		return nil
-	}), code)
+	})
 }
 
 func IFNOTJMPREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFNOTJMPREF", helpers.BytesPrefix(0xE3, 0x03), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFNOTJMPREF", helpers.BytesPrefix(0xE3, 0x03), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		cond, err := state.Stack.PopBool()
 		if err != nil {
 			return err
 		}
 		if !cond {
-			return jumpToCodeCell(state, refs[0], traces[0])
+			return jumpToCodeCell(state, ref, trace)
 		}
 		return nil
-	}), code)
+	})
 }
 
 func IFREFELSE(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFREFELSE", helpers.BytesPrefix(0xE3, 0x0D), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFREFELSE", helpers.BytesPrefix(0xE3, 0x0D), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		if err := checkStackDepth(state, 2); err != nil {
 			return err
 		}
@@ -123,17 +107,14 @@ func IFREFELSE(code *cell.Cell) vm.OP {
 			return err
 		}
 		if cond {
-			cont, err = loadContinuationFromCodeCell(state, refs[0], traces[0])
-			if err != nil {
-				return err
-			}
+			return callCodeCell(state, ref, trace)
 		}
 		return state.Call(cont)
-	}), code)
+	})
 }
 
 func IFELSEREF(code *cell.Cell) vm.OP {
-	return bindRefCodeOp(newRefCodeOp("IFELSEREF", helpers.BytesPrefix(0xE3, 0x0E), 1, func(state *vm.State, refs []*cell.Cell, traces []*cell.Trace) error {
+	return singleRefOp("IFELSEREF", helpers.BytesPrefix(0xE3, 0x0E), code, func(state *vm.State, ref *cell.Cell, trace *cell.Trace) error {
 		if err := checkStackDepth(state, 2); err != nil {
 			return err
 		}
@@ -147,13 +128,10 @@ func IFELSEREF(code *cell.Cell) vm.OP {
 			return err
 		}
 		if !cond {
-			cont, err = loadContinuationFromCodeCell(state, refs[0], traces[0])
-			if err != nil {
-				return err
-			}
+			return callCodeCell(state, ref, trace)
 		}
 		return state.Call(cont)
-	}), code)
+	})
 }
 
 func IFREFELSEREF(codeTrue, codeFalse *cell.Cell) vm.OP {
@@ -166,10 +144,6 @@ func IFREFELSEREF(codeTrue, codeFalse *cell.Cell) vm.OP {
 		if cond {
 			ref, trace = refs[0], traces[0]
 		}
-		cont, err := loadContinuationFromCodeCell(state, ref, trace)
-		if err != nil {
-			return err
-		}
-		return state.Call(cont)
+		return callCodeCell(state, ref, trace)
 	}), codeTrue, codeFalse)
 }

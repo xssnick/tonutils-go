@@ -285,7 +285,7 @@ func BenchmarkSendPreparedCustomMessageBuild(b *testing.B) {
 			b.ResetTimer()
 
 			for i := 0; i < b.N; i++ {
-				packet, packets, err := a.buildRequestMaySplitWire(prepared.Wire(), false)
+				packet, packets, err := a.buildRequestMaySplitWire(prepared.Wire(), false, nil)
 				if err != nil {
 					b.Fatal(err)
 				}

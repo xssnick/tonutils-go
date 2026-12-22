@@ -31,6 +31,21 @@ func pushTestInts(t *testing.T, stack *vm.Stack, first, count int64) {
 	}
 }
 
+// Opcode operands have been popped, but a failed charge must leave every
+// stack argument in place, including the bottom entry below the arguments.
+func assertUnmovedArgs(t *testing.T, state *vm.State, first, count int64) {
+	t.Helper()
+	if int64(state.Stack.Len()) != count {
+		t.Fatalf("stack depth after out of gas = %d, want %d", state.Stack.Len(), count)
+	}
+	for i := count - 1; i >= 0; i-- {
+		n, err := state.Stack.PopIntFinite()
+		if err != nil || n.Int64() != first+i {
+			t.Fatalf("argument %d = %v, err=%v, want %d", i, n, err, first+i)
+		}
+	}
+}
+
 func TestRegisteredExecOpsInstantiate(t *testing.T) {
 	if len(vm.List) == 0 {
 		t.Fatal("expected exec package to register opcode getters")
@@ -280,13 +295,7 @@ func TestTryAdditionalErrorStackEffects(t *testing.T) {
 		if state.Reg.C[2] != oldC2 {
 			t.Fatalf("TRYARGS out-of-gas mutated c2")
 		}
-		if state.Stack.Len() != 1 {
-			t.Fatalf("expected only residual stack after out-of-gas, stack len=%d", state.Stack.Len())
-		}
-		residual, err := state.Stack.PopIntFinite()
-		if err != nil || residual.Int64() != 99 {
-			t.Fatalf("unexpected residual: %v err=%v", residual, err)
-		}
+		assertUnmovedArgs(t, state, 99, 34)
 	})
 }
 
@@ -610,13 +619,7 @@ func TestCallContinuationAdditionalErrorStackEffects(t *testing.T) {
 		if state.Reg.C[0] != oldC0 {
 			t.Fatalf("CALLCCARGS out-of-gas mutated c0")
 		}
-		if state.Stack.Len() != 1 {
-			t.Fatalf("expected only residual stack after out-of-gas, stack len=%d", state.Stack.Len())
-		}
-		residual, err := state.Stack.PopIntFinite()
-		if err != nil || residual.Int64() != 99 {
-			t.Fatalf("unexpected residual: %v err=%v", residual, err)
-		}
+		assertUnmovedArgs(t, state, 99, 34)
 	})
 
 	t.Run("CallXVarArgsShortStackPreservesValues", func(t *testing.T) {
@@ -724,13 +727,7 @@ func TestCallContinuationAdditionalErrorStackEffects(t *testing.T) {
 		if state.Reg.C[0] != oldC0 {
 			t.Fatalf("CALLCCVARARGS out-of-gas mutated c0")
 		}
-		if state.Stack.Len() != 1 {
-			t.Fatalf("expected only residual stack after out-of-gas, stack len=%d", state.Stack.Len())
-		}
-		residual, err := state.Stack.PopIntFinite()
-		if err != nil || residual.Int64() != 99 {
-			t.Fatalf("unexpected residual: %v err=%v", residual, err)
-		}
+		assertUnmovedArgs(t, state, 99, 34)
 	})
 
 	t.Run("CallCCArgsRejectsTruncatedSuffix", func(t *testing.T) {
@@ -1017,6 +1014,23 @@ func TestArgsBlessAdditionalStackAndDecodeEdges(t *testing.T) {
 }
 
 func TestArgsBlessStackGasOutOfGas(t *testing.T) {
+	t.Run("SetContArgsIncludesCapturedStack", func(t *testing.T) {
+		state := newTestState()
+		state.Gas = vm.GasWithLimit(1)
+		captured := vm.NewStack()
+		pushTestInts(t, captured, 0, vm.FreeStackDepth)
+		pushTestInts(t, state.Stack, 99, 3)
+		target := &testContinuation{data: &vm.ControlData{Stack: captured, NumArgs: 2}}
+		if err := state.Stack.PushOwnedContinuation(target); err != nil {
+			t.Fatal(err)
+		}
+		assertVMErrCode(t, SETCONTARGS(2, -1).Interpret(state), vmerr.CodeOutOfGas)
+		assertUnmovedArgs(t, state, 99, 3)
+		if captured.Len() != vm.FreeStackDepth || target.data.NumArgs != 2 || state.Gas.Used() != 2 {
+			t.Fatalf("captured depth=%d arity=%d gas=%d", captured.Len(), target.data.NumArgs, state.Gas.Used())
+		}
+	})
+
 	t.Run("SetContVarArgsCopyStackOutOfGas", func(t *testing.T) {
 		state := newTestState()
 		state.Gas = vm.Gas{}
@@ -1036,13 +1050,7 @@ func TestArgsBlessStackGasOutOfGas(t *testing.T) {
 		}
 
 		assertVMErrCode(t, SETCONTVARARGS().Interpret(state), vmerr.CodeOutOfGas)
-		if state.Stack.Len() != 1 {
-			t.Fatalf("expected only residual stack after out-of-gas, stack len=%d", state.Stack.Len())
-		}
-		residual, err := state.Stack.PopIntFinite()
-		if err != nil || residual.Int64() != 99 {
-			t.Fatalf("unexpected residual: %v err=%v", residual, err)
-		}
+		assertUnmovedArgs(t, state, 99, 34)
 	})
 
 	t.Run("ReturnArgsCopyStackOutOfGas", func(t *testing.T) {
@@ -1089,13 +1097,7 @@ func TestArgsBlessStackGasOutOfGas(t *testing.T) {
 		}
 
 		assertVMErrCode(t, BLESSVARARGS().Interpret(state), vmerr.CodeOutOfGas)
-		if state.Stack.Len() != 1 {
-			t.Fatalf("expected only residual stack after out-of-gas, stack len=%d", state.Stack.Len())
-		}
-		residual, err := state.Stack.PopIntFinite()
-		if err != nil || residual.Int64() != 99 {
-			t.Fatalf("unexpected residual: %v err=%v", residual, err)
-		}
+		assertUnmovedArgs(t, state, 99, 34)
 	})
 }
 

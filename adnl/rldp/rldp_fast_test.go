@@ -425,16 +425,12 @@ func BenchmarkMessageCustomParseNoCopy(b *testing.B) {
 
 func BenchmarkHandleMessagePartV2ExistingStream(b *testing.B) {
 	transferID := make([]byte, 32)
-	finishedAt := time.Now()
-	stream := &decoderStream{
-		finishedAt:     &finishedAt,
-		lastCompleteAt: finishedAt.Add(time.Hour),
-		msgBuf:         NewQueue(1),
-	}
+	receipt := &completedTransfer{expiresAt: time.Now().Add(time.Hour)}
+	receipt.lastCompleteMS.Store(time.Now().Add(time.Hour).UnixMilli())
 	client := &RLDP{
-		adnl:        noopADNL{},
-		recvStreams: map[[32]byte]*decoderStream{[32]byte(transferID): stream},
-		stats:       &clientStats{},
+		adnl:               noopADNL{},
+		completedTransfers: map[[32]byte]*completedTransfer{[32]byte(transferID): receipt},
+		stats:              &clientStats{},
 	}
 	part := MessagePartV2{TransferID: transferID}
 

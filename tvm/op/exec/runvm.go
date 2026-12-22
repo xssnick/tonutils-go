@@ -97,13 +97,11 @@ func runChildVMWithMode(state *vm.State, mode int) error {
 	}
 	stackSize := int(stackSizeVal)
 
-	childStack := vm.NewStack()
-	if stackSize > 0 {
-		if err = childStack.MoveFrom(state.Stack, stackSize); err != nil {
-			return err
-		}
+	if err = state.ConsumeStackGasLen(stackSize); err != nil {
+		return err
 	}
-	if err = state.ConsumeStackGas(childStack); err != nil {
+	childStack, err := state.Stack.SplitTop(stackSize, 0)
+	if err != nil {
 		return err
 	}
 

@@ -62,7 +62,7 @@ func RunGetMethod(params RunMethodParams, maxGas int64) (*RunResult, error) {
 	if res == nil {
 		return nil, fmt.Errorf("failed to execute tvm, req: %s, %s", hex.EncodeToString(boc), req.Dump())
 	}
-	defer C.free(res)
+	defer C.string_destroy((*C.char)(res))
 
 	sz := *(*C.uint32_t)(res)
 	data := C.GoBytes(unsafe.Pointer(uintptr(res)+4), C.int(sz))

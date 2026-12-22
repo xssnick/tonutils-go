@@ -48,7 +48,10 @@ func TestTVMCrossEmulatorTonOpsVersionAuditShardSelection(t *testing.T) {
 	t.Setenv("TVM_TONOPS_VERSION_AUDIT_SHARDS", "4")
 	t.Setenv("TVM_TONOPS_VERSION_AUDIT_SHARD", "3")
 	got := tonOpsVersionCrossEmulatorVersions(t)
-	want := []int{3, 7, 11, 15}
+	var want []int
+	for version := 3; version <= vm.MaxSupportedGlobalVersion; version += 4 {
+		want = append(want, version)
+	}
 	if len(got) != len(want) {
 		t.Fatalf("sharded version selection = %v, want %v", got, want)
 	}

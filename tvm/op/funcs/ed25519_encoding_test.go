@@ -49,25 +49,34 @@ func TestSignatureCheckCanonicalREncoding(t *testing.T) {
 		} {
 			for _, op := range []vm.OP{CHKSIGNU(), CHKSIGNS()} {
 				t.Run(fmt.Sprintf("v%d/%s/%s", version, op.SerializeText(), tc.name), func(t *testing.T) {
-					state := newFuncTestState(t, nil)
-					state.GlobalVersion = version
-					state.SignatureCheckAlwaysSucceed = tc.always
-					var data any = new(big.Int).SetBytes(message)
-					if op.SerializeText() == "CHKSIGNS" {
-						data = cell.BeginCell().MustStoreSlice(message, 256).ToSlice()
-					}
-					pushFuncTestStack(t, state, data,
-						cell.BeginCell().MustStoreSlice(tc.signature, 512).ToSlice(),
-						new(big.Int).SetBytes(tc.public))
+					for _, prepared := range []bool{false, true} {
+						state := newFuncTestState(t, nil)
+						if prepared {
+							var err error
+							state.Ed25519Key, err = vm.PrepareEd25519Key(tc.public)
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+						state.GlobalVersion = version
+						state.SignatureCheckAlwaysSucceed = tc.always
+						var data any = new(big.Int).SetBytes(message)
+						if op.SerializeText() == "CHKSIGNS" {
+							data = cell.BeginCell().MustStoreSlice(message, 256).ToSlice()
+						}
+						pushFuncTestStack(t, state, data,
+							cell.BeginCell().MustStoreSlice(tc.signature, 512).ToSlice(),
+							new(big.Int).SetBytes(tc.public))
 
-					if err := op.Interpret(state); err != nil {
-						t.Fatal(err)
-					}
-					if got, err := state.Stack.PopBool(); err != nil || got != tc.want {
-						t.Fatalf("signature result = %t, error = %v, want %t", got, err, tc.want)
-					}
-					if state.Stack.Len() != 0 {
-						t.Fatal("signature check left extra operands")
+						if err := op.Interpret(state); err != nil {
+							t.Fatal(err)
+						}
+						if got, err := state.Stack.PopBool(); err != nil || got != tc.want {
+							t.Fatalf("signature result = %t, error = %v, want %t", got, err, tc.want)
+						}
+						if state.Stack.Len() != 0 {
+							t.Fatal("signature check left extra operands")
+						}
 					}
 				})
 			}

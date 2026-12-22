@@ -215,7 +215,16 @@ func commonSlicePrefix(a, b *Slice, limit uint) (uint, error) {
 		return 0, ErrNotEnoughData(int(a.BitsLeft()), int(limit))
 	}
 
+	// A dictionary fork typically differs within the first few bits.
+	// Use a single unaligned read per key for a long initial window.
 	matched := uint(0)
+	if limit >= 64 && b.BitsLeft() >= 64 {
+		diff := dictDataWord(a.cell.data, uint(a.bitStart)) ^ dictDataWord(b.cell.data, uint(b.bitStart))
+		if diff != 0 {
+			return uint(bits.LeadingZeros64(diff)), nil
+		}
+		matched = 64
+	}
 	for matched < limit {
 		chunk := min(uint(64), limit-matched)
 		aVal, err := preloadSliceUIntAt(a, matched, chunk)
@@ -328,6 +337,12 @@ func dictLabelSliceSameBit(data *Slice, bitLen uint) (uint64, bool, error) {
 		return 0, true, nil
 	}
 
+	if bitLen >= 64 && data.BitsLeft() >= 64 {
+		word := dictDataWord(data.cell.data, uint(data.bitStart))
+		if word != 0 && word != ^uint64(0) {
+			return 0, false, nil
+		}
+	}
 	first, err := data.BitAt(0)
 	if err != nil {
 		return 0, false, err
@@ -373,22 +388,23 @@ func storeDictLabel(b *Builder, data *Slice, keyLen uint) error {
 	}
 
 	if shortLength <= longLen {
-		if err := b.StoreUInt(0, 1); err != nil {
+		// hml_short: zero, ln one bits, zero. ln <= bitsLen <= 10.
+		// Header and label fit in 22 bits together.
+		value, err := data.PreloadUInt(ln)
+		if err != nil {
 			return err
 		}
-		if err := b.StoreSameBit(true, ln); err != nil {
+		header := (uint64(1)<<ln - 1) << (ln + 1)
+		if err := b.StoreUInt(header|value, 2*ln+2); err != nil {
 			return err
 		}
-		if err := b.StoreUInt(0, 1); err != nil {
-			return err
-		}
-		return b.storeSliceFromSlice(data, ln)
+		return data.SkipBits(ln)
 	}
 
-	if err := b.StoreUInt(0b10, 2); err != nil {
-		return err
+	if ln>>bitsLen != 0 {
+		return ErrTooBigValue
 	}
-	if err := b.StoreUInt(uint64(ln), bitsLen); err != nil {
+	if err := b.StoreUInt(0b10<<bitsLen|uint64(ln), bitsLen+2); err != nil {
 		return err
 	}
 	return b.storeSliceFromSlice(data, ln)

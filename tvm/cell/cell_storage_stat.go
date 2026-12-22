@@ -1,6 +1,9 @@
 package cell
 
-import "bytes"
+import (
+	"bytes"
+	"errors"
+)
 
 // StorageStat describes the cells reachable from one or more roots.
 // InternalRefs counts every traversed edge, including roots. Cells and Bits
@@ -15,7 +18,7 @@ type StorageStat struct {
 
 // storageSeenSet is the dedup memo of CellStorageStat as an open-addressed
 // table instead of a map[Hash]struct{}: the key is already a cryptographic
-// hash, so a slot carries four of its bytes as a fingerprint and the full
+// hash, so a slot carries its four-byte TableFingerprint and the full
 // 32-byte compare happens only on a candidate hit, against the cached hash of
 // the stored cell. Entries hold the visited cell rather than a copy of its
 // hash — the cell outlives the set anyway, and eight bytes per entry keep the
@@ -42,7 +45,7 @@ const seenSetWideGrowFrom = 4096
 const storageSeenMaxPresizedCells = 1 << 20
 
 type storageSeenSet struct {
-	// slots hold usageCellFingerprint(hash)<<32 | entry index+1; zero is empty.
+	// slots hold TableFingerprint(hash)<<32 | entry index+1; zero is empty.
 	slots []uint64
 	cells []*Cell
 	// growAt is the entry count at which slots must grow, kept here rather
@@ -77,7 +80,7 @@ func (s *storageSeenSet) contains(hash Hash) bool {
 	if s.slots == nil {
 		return false
 	}
-	fingerprint := usageCellFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -101,7 +104,7 @@ func (s *storageSeenSet) addIfAbsent(c *Cell, hash Hash) bool {
 		s.cells = make([]*Cell, 0, 32)
 		s.growAt = 32
 	}
-	fingerprint := usageCellFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -158,6 +161,12 @@ func (s *storageSeenSet) grow() {
 		s.slots[pos] = slot
 	}
 }
+
+// ErrCellStorageStatProofBoundary is returned by CellStorageStat when its walk
+// loads a pruned branch of a virtualized Merkle proof: a cell that stands in
+// for content the proof left out and has no size of its own to count. A pruned
+// branch that is not virtualized is content, and is counted.
+var ErrCellStorageStatProofBoundary = errors.New("storage stat walk reached a pruned branch of a virtualized proof")
 
 // CellStorageStat incrementally counts ordinary cell storage and the part of a
 // Merkle proof that lies outside a ReadSet. Cells shared by multiple
@@ -290,6 +299,14 @@ func (s *CellStorageStat) walk(c *Cell, countCell, countProof bool, read *ReadSe
 	loaded, err := c.load()
 	if err != nil {
 		return err
+	}
+	// The reference sizes a cell through load_cell_slice_special
+	// (NewCellStorageStat::dfs), which raises VmVirtError on a pruned branch
+	// standing in for content a proof left out. The special flag keeps the
+	// test off every ordinary cell.
+	if loaded.IsSpecial() && loaded.GetType() == PrunedCellType &&
+		loaded.IsVirtualized() && loaded.currentEffectiveLevel() < loaded.ActualLevel() {
+		return ErrCellStorageStatProofBoundary
 	}
 	if countCell {
 		s.stat.Bits += uint64(loaded.BitsSize())

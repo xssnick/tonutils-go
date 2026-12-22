@@ -26,7 +26,7 @@ func INDEXVAR() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
-			v, err := tup.Index(int(idx))
+			v, err := tup.RawIndex(int(idx))
 			if err != nil {
 				return err
 			}

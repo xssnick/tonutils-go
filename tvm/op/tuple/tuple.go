@@ -36,6 +36,9 @@ func execMakeTuple(state *vm.State, count int) error {
 		return vmerr.Error(vmerr.CodeStackUnderflow)
 	}
 
+	if err := state.ConsumeTupleGasLen(count); err != nil {
+		return err
+	}
 	vals := make([]any, count)
 	for i := 0; i < count; i++ {
 		val, err := state.Stack.PopAny()
@@ -46,5 +49,5 @@ func execMakeTuple(state *vm.State, count int) error {
 	}
 
 	newTuple := tuplepkg.NewTupleOwned(vals)
-	return state.PushTupleCharged(newTuple)
+	return state.Stack.PushTuple(newTuple)
 }

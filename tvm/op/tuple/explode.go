@@ -33,19 +33,8 @@ func execExplode(state *vm.State, max int) error {
 	}
 
 	length := tup.Len()
-	for i := 0; i < length; i++ {
-		val, err := tup.Index(i)
-		if err != nil {
-			return err
-		}
-		if err = state.Stack.PushAny(val); err != nil {
-			return err
-		}
-	}
-
-	if err := state.ConsumeTupleGasLen(length); err != nil {
+	if err = unpackTuple(state, tup, length); err != nil {
 		return err
 	}
-
 	return state.Stack.PushSmallInt(int64(length))
 }

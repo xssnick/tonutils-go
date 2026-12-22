@@ -4,15 +4,17 @@ package adnl
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-func listenBatchTestUDP(t *testing.T, network, address string) *net.UDPConn {
+func listenBatchTestUDP(t testing.TB, network, address string) *net.UDPConn {
 	t.Helper()
 	conn, err := net.ListenPacket(network, address)
 	if err != nil {
@@ -34,6 +36,41 @@ func batchTestReceiveSlots(count, size int) []*UDPPacket {
 		packets[i] = &UDPPacket{data: make([]byte, size)}
 	}
 	return packets
+}
+
+func TestADNLCustomMessageBurstHint(t *testing.T) {
+	sender := newPreparedSendPeer(t, true)
+	conn := newBatchTestPacketConn()
+	addr := conn.LocalAddr()
+	s := newBatchTestSyncConn(conn, &batchTestConn{}, 3)
+	defer s.closeConn()
+	peer := &peerConn{server: &Gateway{reader: &SingleNetManager{conn: s}}, addr: unsafe.Pointer(&addr)}
+	w := newWriter(peer, nil)
+	w.queue = s
+	sender.adnl.writer = w
+
+	ctx := context.Background()
+	more := WithMorePackets(ctx)
+	if err := sender.adnl.SendCustomMessage(more, MessagePing{}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := PrepareCustomMessage(MessagePing{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.adnl.SendPreparedCustomMessage(more, prepared); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.adnl.SendCustomMessage(ctx, MessagePing{}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		p := <-s.chWrite
+		if p.more != (i < 2) {
+			t.Errorf("packet %d has more=%v", i, p.more)
+		}
+		p.release()
+	}
 }
 
 func TestUDPPacketBatchRoundTrip(t *testing.T) {
@@ -78,7 +115,7 @@ func TestUDPPacketBatchRoundTrip(t *testing.T) {
 				}
 			}
 			for i := range udpBatchSize {
-				if tx.txBuffers[i][0] != nil || tx.tx[i].Addr != nil || rx.rxBuffers[i][0] != nil || rx.rx[i].Addr != nil {
+				if tx.txBuffers[i] != nil || tx.tx[i].Addr != nil || tx.tx[i].Buffers != nil || rx.rxBuffers[i][0] != nil || rx.rx[i].Addr != nil {
 					t.Fatal("batch descriptors retained packet storage")
 				}
 			}
@@ -165,5 +202,31 @@ func TestUDPPacketBatchTruncatedAndErrors(t *testing.T) {
 	}
 	if n, err := tx.writeBatch([]syncPacket{{buf: []byte{1}, addr: receiver.LocalAddr()}}); n != 0 || !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("closed socket returned count=%d, err=%v", n, err)
+	}
+}
+
+// Measure the syscall and descriptor costs of control datagrams separately
+// from the multi-datagram GSO/GRO benchmarks.
+func BenchmarkUDPBatchSingleton(b *testing.B) {
+	for _, mode := range []string{"mmsg", "WriteTo"} {
+		b.Run(mode, func(b *testing.B) {
+			sender := listenBatchTestUDP(b, "udp4", "127.0.0.1:0")
+			receiver := listenBatchTestUDP(b, "udp4", "127.0.0.1:0")
+			tx := newPacketBatchConn(sender).(*udpPacketBatchConn)
+			if mode == "mmsg" {
+				tx.writer = nil
+			}
+			if err := sender.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+				b.Fatal(err)
+			}
+
+			packets := []syncPacket{{addr: receiver.LocalAddr(), buf: make([]byte, 160)}}
+			b.ReportAllocs()
+			for b.Loop() {
+				if n, err := tx.writeBatch(packets); n != 1 || err != nil {
+					b.Fatalf("send: %d, %v", n, err)
+				}
+			}
+		})
 	}
 }

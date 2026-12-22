@@ -1,10 +1,10 @@
 package tlb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
-	"sort"
 
 	"github.com/xssnick/tonutils-go/internal/fee"
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -63,22 +63,19 @@ func (c BlockchainConfig) All() map[int32]*cell.Cell {
 		return nil
 	}
 
-	kvs, err := c.Root.AsDict(32).LoadAll()
+	// A full masterchain config typically has several dozen parameters.
+	res := make(map[int32]*cell.Cell, 32)
+	err := c.Root.AsDict(32).ForEachRaw(func(key []byte, value cell.Slice) error {
+		ref, err := value.LoadRefCell()
+		if err != nil {
+			return err
+		}
+		res[int32(binary.BigEndian.Uint32(key))] = ref
+		return nil
+	})
 	if err != nil {
 		return nil
 	}
-
-	res := make(map[int32]*cell.Cell, len(kvs))
-
-	for _, kv := range kvs {
-		ref, loadErr := kv.Value.LoadRefCell()
-		if loadErr != nil {
-			return nil
-		}
-
-		res[int32(kv.Key.MustLoadInt(32))] = ref
-	}
-
 	return res
 }
 
@@ -108,28 +105,14 @@ func (c BlockchainConfig) GetStoragePrices(now uint32) (*ConfigStoragePrices, er
 	if err != nil {
 		return nil, err
 	}
-	var best *ConfigStoragePrices
-	var bestSince uint32
 
-	for i := range entries {
-		price := entries[i]
-		if now != 0 && price.ValidSince > now {
-			continue
+	for i := len(entries) - 1; i >= 0; i-- {
+		if now == 0 || entries[i].ValidSince <= now {
+			price := entries[i]
+			return &price, nil
 		}
-		if best != nil && price.ValidSince <= bestSince {
-			continue
-		}
-
-		priceCopy := price
-		best = &priceCopy
-		bestSince = price.ValidSince
 	}
-
-	if best == nil {
-		return nil, fmt.Errorf("no active storage prices for time %d", now)
-	}
-
-	return best, nil
+	return nil, fmt.Errorf("no active storage prices for time %d", now)
 }
 
 func (c BlockchainConfig) ComputeStorageFee(masterchain bool, lastPaid, now uint32, bits, cells uint64) (*big.Int, error) {
@@ -200,34 +183,33 @@ func (c BlockchainConfig) getStoragePricesEntries() ([]ConfigStoragePrices, erro
 		return nil, err
 	}
 
-	entries, err := cfg.Prices.LoadAll()
+	// The unsigned dictionary key is ValidSince, so the walk already
+	// produces the chronological order required by ComputeStorageFee.
+	var prices []ConfigStoragePrices
+	var entryErr error
+	err = cfg.Prices.ForEachRaw(func(key []byte, value cell.Slice) error {
+		// Keep walking so a later malformed branch takes priority.
+		if entryErr != nil {
+			return nil
+		}
+
+		validSince := binary.BigEndian.Uint32(key)
+		var price ConfigStoragePrices
+		if err := LoadFromCell(&price, &value); err != nil {
+			entryErr = fmt.Errorf("failed to decode storage prices entry %d: %w", validSince, err)
+		} else if price.ValidSince != validSince {
+			entryErr = fmt.Errorf("invalid storage prices entry %d: valid_since=%d", validSince, price.ValidSince)
+		} else {
+			prices = append(prices, price)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load storage prices dict: %w", err)
 	}
-
-	prices := make([]ConfigStoragePrices, 0, len(entries))
-	for _, entry := range entries {
-		key, err := entry.Key.LoadUInt(32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to decode storage prices key: %w", err)
-		}
-
-		var price ConfigStoragePrices
-		if err = LoadFromCell(&price, entry.Value.Copy()); err != nil {
-			return nil, fmt.Errorf("failed to decode storage prices entry %d: %w", key, err)
-		}
-
-		validSince := uint32(key)
-		if price.ValidSince != validSince {
-			return nil, fmt.Errorf("invalid storage prices entry %d: valid_since=%d", validSince, price.ValidSince)
-		}
-
-		prices = append(prices, price)
+	if entryErr != nil {
+		return nil, entryErr
 	}
-
-	sort.Slice(prices, func(i, j int) bool {
-		return prices[i].ValidSince < prices[j].ValidSince
-	})
 	return prices, nil
 }
 

@@ -85,7 +85,7 @@ func TestTVMMatchesF88111AsInMsgParams(t *testing.T) {
 }
 
 func TestTVMOpcodeMatcherSlowPathLongestPrefix(t *testing.T) {
-	machine := &TVM{}
+	machine := &TVM{dispatches: new(opcodeDispatches)}
 	dispatch := newOpcodeDispatch()
 	machine.dispatches[vm.MaxSupportedGlobalVersion] = dispatch
 	shortPrefix := cell.BeginCell().MustStoreUInt(0xa5, 8).EndCell().MustBeginParse()

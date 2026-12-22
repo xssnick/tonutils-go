@@ -282,3 +282,40 @@ func errorAs(err error, target interface{}) bool {
 	}
 	return false
 }
+
+func TestSetExtendSharesNoMutableStorage(t *testing.T) {
+	var tup Tuple
+	if err := tup.SetExtend(2, big.NewInt(7)); err != nil {
+		t.Fatal(err)
+	}
+	if tup.Len() != 3 || tup.IsNull() {
+		t.Fatalf("expected a tuple of length 3, got %d", tup.Len())
+	}
+	original := tup.Copy()
+	if err := tup.SetExtend(2, big.NewInt(8)); err != nil {
+		t.Fatal(err)
+	}
+	if err := tup.SetExtend(254, cell.BeginCell()); err != nil {
+		t.Fatal(err)
+	}
+	if tup.Len() != 255 || !tup.NeedsValueSnapshot() {
+		t.Fatal("expected an extended tuple containing mutable data")
+	}
+	if original.Len() != 3 || original.NeedsValueSnapshot() {
+		t.Fatal("original tuple was modified")
+	}
+	if v, err := original.Index(2); err != nil || v.(*big.Int).Int64() != 7 {
+		t.Fatalf("original slot = %v err=%v", v, err)
+	}
+	if v, err := tup.Index(2); err != nil || v.(*big.Int).Int64() != 8 {
+		t.Fatalf("updated slot = %v err=%v", v, err)
+	}
+	if v, err := tup.Index(253); err != nil || v != nil {
+		t.Fatalf("gap slot = %v err=%v", v, err)
+	}
+	for _, idx := range []int{-1, 255} {
+		if code, _ := vmerr.ErrorCode(tup.SetExtend(idx, nil)); code != vmerr.CodeRangeCheck {
+			t.Fatalf("index %d: code=%d", idx, code)
+		}
+	}
+}

@@ -1,0 +1,4 @@
+# to_cell_hash from_path loaded pruned first_to_path merkle_depth (first-visit DFS order of the right builder)
+290a31a901b8eedb3d3984b0405a987cdb1e925662006c2e8fdc31aa4b67f3b2 0.0.0.3.1 1 0 0.0.0.0 2
+2d8b81e70bd404c612a42f179da0b329e5b2df2418b9e72096828bb8914f08ad 0.0 1 1 0.0.0.1 2
+6c7055a12bf885c223ee0e398cf6cded0f7aff05f6674e118b37b1dc1ded7d39 0.0.0.3 1 1 0.0.0.2 2

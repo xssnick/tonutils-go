@@ -24,7 +24,10 @@ func paddedInlineBits(actual uint, mod uint) uint {
 }
 
 func init() {
-	vm.List = append(vm.List, func() vm.OP { return PUSHSLICEINLINE(cell.BeginCell().ToSlice()) })
+	empty := cell.BeginCell().ToSlice()
+	vm.List = append(vm.List, func() vm.OP {
+		return &OpPUSHSLICEINLINE{Prefixed: pushSliceInlinePrefixed, value: empty, form: "SHORT"}
+	})
 }
 
 var pushSliceInlinePrefixed = helpers.NewPrefixed(
