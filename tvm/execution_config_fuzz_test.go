@@ -80,6 +80,7 @@ func TestExecutionConfigGlobalVersionValidatesRange(t *testing.T) {
 		{version: 16, want: 16},
 		{version: 17, want: 17},
 		{version: 18, want: 18},
+		{version: 19, want: 19},
 		{version: vm.MaxSupportedGlobalVersion + 1, want: vm.MaxSupportedGlobalVersion},
 	} {
 		cfg := testPreparedBlockchainConfigWithVersion(t, tc.version)

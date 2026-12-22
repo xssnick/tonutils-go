@@ -4,8 +4,11 @@ import "github.com/xssnick/tonutils-go/tvm/vmerr"
 
 // Gas prices constants.
 const (
-	GasInfinite               int64 = 1<<63 - 1
-	MaxSupportedGlobalVersion       = 18
+	GasInfinite int64 = 1<<63 - 1
+
+	// MaxSupportedGlobalVersion 19 only adds compact Merkle updates to the block
+	// format. TVM and transaction rules are the same as in version 18.
+	MaxSupportedGlobalVersion = 19
 
 	CellLoadGasPrice           = 100
 	CellReloadGasPrice         = 25
