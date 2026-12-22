@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,13 +73,14 @@ func cmuFuzzIterations(t *testing.T, fallback int) int {
 }
 
 // cmuVerdict renders an apply outcome the way the reference prints it, down
-// to the class of a rejection.
+// to the class of a rejection: the new state, a previous-state proof that
+// lacks a cell the update opens, or an update that is refused for itself.
 func cmuVerdict(root *Cell, err error) string {
 	switch {
 	case err == nil:
 		return cmuApplyLine(root)
 	case errors.Is(err, ErrMerkleUpdateSourcePruned):
-		return "EXCEPTION"
+		return cmuSourcePrunedExpect
 	default:
 		return "ERR"
 	}
@@ -88,8 +90,8 @@ func cmuReferenceVerdict(line string) string {
 	switch {
 	case strings.HasPrefix(line, "OK "):
 		return line
-	case strings.HasPrefix(line, "EXCEPTION"):
-		return "EXCEPTION"
+	case line == cmuSourcePrunedExpect:
+		return cmuSourcePrunedExpect
 	default:
 		return "ERR"
 	}
@@ -153,6 +155,81 @@ func TestCompactMerkleUpdateOracleGenerate(t *testing.T) {
 	t.Logf("reference applied %d tree-shaped and %d dictionary-shaped updates generated here, each over the old state and over a proof of its opened cells", shapes, dicts)
 }
 
+// TestCompactMerkleUpdateOracleIncompleteProof takes one opened cell out of
+// the previous-state proof of updates generated here and has the reference
+// apply them over it. The reference refuses with the line it keeps for a proof
+// that falls short, and the apply here has to land in the class that says the
+// same: the proof, not the update, is what cannot be judged.
+func TestCompactMerkleUpdateOracleIncompleteProof(t *testing.T) {
+	oracle := newCMUOracle(t)
+
+	cases, refused := cmuFuzzIterations(t, 40), 0
+	for i := 0; i < cases; i++ {
+		rnd := rand.New(rand.NewSource(int64(5000 + i)))
+		c := newCMUDictCase(t, 1+rnd.Intn(3000), 1+rnd.Intn(300), int64(6000+i))
+		name := fmt.Sprintf("dict/%d", i)
+
+		build, err := c.rs.CreateCompactMerkleUpdateApplied(c.to, 0)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+
+		// The root is the proof's own body and cannot be pruned out of it.
+		rootHash := c.from.HashKey()
+		var opened []Hash
+		for _, hash := range build.OldVisited {
+			if hash != rootHash {
+				opened = append(opened, hash)
+			}
+		}
+		if len(opened) == 0 {
+			// A transition that changes nothing below the root leaves no
+			// opened cell to take out.
+			continue
+		}
+
+		carried := cmuHashSet(build.OldVisited)
+		delete(carried, opened[rnd.Intn(len(opened))])
+		proof, err := c.from.CreateHashUsageProof(func(hash Hash) bool {
+			_, ok := carried[hash]
+			return ok
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		line := oracle.run(t, "mu-apply", "--from-proof", oracle.file(t, proof), oracle.file(t, build.Update))
+		if line != cmuSourcePrunedExpect {
+			t.Fatalf("%s: reference apply over a proof without an opened cell: %s, want %s", name, line, cmuSourcePrunedExpect)
+		}
+
+		// What is judged is the bytes the reference was handed.
+		update, err := FromBOC(build.Update.ToBOC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for mode, apply := range map[string]func(ctx context.Context, from, update *Cell) (*Cell, error){
+			"verified": ApplyCompactMerkleUpdate, "hinted": ApplyCompactMerkleUpdateHinted,
+		} {
+			virtual, err := UnwrapProofVirtualized(proof, rootHash[:])
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := apply(context.Background(), virtual, update)
+			if got := cmuVerdict(root, err); got != cmuReferenceVerdict(line) {
+				t.Fatalf("%s, %s apply over a proof without an opened cell: %s (%v), reference: %s", name, mode, got, err, line)
+			}
+			checkCMUApply(t, name+" "+mode, cmuNoCancel(apply), virtual, update, line)
+		}
+		refused++
+	}
+	if refused*2 < cases {
+		t.Fatalf("only %d of %d generated updates opened a cell below the root", refused, cases)
+	}
+	t.Logf("reference and both applies refused %d updates over a previous-state proof lacking one opened cell", refused)
+}
+
 // TestCompactMerkleUpdateOracleScenarios has the reference generate fresh
 // scenarios — random trees with pruned branches and nested proofs, and
 // dictionaries — and requires its outcome of every one: apply, header,
@@ -191,16 +268,16 @@ func TestCompactMerkleUpdateOracleScenarios(t *testing.T) {
 
 		from, update, to := c.cell(t, c.From, false), c.cell(t, c.Update, false), c.cell(t, c.To, false)
 		checkCMUHeader(t, update, c.ExpectHeader)
-		checkCMUApply(t, name, ApplyCompactMerkleUpdate, from, update, c.ExpectApply)
-		checkCMUApply(t, name+" hinted", ApplyCompactMerkleUpdateHinted, from, update, c.ExpectApply)
-		checkCMUApply(t, name+" lazy", ApplyCompactMerkleUpdate, c.cell(t, c.From, true), update, c.ExpectApply)
+		checkCMUApply(t, name, cmuNoCancel(ApplyCompactMerkleUpdate), from, update, c.ExpectApply)
+		checkCMUApply(t, name+" hinted", cmuNoCancel(ApplyCompactMerkleUpdateHinted), from, update, c.ExpectApply)
+		checkCMUApply(t, name+" lazy", cmuNoCancel(ApplyCompactMerkleUpdate), c.cell(t, c.From, true), update, c.ExpectApply)
 
 		fromHash := cmuHash(t, c.FromHash)
 		proof, err := UnwrapProofVirtualized(c.cell(t, c.FromProof, false), fromHash[:])
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkCMUApply(t, name+" proof-backed", ApplyCompactMerkleUpdate, proof, update, c.ExpectApply)
+		checkCMUApply(t, name+" proof-backed", cmuNoCancel(ApplyCompactMerkleUpdate), proof, update, c.ExpectApply)
 
 		// And back: the same scenario replayed over a record here must give an
 		// update the reference accepts.
@@ -359,7 +436,7 @@ func TestCompactMerkleUpdateOracleMutations(t *testing.T) {
 		line := oracle.apply(t, seed.fromFile, oracle.file(t, mutated))
 		want := cmuReferenceVerdict(line)
 		for mode, apply := range map[string]func(from, update *Cell) (*Cell, error){
-			"verified": ApplyCompactMerkleUpdate, "hinted": ApplyCompactMerkleUpdateHinted,
+			"verified": cmuNoCancel(ApplyCompactMerkleUpdate), "hinted": cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 		} {
 			root, err := apply(seed.from, parsed[0])
 			if got := cmuVerdict(root, err); got != want {
@@ -379,10 +456,10 @@ func TestCompactMerkleUpdateOracleMutations(t *testing.T) {
 				classes[msg]++
 			}
 		}
-		if want == "ERR" || want == "EXCEPTION" {
-			rejected++
-		} else {
+		if strings.HasPrefix(want, "OK ") {
 			accepted++
+		} else {
+			rejected++
 		}
 	}
 	t.Logf("%d mutated updates: %d accepted by both with the same state, %d rejected by both (%d with the reference's message)",
@@ -408,7 +485,7 @@ func BenchmarkCompactMerkleUpdateCorpus(b *testing.B) {
 		rs, to := cmuReplay(b, c)
 
 		for name, apply := range map[string]func(from, update *Cell) (*Cell, error){
-			"apply": ApplyCompactMerkleUpdate, "apply_hinted": ApplyCompactMerkleUpdateHinted,
+			"apply": cmuNoCancel(ApplyCompactMerkleUpdate), "apply_hinted": cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 		} {
 			b.Run(name, func(b *testing.B) {
 				b.ReportAllocs()

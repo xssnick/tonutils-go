@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -35,6 +36,16 @@ const (
 	// is orders of magnitude below it, and a longer one pays for its tables as
 	// the walks actually reach cells.
 	compactMerkleUpdatePresize = 1 << 16
+
+	// compactApplyCancelStride is how many old-state cells the apply descends
+	// into between two looks at its context while those cells are in memory, a
+	// power of two. The reference looks at its token on every cell. A cell that
+	// has to be loaded gets the same here, because the load may wait on a store
+	// and a look is nothing next to it. A resident cell costs the walk a few
+	// hundred nanoseconds, of which a look on each would be a visible share, and
+	// one look in 64 bounds the reaction to an ended context by 63 further
+	// resident cells: microseconds.
+	compactApplyCancelStride = 64
 )
 
 // Error classes of the state update helpers. Every error they return wraps
@@ -53,6 +64,10 @@ var (
 	// ErrMerkleUpdateSourceLoad marks a previous-state cell that failed to
 	// load. It is a local failure and says nothing about the update.
 	ErrMerkleUpdateSourceLoad = errors.New("failed to load previous state cell")
+	// ErrMerkleUpdateCanceled marks a compact apply interrupted through its
+	// context. The error wraps the context's own error as well, and says
+	// nothing about the update: the apply did not reach a verdict.
+	ErrMerkleUpdateCanceled = errors.New("merkle update apply canceled")
 	// ErrCompactMerkleUpdateTooBig is the class of the generator's failure when
 	// the old-state bitmap would exceed CompactMerkleUpdateMaxOldBits. The
 	// error itself is a *CompactMerkleUpdateTooBigError.
@@ -245,13 +260,18 @@ func (h MerkleUpdateHeader) CheckNewRoot(root *Cell) error {
 // through ApplyCompactMerkleUpdate. For a MERKLE_UPDATE the old root is checked
 // against the header first, which gives ErrMerkleUpdateRootMismatch its meaning
 // for both formats; the rest is ApplyMerkleUpdate with its own untyped errors.
-func ApplyAnyMerkleUpdate(from, update *Cell) (*Cell, error) {
+//
+// ctx interrupts a compact apply only, as described at
+// ApplyCompactMerkleUpdate. A MERKLE_UPDATE is applied to the end whatever ctx
+// says: its walk is bounded by the source proof the update itself carries, and
+// the reference gives MerkleUpdate::apply no cancellation token either.
+func ApplyAnyMerkleUpdate(ctx context.Context, from, update *Cell) (*Cell, error) {
 	loaded, err := update.load()
 	if err != nil {
 		return nil, fmt.Errorf("%w: failed to load cell: %w", ErrMerkleUpdateInvalid, err)
 	}
 	if !loaded.IsSpecial() {
-		return ApplyCompactMerkleUpdate(from, loaded)
+		return ApplyCompactMerkleUpdate(ctx, from, loaded)
 	}
 
 	if loaded.GetType() == MerkleUpdateCellType && loaded.Level() == 0 && from.Level() == 0 {
@@ -280,13 +300,24 @@ func ApplyAnyMerkleUpdate(from, update *Cell) (*Cell, error) {
 // from it. Use ApplyCompactMerkleUpdateHinted when the precondition stated
 // there is known to hold.
 //
+// ctx interrupts the walk of from, which is the part of an apply whose cost
+// the update does not bound by its own size: a lazy previous state reads one
+// cell from its store per 1 bit. It is looked at where the reference checks
+// its cancellation token (CompactMerkleUpdateApply::dfs_from), ahead of a cell
+// a 1 bit descends into — every such cell that has to be loaded, as the
+// reference does, and among the resident ones the first and every
+// compactApplyCancelStride-th after it — and nowhere else: an apply that got
+// past the walk finishes, and one whose context ended loads nothing more. An
+// interrupted apply returns no root and an error that wraps both
+// ErrMerkleUpdateCanceled and ctx.Err().
+//
 // Errors wrap ErrMerkleUpdateInvalid (the update is malformed or inconsistent
 // with from), ErrMerkleUpdateRootMismatch (from is not the root the header
 // names), ErrMerkleUpdateSourcePruned (a 1 bit on a cell pruned by the
-// previous-state proof) or ErrMerkleUpdateSourceLoad (a previous-state cell
-// failed to load).
-func ApplyCompactMerkleUpdate(from, update *Cell) (*Cell, error) {
-	return applyCompactMerkleUpdate(from, update, false)
+// previous-state proof), ErrMerkleUpdateSourceLoad (a previous-state cell
+// failed to load) or ErrMerkleUpdateCanceled (ctx ended during the walk).
+func ApplyCompactMerkleUpdate(ctx context.Context, from, update *Cell) (*Cell, error) {
+	return applyCompactMerkleUpdate(ctx, from, update, false)
 }
 
 // ApplyCompactMerkleUpdateHinted is ApplyCompactMerkleUpdate without a single
@@ -305,11 +336,11 @@ func ApplyCompactMerkleUpdate(from, update *Cell) (*Cell, error) {
 // Under the precondition the two functions return equal trees and equal
 // verdicts: a substituted child is accepted only after its level mask and its
 // hash and depth at every level matched the pruned branch that named it.
-func ApplyCompactMerkleUpdateHinted(from, update *Cell) (*Cell, error) {
-	return applyCompactMerkleUpdate(from, update, true)
+func ApplyCompactMerkleUpdateHinted(ctx context.Context, from, update *Cell) (*Cell, error) {
+	return applyCompactMerkleUpdate(ctx, from, update, true)
 }
 
-func applyCompactMerkleUpdate(from, update *Cell, hinted bool) (*Cell, error) {
+func applyCompactMerkleUpdate(ctx context.Context, from, update *Cell, hinted bool) (*Cell, error) {
 	if from.Level() != 0 {
 		return nil, merkleUpdateRootMismatch("original root has non-zero level")
 	}
@@ -347,6 +378,7 @@ func applyCompactMerkleUpdate(from, update *Cell, hinted bool) (*Cell, error) {
 
 	applier := compactMerkleUpdateApplier{
 		compactApplyTables: tables,
+		ctx:                ctx,
 		chunks:             oldCompact.chunks,
 		hinted:             hinted,
 	}
@@ -434,6 +466,12 @@ func (t *compactApplyTables) release() {
 
 type compactMerkleUpdateApplier struct {
 	*compactApplyTables
+
+	// ctx interrupts the old-state walk, which looks at it ahead of every cell
+	// it has to load and otherwise once per compactApplyCancelStride cells it
+	// descends into; descents counts them.
+	ctx      context.Context
+	descents uint32
 
 	chunks []compactOldChunk
 	// chunk and pos address the next bitmap bit. The reader moves to the next
@@ -606,6 +644,18 @@ func (a *compactMerkleUpdateApplier) walkOld(c *Cell) error {
 		return nil
 	}
 
+	// The reference checks its token at this very point (dfs_from), ahead of
+	// the load that may go to a store. A cell that needs that load is looked at
+	// every time, so no load follows the end of the context; a resident one
+	// once per stride. The first descent looks either way, so an apply under a
+	// context that is already over descends into nothing.
+	if c.IsLazy() || a.descents&(compactApplyCancelStride-1) == 0 {
+		if err := a.ctx.Err(); err != nil {
+			return compactApplyCanceledError(err)
+		}
+	}
+	a.descents++
+
 	loaded, err := c.load()
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrMerkleUpdateSourceLoad, err)
@@ -632,6 +682,10 @@ func compactSourcePrunedError(hash Hash) error {
 
 func compactUnknownPrunedError(hash Hash) error {
 	return fmt.Errorf("%w: unknown prunned branch %X", ErrMerkleUpdateInvalid, hash[:])
+}
+
+func compactApplyCanceledError(cause error) error {
+	return fmt.Errorf("%w: %w", ErrMerkleUpdateCanceled, cause)
 }
 
 // build rebuilds one right-side cell at the given Merkle depth.

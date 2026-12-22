@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -118,7 +119,7 @@ func TestCompactMerkleUpdateRoundTrip(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !cmuHoldsPrunedData(from) {
-				root, err := ApplyAnyMerkleUpdate(from, classic)
+				root, err := ApplyAnyMerkleUpdate(context.Background(), from, classic)
 				if err != nil {
 					t.Fatalf("classic apply: %v", err)
 				}
@@ -138,7 +139,7 @@ func cmuCheckLazyApply(t *testing.T, from, to *Cell, build CompactMerkleUpdateBu
 	t.Helper()
 
 	for mode, apply := range map[string]func(from, update *Cell) (*Cell, error){
-		"verified": ApplyCompactMerkleUpdate, "hinted": ApplyCompactMerkleUpdateHinted,
+		"verified": cmuNoCancel(ApplyCompactMerkleUpdate), "hinted": cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 	} {
 		loader := newPreparedLoader(from)
 		root, err := apply(loader.lazyRoot(from), build.Update)
@@ -313,9 +314,9 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 	}
 
 	t.Run("root mismatch", func(t *testing.T) {
-		_, err := ApplyCompactMerkleUpdate(c.to, update)
+		_, err := ApplyCompactMerkleUpdate(context.Background(), c.to, update)
 		only("another root", err, ErrMerkleUpdateRootMismatch)
-		_, err = ApplyAnyMerkleUpdate(c.to, update)
+		_, err = ApplyAnyMerkleUpdate(context.Background(), c.to, update)
 		only("another root, any", err, ErrMerkleUpdateRootMismatch)
 
 		header, err := UnpackMerkleUpdateHeader(update)
@@ -331,14 +332,14 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = ApplyAnyMerkleUpdate(c.to, classic)
+		_, err = ApplyAnyMerkleUpdate(context.Background(), c.to, classic)
 		only("classic, another root", err, ErrMerkleUpdateRootMismatch)
 	})
 
 	t.Run("local load failure", func(t *testing.T) {
 		loader := newPreparedLoader(c.from)
 		loader.missing[victim] = true
-		_, err := ApplyCompactMerkleUpdate(loader.lazyRoot(c.from), update)
+		_, err := ApplyCompactMerkleUpdate(context.Background(), loader.lazyRoot(c.from), update)
 		only("missing cell", err, ErrMerkleUpdateSourceLoad)
 		if !errors.Is(err, ErrLazyRefNotFound) {
 			t.Fatalf("loader error is not carried: %v", err)
@@ -362,7 +363,7 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = ApplyCompactMerkleUpdate(virtual, update)
+		_, err = ApplyCompactMerkleUpdate(context.Background(), virtual, update)
 		only("pruned 1 bit", err, ErrMerkleUpdateSourcePruned)
 	})
 
@@ -382,7 +383,7 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 		}
 		expect := func(name string, forged *Cell, reason string) {
 			t.Helper()
-			for _, apply := range []func(from, update *Cell) (*Cell, error){ApplyCompactMerkleUpdate, ApplyCompactMerkleUpdateHinted} {
+			for _, apply := range []func(from, update *Cell) (*Cell, error){cmuNoCancel(ApplyCompactMerkleUpdate), cmuNoCancel(ApplyCompactMerkleUpdateHinted)} {
 				_, err := apply(c.from, forged)
 				only(name, err, ErrMerkleUpdateInvalid)
 				if !strings.Contains(err.Error(), reason) {
@@ -413,7 +414,7 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 		}
 		collect(c.from)
 		padded, paddedSize := cmuReferenceBitmap(c.from, all)
-		root, err := ApplyCompactMerkleUpdate(c.from, forge(padded, paddedSize))
+		root, err := ApplyCompactMerkleUpdate(context.Background(), c.from, forge(padded, paddedSize))
 		if err != nil || root.HashKey() != c.to.HashKey() {
 			t.Fatalf("padded bitmap: %v", err)
 		}
@@ -456,12 +457,12 @@ func TestCompactMerkleUpdateErrorClasses(t *testing.T) {
 		}
 
 		loader := newPreparedLoader(c.from)
-		_, err = ApplyCompactMerkleUpdate(loader.lazyRoot(c.from), chunks(CompactMerkleUpdateMaxOldBits+1))
+		_, err = ApplyCompactMerkleUpdate(context.Background(), loader.lazyRoot(c.from), chunks(CompactMerkleUpdateMaxOldBits+1))
 		only("over the cap", err, ErrMerkleUpdateInvalid)
 		if !strings.Contains(err.Error(), "invalid old_compact format: too big old compact") || loader.loadCount() != 0 {
 			t.Fatalf("over the cap: %v after %d loads", err, loader.loadCount())
 		}
-		_, err = ApplyCompactMerkleUpdate(c.from, chunks(CompactMerkleUpdateMaxOldBits))
+		_, err = ApplyCompactMerkleUpdate(context.Background(), c.from, chunks(CompactMerkleUpdateMaxOldBits))
 		only("at the cap", err, ErrMerkleUpdateInvalid)
 		if !strings.Contains(err.Error(), "extra bits in old_compact") {
 			t.Fatalf("at the cap: %v", err)
@@ -516,10 +517,10 @@ func TestCompactMerkleUpdateHintedPrecondition(t *testing.T) {
 	forged := update.copyWithOwnedData()
 	forged.setRef(1, right)
 
-	if _, err = ApplyCompactMerkleUpdate(c.from, forged); !errors.Is(err, ErrMerkleUpdateInvalid) {
+	if _, err = ApplyCompactMerkleUpdate(context.Background(), c.from, forged); !errors.Is(err, ErrMerkleUpdateInvalid) {
 		t.Fatalf("default apply over a forged hash: %v", err)
 	}
-	root, err := ApplyCompactMerkleUpdateHinted(c.from, forged)
+	root, err := ApplyCompactMerkleUpdateHinted(context.Background(), c.from, forged)
 	if err != nil {
 		t.Fatalf("hinted apply: %v", err)
 	}
@@ -569,7 +570,7 @@ func TestCompactMerkleUpdateAppliedOwnership(t *testing.T) {
 		index(update)
 
 		for mode, apply := range map[string]func(from, update *Cell) (*Cell, error){
-			"verified": ApplyCompactMerkleUpdate, "hinted": ApplyCompactMerkleUpdateHinted,
+			"verified": cmuNoCancel(ApplyCompactMerkleUpdate), "hinted": cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 		} {
 			root, err := apply(from, update)
 			if err != nil {

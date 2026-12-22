@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -291,7 +292,7 @@ func cmuCheckBuild(tb testing.TB, name string, from, to *Cell, build CompactMerk
 
 	plain := from.WithoutTrace()
 	for mode, apply := range map[string]func(from, update *Cell) (*Cell, error){
-		"verified": ApplyCompactMerkleUpdate, "hinted": ApplyCompactMerkleUpdateHinted,
+		"verified": cmuNoCancel(ApplyCompactMerkleUpdate), "hinted": cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 	} {
 		root, err := apply(plain, update)
 		if err != nil {
@@ -326,7 +327,7 @@ func cmuCheckBuild(tb testing.TB, name string, from, to *Cell, build CompactMerk
 	if err != nil {
 		tb.Fatalf("%s: unwrap old state proof: %v", name, err)
 	}
-	root, err := ApplyCompactMerkleUpdate(virtual, update)
+	root, err := ApplyCompactMerkleUpdate(context.Background(), virtual, update)
 	if err != nil {
 		tb.Fatalf("%s: proof-backed apply: %v", name, err)
 	}

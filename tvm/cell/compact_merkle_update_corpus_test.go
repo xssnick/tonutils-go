@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,9 +14,10 @@ import (
 )
 
 // The corpus is the output of the C++ reference (CompactMerkleUpdate at
-// 8fc6da30) run over generated scenarios: every expectation below is what the
-// reference printed, not what this package computes. testdata holds a small
-// representative subset; cmuCorpusEnv points the same tests at the full set.
+// 8fc6da30, and byte for byte the same files at 54b29f2a) run over generated
+// scenarios: every expectation below is what the reference printed, not what
+// this package computes. testdata holds a small representative subset;
+// cmuCorpusEnv points the same tests at the full set.
 const (
 	cmuCorpusDir = "testdata/compact_merkle_update"
 	// cmuCorpusEnv names a directory holding manifest.json and the case
@@ -23,6 +25,14 @@ const (
 	cmuCorpusEnv = "TONUTILS_CMU_CORPUS"
 	// cmuOracleEnv names the reference binary used by the differential tests.
 	cmuOracleEnv = "TONUTILS_CMU_ORACLE"
+
+	// cmuSourcePrunedExpect is the whole line the reference prints for an apply
+	// that descends into a cell its previous-state proof pruned: the message
+	// of the VmVirtError the virtualized cell throws, which
+	// CompactMerkleUpdateApply::apply returns as its status. A right-side
+	// pruned branch that names nothing is a different rejection, of the update
+	// itself, and reads "unknown prunned branch" followed by a hash.
+	cmuSourcePrunedExpect = "ERR prunned branch"
 )
 
 type cmuCase struct {
@@ -49,6 +59,11 @@ type cmuCase struct {
 	BitmapOnes        int    `json:"bitmap_ones"`
 	EstimateRight     uint64 `json:"estimate_right"`
 	RightMeasureBytes uint64 `json:"right_measure_bytes"`
+
+	// ExpectProofMissing is the reference apply over FromProofMissing. The
+	// committed manifest does not carry it; a corpus written by the reference
+	// tool does.
+	ExpectProofMissing string `json:"expect_apply_from_proof_missing"`
 
 	dir string
 }
@@ -137,7 +152,7 @@ func cmuApplyLine(root *Cell) string {
 // package must report for it.
 func cmuErrorClass(expect string) error {
 	switch {
-	case strings.HasPrefix(expect, "EXCEPTION VmVirtError"):
+	case expect == cmuSourcePrunedExpect:
 		return ErrMerkleUpdateSourcePruned
 	case strings.Contains(expect, "old hash mismatch"),
 		strings.Contains(expect, "old depth mismatch"),
@@ -194,8 +209,14 @@ func checkCMUApply(t *testing.T, name string, apply func(from, update *Cell) (*C
 		}
 		return
 	}
-	if class := cmuErrorClass(expect); !errors.Is(err, class) {
+	class := cmuErrorClass(expect)
+	if !errors.Is(err, class) {
 		t.Fatalf("%s: error %q is not of class %q, reference: %s", name, err, class, expect)
+	}
+	if class == ErrMerkleUpdateSourcePruned {
+		// The reference's text is the message of its virtualization exception;
+		// the error here names the proof and the cell it lacks instead.
+		return
 	}
 	if msg, ok := strings.CutPrefix(expect, "ERR "); ok && !strings.Contains(err.Error(), msg) {
 		t.Fatalf("%s: error %q does not carry the reference message %q", name, err, msg)
@@ -210,17 +231,17 @@ func TestCompactMerkleUpdateCorpusApply(t *testing.T) {
 				update := c.cell(t, c.Update, false)
 
 				checkCMUHeader(t, update, c.ExpectHeader)
-				checkCMUApply(t, "apply", ApplyAnyMerkleUpdate, from, update, c.ExpectApply)
+				checkCMUApply(t, "apply", cmuNoCancel(ApplyAnyMerkleUpdate), from, update, c.ExpectApply)
 				if !update.IsSpecial() {
-					checkCMUApply(t, "hinted apply", ApplyCompactMerkleUpdateHinted, from, update, c.ExpectApply)
-					checkCMUApply(t, "lazy apply", ApplyCompactMerkleUpdate, c.cell(t, c.From, true), update, c.ExpectApply)
+					checkCMUApply(t, "hinted apply", cmuNoCancel(ApplyCompactMerkleUpdateHinted), from, update, c.ExpectApply)
+					checkCMUApply(t, "lazy apply", cmuNoCancel(ApplyCompactMerkleUpdate), c.cell(t, c.From, true), update, c.ExpectApply)
 				}
 				if c.Group != "cmu_positive" {
 					return
 				}
 
 				to := c.cell(t, c.To, false)
-				applied, err := ApplyCompactMerkleUpdateHinted(from, update)
+				applied, err := ApplyCompactMerkleUpdateHinted(context.Background(), from, update)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -254,17 +275,23 @@ func TestCompactMerkleUpdateCorpusApply(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				checkCMUApply(t, "proof-backed apply", ApplyCompactMerkleUpdate, proof, update, c.ExpectApply)
-				checkCMUApply(t, "proof-backed hinted apply", ApplyCompactMerkleUpdateHinted, proof, update, c.ExpectApply)
+				checkCMUApply(t, "proof-backed apply", cmuNoCancel(ApplyCompactMerkleUpdate), proof, update, c.ExpectApply)
+				checkCMUApply(t, "proof-backed hinted apply", cmuNoCancel(ApplyCompactMerkleUpdateHinted), proof, update, c.ExpectApply)
 
 				if c.FromProofMissing != "" {
 					missing, err := UnwrapProofVirtualized(c.cell(t, c.FromProofMissing, false), fromHash[:])
 					if err != nil {
 						t.Fatal(err)
 					}
-					if _, err = ApplyCompactMerkleUpdate(missing, update); !errors.Is(err, ErrMerkleUpdateSourcePruned) {
-						t.Fatalf("apply over an incomplete proof: %v", err)
+					expect := c.ExpectProofMissing
+					if expect == "" {
+						// The committed manifest leaves the line out. The proof
+						// lacks a cell the bitmap opens, which the reference
+						// answers in one way only.
+						expect = cmuSourcePrunedExpect
 					}
+					checkCMUApply(t, "apply over an incomplete proof", cmuNoCancel(ApplyCompactMerkleUpdate), missing, update, expect)
+					checkCMUApply(t, "hinted apply over an incomplete proof", cmuNoCancel(ApplyCompactMerkleUpdateHinted), missing, update, expect)
 				}
 
 				old := c.cell(t, c.OldUpdate, false)
@@ -275,12 +302,12 @@ func TestCompactMerkleUpdateCorpusApply(t *testing.T) {
 					// state under a nested Merkle cell is virtualized one level
 					// too low while the source proof is walked, and the update is
 					// rejected. Real states have not carried such cells.
-					if _, err = ApplyAnyMerkleUpdate(from, old); err != nil {
+					if _, err = ApplyAnyMerkleUpdate(context.Background(), from, old); err != nil {
 						t.Logf("classic apply over pruned state data: %v", err)
 						return
 					}
 				}
-				checkCMUApply(t, "classic apply", ApplyAnyMerkleUpdate, from, old, c.ExpectApply)
+				checkCMUApply(t, "classic apply", cmuNoCancel(ApplyAnyMerkleUpdate), from, old, c.ExpectApply)
 			})
 		}
 	}

@@ -1,6 +1,7 @@
 package cell
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"testing"
@@ -53,7 +54,7 @@ func TestCompactMerkleUpdateKeptPrunedHashIsRecomputed(t *testing.T) {
 
 	// The precondition of the hinted apply does not hold, and it shows: the
 	// returned root does not hash to what it says.
-	root, err := ApplyCompactMerkleUpdateHinted(from, update)
+	root, err := ApplyCompactMerkleUpdateHinted(context.Background(), from, update)
 	if err != nil {
 		t.Fatalf("hinted apply: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestCompactMerkleUpdateKeptPrunedHashIsRecomputed(t *testing.T) {
 		t.Fatal("the forged hash did not reach the hinted result; the case tests nothing")
 	}
 
-	if _, err = ApplyCompactMerkleUpdate(from, update); !errors.Is(err, ErrMerkleUpdateInvalid) {
+	if _, err = ApplyCompactMerkleUpdate(context.Background(), from, update); !errors.Is(err, ErrMerkleUpdateInvalid) {
 		t.Fatalf("default apply over a forged kept pruned branch: %v", err)
 	}
 
@@ -76,8 +77,8 @@ func TestCompactMerkleUpdateKeptPrunedHashIsRecomputed(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, apply := range map[string]func(from, update *Cell) (*Cell, error){
-		"default": ApplyCompactMerkleUpdate,
-		"hinted":  ApplyCompactMerkleUpdateHinted,
+		"default": cmuNoCancel(ApplyCompactMerkleUpdate),
+		"hinted":  cmuNoCancel(ApplyCompactMerkleUpdateHinted),
 	} {
 		if root, err = apply(from, update); err != nil {
 			t.Fatalf("%s apply of the honest update: %v", name, err)
@@ -402,7 +403,7 @@ func TestCompactMerkleUpdateLibraryNodeInOldCompact(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = ApplyCompactMerkleUpdate(from, forged)
+	_, err = ApplyCompactMerkleUpdate(context.Background(), from, forged)
 	const want = "invalid merkle update: failed to load library cell (no vm_state_interface available)"
 	if !errors.Is(err, ErrMerkleUpdateInvalid) || err.Error() != want {
 		t.Fatalf("library node in old_compact: %v", err)

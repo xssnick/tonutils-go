@@ -67,11 +67,11 @@ func BenchmarkCompactMerkleUpdateApply(b *testing.B) {
 	resident := func() *Cell { return c.from }
 	lazy := func() *Cell { return newPreparedLoaderShared(c.from).lazyRoot(c.from) }
 
-	run("resident/compact", resident, c.compact, ApplyCompactMerkleUpdate)
-	run("resident/compact_hinted", resident, c.compact, ApplyCompactMerkleUpdateHinted)
+	run("resident/compact", resident, c.compact, cmuNoCancel(ApplyCompactMerkleUpdate))
+	run("resident/compact_hinted", resident, c.compact, cmuNoCancel(ApplyCompactMerkleUpdateHinted))
 	run("resident/classic", resident, c.classic, ApplyMerkleUpdate)
-	run("lazy/compact", lazy, c.compact, ApplyCompactMerkleUpdate)
-	run("lazy/compact_hinted", lazy, c.compact, ApplyCompactMerkleUpdateHinted)
+	run("lazy/compact", lazy, c.compact, cmuNoCancel(ApplyCompactMerkleUpdate))
+	run("lazy/compact_hinted", lazy, c.compact, cmuNoCancel(ApplyCompactMerkleUpdateHinted))
 	run("lazy/classic", lazy, c.classic, ApplyMerkleUpdate)
 }
 
