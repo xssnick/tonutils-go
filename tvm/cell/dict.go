@@ -331,18 +331,6 @@ func (d *Dictionary) storeSetLeaf(keyPfx *Slice, value dictSetValue, keyOffset u
 	return d.storeLeaf(keyPfx, &builder, keyOffset)
 }
 
-func (d *Dictionary) storeFork(label *Slice, left, right *Cell, keyOffset uint) (*Cell, error) {
-	b := BeginCell().SetTrace(d.trace)
-	if err := b.StoreRefUncheckedDepth(left); err != nil {
-		return nil, err
-	}
-	if err := b.StoreRefUncheckedDepth(right); err != nil {
-		return nil, err
-	}
-
-	return storeDictNodeTraced(label, b, keyOffset, d.trace)
-}
-
 func (d *Dictionary) Set(key, value *Cell) error {
 	if value == nil {
 		return d.Delete(key)
@@ -568,7 +556,7 @@ func (d *Dictionary) set(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint,
 		left, right = right, left
 	}
 
-	newBranch, err := d.storeFork(&prefixLabel, left, right, keyOffset)
+	newBranch, err := d.storeForkArena(nil, &prefixLabel, left, right, keyOffset)
 	return newBranch, nil, err == nil, err
 }
 

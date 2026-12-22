@@ -425,6 +425,39 @@ func (c *Slice) PreloadUInt(sz uint) (uint64, error) {
 	return res.Uint64(), nil
 }
 
+// PreloadUInt16Padded reads a big-endian prefix without advancing c,
+// filling bits beyond the end of the current window with zeroes.
+func (c *Slice) PreloadUInt16Padded() uint16 {
+	if c.bitStart&7 == 0 && c.bitEnd-c.bitStart >= 16 {
+		return binary.BigEndian.Uint16(c.cell.data[c.bitStart/8:])
+	}
+	return c.preloadUInt16Window()
+}
+
+func (c *Slice) preloadUInt16Window() uint16 {
+	n := c.BitsLeft()
+	if n == 0 {
+		return 0
+	}
+	start := c.bitStart
+	raw := c.cell.data[start/8:]
+	offset := start & 7
+	if n >= 16 {
+		// The aligned case was handled by PreloadUInt16Padded. A full
+		// unaligned word always spans three bytes in this cell.
+		word := binary.BigEndian.Uint16(raw[:2])
+		return word<<offset | uint16(raw[2])>>(8-offset)
+	}
+	word := uint32(raw[0]) << 16
+	if len(raw) >= 2 {
+		word |= uint32(raw[1]) << 8
+		if len(raw) >= 3 {
+			word |= uint32(raw[2])
+		}
+	}
+	return uint16(word>>(8-offset)) & (0xffff << (16 - n))
+}
+
 func (c *Slice) MustLoadInt(sz uint) int64 {
 	res, err := c.LoadInt(sz)
 	if err != nil {
@@ -641,8 +674,12 @@ func (c *Slice) readBigNumber(sz uint, preload bool) (*big.Int, error) {
 }
 
 func (c *Slice) readBigNumberInto(dst *big.Int, sz uint, preload bool) error {
-	if sz == 0 {
-		dst.SetUint64(0)
+	if sz <= 64 {
+		v, err := c.loadUintFast(sz, preload)
+		if err != nil {
+			return err
+		}
+		dst.SetUint64(v)
 		return nil
 	}
 
@@ -670,8 +707,12 @@ func (c *Slice) LoadBigInt(sz uint) (*big.Int, error) {
 	if sz > 257 {
 		return nil, ErrTooBigSize
 	}
-	if sz == 0 {
-		return big.NewInt(0), nil
+	if sz <= 64 {
+		v, err := c.loadIntFast(sz)
+		if err != nil {
+			return nil, err
+		}
+		return bigint.FromInt64(v), nil
 	}
 
 	u, err := c.readBigNumber(sz, false)

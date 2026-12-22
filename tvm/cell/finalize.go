@@ -8,9 +8,19 @@ import "fmt"
 // length, so any append reallocates), which makes the data aliasing a larger
 // allocation safe — BoC parsing already aliases cell data into shared payload
 // buffers the same way.
+type cellWithBuf8 struct {
+	c   Cell
+	buf [8]byte
+}
+
 type cellWithBuf24 struct {
 	c   Cell
 	buf [24]byte
+}
+
+type cellWithBuf40 struct {
+	c   Cell
+	buf [40]byte
 }
 
 type cellWithBuf56 struct {
@@ -40,8 +50,16 @@ func newCellWithData(usedBytes int) *Cell {
 	switch {
 	case usedBytes == 0:
 		return &Cell{}
+	case usedBytes <= 8:
+		x := new(cellWithBuf8)
+		x.c.data = x.buf[:usedBytes:usedBytes]
+		return &x.c
 	case usedBytes <= 24:
 		x := new(cellWithBuf24)
+		x.c.data = x.buf[:usedBytes:usedBytes]
+		return &x.c
+	case usedBytes <= 40:
+		x := new(cellWithBuf40)
 		x.c.data = x.buf[:usedBytes:usedBytes]
 		return &x.c
 	case usedBytes <= 56:
@@ -73,26 +91,8 @@ func finalizeCellFromBuilder(builder *Builder, special bool) (*Cell, error) {
 func buildCellShellFromBuilder(builder *Builder, special bool) (*Cell, error) {
 	refs := builder.rawRefs()
 
-	var c *Cell
-	switch usedBytes := builder.usedBytes(); {
-	case usedBytes == 0:
-		c = &Cell{}
-	case usedBytes <= 24:
-		x := new(cellWithBuf24)
-		copy(x.buf[:], builder.data[:usedBytes])
-		x.c.data = x.buf[:usedBytes:usedBytes]
-		c = &x.c
-	case usedBytes <= 56:
-		x := new(cellWithBuf56)
-		copy(x.buf[:], builder.data[:usedBytes])
-		x.c.data = x.buf[:usedBytes:usedBytes]
-		c = &x.c
-	default:
-		x := new(cellWithBuf128)
-		copy(x.buf[:], builder.data[:usedBytes])
-		x.c.data = x.buf[:usedBytes:usedBytes]
-		c = &x.c
-	}
+	c := newCellWithData(builder.usedBytes())
+	copy(c.data, builder.data[:len(c.data)])
 
 	if err := fillCellShell(c, refs, builder, special); err != nil {
 		return nil, err
@@ -108,18 +108,17 @@ func fillCellShell(c *Cell, refs []*Cell, builder *Builder, special bool) error 
 	c.setSpecial(special)
 	copy(c.refs[:], refs)
 	c.setRefsCount(len(refs))
+	if !special {
+		// A fresh ordinary cell derives its mask from these same refs.
+		// Validate depth and build that mask in a single pass.
+		return c.refreshLevelMaskForRefs()
+	}
 	if err := validateCellRefDepthLimit(refs); err != nil {
 		return err
 	}
-
-	if special {
-		if err := refreshSpecialCellLevelMask(c); err != nil {
-			return err
-		}
-	} else {
-		c.setLevelMask(ordinaryLevelMask(refs))
+	if err := refreshSpecialCellLevelMask(c); err != nil {
+		return err
 	}
-
 	return validateBoundaryCell(c)
 }
 

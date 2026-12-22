@@ -92,6 +92,54 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		return branch, nil
 	}
 
+	// The common internal node in a hash-keyed dictionary is hml_short$0
+	// with a zero-length label, followed by two refs. Its entire canonical
+	// shape can be checked without constructing a label or decoding any key.
+	if workers == 1 && remaining != 0 && skip == 0 && d.trace == nil && branch.meta == nil &&
+		branch.flags&(cellFlagSpecial|cellFlagLazy) == 0 && isEmptyLabelDictFork(branch, false) {
+		return d.multisetEmptyLabel(branch, items, pos)
+	}
+
+	return d.multisetLabeled(branch, items, pos, skip, workers)
+}
+
+func (d *Dictionary) multisetEmptyLabel(branch *Cell, items []DictBulkKV, pos uint) (*Cell, error) {
+	mid := 0
+	if keyBitAt(items[0].Key, pos) == 0 {
+		mid = len(items)
+		if mid > 1 && keyBitAt(items[mid-1].Key, pos) != 0 {
+			mid = splitBatchAt(items, pos)
+		}
+	}
+
+	left, right := branch.refs[0], branch.refs[1]
+	var err error
+	if mid != 0 {
+		left, err = d.multisetNode(left, items[:mid], pos+1, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if mid != len(items) {
+		right, err = d.multisetNode(right, items[mid:], pos+1, 0, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if left == branch.refs[0] && right == branch.refs[1] {
+		return branch, nil
+	}
+	if left != nil && right != nil {
+		return storeEmptyFork(left, right)
+	}
+
+	empty := Slice{cell: branch}
+	return d.joinMultisetChildren(&empty, 0, left, right, d.keySz-pos)
+}
+
+func (d *Dictionary) multisetLabeled(branch *Cell, items []DictBulkKV, pos, skip uint, workers int) (*Cell, error) {
+	remaining := d.keySz - pos
 	node, err := d.parseMultisetNode(branch, remaining+skip, &branch)
 	if err != nil {
 		return nil, err
@@ -146,7 +194,7 @@ func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip ui
 		if keyBitAt(items[0].Key, pos+matched) == 0 {
 			left, right = newSide, oldSide
 		}
-		return d.storeFork(label.slice(0, matched), left, right, remaining)
+		return d.storeForkArena(nil, label.slice(0, matched), left, right, remaining)
 	}
 
 	// The batch's common prefix outlives the node's label: every key of the
@@ -299,7 +347,7 @@ func multisetValueUnchanged(stored *Slice, value *Builder) bool {
 // surviving child pulled up under a merged edge label when one is gone.
 func (d *Dictionary) joinMultisetChildren(label *Slice, labelLen uint, left, right *Cell, remaining uint) (*Cell, error) {
 	if left != nil && right != nil {
-		return d.storeFork(label.slice(0, labelLen), left, right, remaining)
+		return d.storeForkArena(nil, label.slice(0, labelLen), left, right, remaining)
 	}
 	if left == nil && right == nil {
 		return nil, nil
