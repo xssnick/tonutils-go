@@ -114,11 +114,11 @@ func BenchmarkTwoStepFECDuplicateVerification(b *testing.B) {
 			b.Fatal(err)
 		}
 		public := key.Public().(ed25519.PublicKey)
-		verified := broadcastTwoStepPartFingerprint(id, public, 1, part, signature)
+		verified := broadcastTwoStepPartFingerprint(nil, id, public, 1, part, signature)
 		b.Run(fmt.Sprintf("size_%d/full_verify", size), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := verifyBroadcastTwoStepFECSignature(keys.PublicKeyED25519{Key: public}, id, 1, part, signature); err != nil {
+				if err := verifyBroadcastTwoStepFECSignature(keys.PublicKeyED25519{Key: public}, nil, id, 1, part, signature); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -126,7 +126,7 @@ func BenchmarkTwoStepFECDuplicateVerification(b *testing.B) {
 		b.Run(fmt.Sprintf("size_%d/verified_digest", size), func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if broadcastTwoStepPartFingerprint(id, public, 1, part, signature) != verified {
+				if broadcastTwoStepPartFingerprint(nil, id, public, 1, part, signature) != verified {
 					b.Fatal("digest mismatch")
 				}
 			}

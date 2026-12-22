@@ -37,7 +37,9 @@ func init() {
 	tl.Register(BroadcastTwoStepFEC{}, "overlay.broadcastTwostepFec flags:int date:int src:PublicKey src_adnl_id:int256 certificate:overlay.Certificate data_hash:int256 data_size:int seqno:int part:bytes extra:bytes signature:bytes = overlay.Broadcast")
 	tl.Register(BroadcastTwoStepID{}, "overlay.broadcastTwostep.id flags:int date:int src:int256 src_adnl_id:int256 data_hash:int256 data_size:int part_size:int extra:bytes = overlay.broadcastTwostep.Id")
 	tl.Register(BroadcastTwoStepSimpleToSign{}, "overlay.broadcastTwostepSimple.toSign id:int256 data:bytes = overlay.broadcastTwostepSimple.ToSign")
+	tl.Register(BroadcastTwoStepSimpleToSignV2{}, "overlay.broadcastTwostepSimple.toSignV2 overlay:int256 id:int256 data:bytes = overlay.broadcastTwostepSimple.ToSign")
 	tl.Register(BroadcastTwoStepFECToSign{}, "overlay.broadcastTwostepFec.toSign id:int256 seqno:int part:bytes = overlay.broadcastTwostepFec.ToSign")
+	tl.Register(BroadcastTwoStepFECToSignV2{}, "overlay.broadcastTwostepFec.toSignV2 overlay:int256 id:int256 seqno:int part:bytes = overlay.broadcastTwostepFec.ToSign")
 }
 
 // BroadcastFlagAnySender matches TON overlay any-sender broadcast flag.
@@ -275,6 +277,25 @@ type BroadcastTwoStepFECToSign struct {
 	ID    []byte `tl:"int256"`
 	Seqno uint32 `tl:"int"`
 	Part  []byte `tl:"bytes"`
+}
+
+// BroadcastTwoStepSimpleToSignV2 is the signed form of a two-step simple
+// broadcast in an overlay that binds signatures to itself (see
+// BroadcastReceiver.SetBroadcastTwoStepSignOverlayID). Overlay is the overlay
+// short id, so the signature does not verify in any other overlay.
+type BroadcastTwoStepSimpleToSignV2 struct {
+	Overlay []byte `tl:"int256"`
+	ID      []byte `tl:"int256"`
+	Data    []byte `tl:"bytes"`
+}
+
+// BroadcastTwoStepFECToSignV2 is the signed form of one two-step FEC part in
+// an overlay that binds signatures to itself. Overlay is the overlay short id.
+type BroadcastTwoStepFECToSignV2 struct {
+	Overlay []byte `tl:"int256"`
+	ID      []byte `tl:"int256"`
+	Seqno   uint32 `tl:"int"`
+	Part    []byte `tl:"bytes"`
 }
 
 type Node struct {
