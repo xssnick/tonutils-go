@@ -336,6 +336,9 @@ type transactionRuntimeAccount struct {
 	// untrusted. Zero means "no provenance".
 	accountStorageStat *cell.Cell
 	statBoundTo        cell.Hash
+	// Read-only entries of a locally built dictionary. They only replace
+	// dictionary lookups, never walks of the account's own cells.
+	storageStatEntries map[cell.Hash]*transactionAccountStorageStatEntry
 	// storageStatRecomputed is set when a bound storage-stat dict could not
 	// serve this transaction's update — its Merkle-proof pruning followed the
 	// producer's own walk — and the stat was recomputed from the state by the
@@ -1174,6 +1177,7 @@ func (tvm *TVM) executeTransactionMessage(acc *transactionRuntimeAccount, env *t
 		proof:                       env.proof,
 		traceHook:                   env.opts.TraceHook,
 		onCellLoad:                  env.opts.OnCellLoad,
+		retainCellLoads:             env.acc.accountStorageStat != nil || acc.accountStorageStat != nil,
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,
@@ -1216,6 +1220,7 @@ func (tvm *TVM) executeTickTockTransaction(acc *transactionRuntimeAccount, isToc
 		proof:                       env.proof,
 		traceHook:                   env.opts.TraceHook,
 		onCellLoad:                  env.opts.OnCellLoad,
+		retainCellLoads:             env.acc.accountStorageStat != nil || acc.accountStorageStat != nil,
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,

@@ -678,6 +678,8 @@ func finishExecutionResult(res *ExecutionResult, err error) (*ExecutionResult, e
 }
 
 type executeOptions struct {
+	// Only the transaction storage-stat updater uses this snapshot.
+	retainCellLoads             bool
 	historical                  vm.HistoricalConfig
 	stopOnAccept                bool
 	proof                       *cell.MerkleProofBuilder
@@ -775,6 +777,9 @@ func (tvm *TVM) executeState(state *vm.State, code, data *cell.Cell, options exe
 		exitCode, err = tvm.runState(state)
 	}
 	res := executionResultFromState(exitCode, state, code, initialData, initialActions)
+	if options.retainCellLoads {
+		res.loadedCells = state.Cells.LoadedCells()
+	}
 	if proofErr := attachExecutionProof(res, state, options.proof); proofErr != nil {
 		return res, proofErr
 	}
@@ -850,7 +855,6 @@ func executionResultFromState(exitCode int64, state *vm.State, code, data, actio
 		Actions:        actionsRes,
 		Committed:      state.Committed.Committed,
 		MissingLibrary: state.MissingLibrary(),
-		loadedCells:    state.Cells.LoadedCells(),
 	}
 }
 

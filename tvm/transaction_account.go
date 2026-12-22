@@ -371,19 +371,16 @@ func validateTransactionStateInit(loader *cell.Slice) error {
 }
 
 func prepareAccountFromState(shard *tlb.ShardAccount, state *tlb.AccountState, addr *address.Address, storageCell, storageCellForStat *cell.Cell) (*PreparedAccount, error) {
-	runtime, err := loadTransactionRuntimeAccountState(shard, state, addr, storageCell == nil)
-	if err != nil {
+	account := &PreparedAccount{shard: shard, state: state}
+	runtime := &account.runtime
+	if err := runtime.loadState(shard, state, addr, storageCell == nil); err != nil {
 		return nil, err
 	}
 	if storageCell != nil {
 		runtime.storageCell = storageCell
 		runtime.storageCellForStat = storageCellForStat
 	}
-	return &PreparedAccount{
-		shard:   shard,
-		state:   state,
-		runtime: *runtime,
-	}, nil
+	return account, nil
 }
 
 // ShardAccount returns the shard account this state was prepared from
@@ -419,22 +416,41 @@ func (a *PreparedAccount) Address() *address.Address {
 	return a.runtime.addr
 }
 
+const (
+	minStorageBaseCells = 128
+	maxStorageBaseCells = 4096
+)
+
 // ComputeAccountStorageStat builds and binds the content-addressed storage-stat
 // dictionary for account. The binding records that this executor computed the
 // dictionary from this exact state, including states without storage_dict_hash.
+// For snapshots of 128 to 4096 cells it also keeps the computed counts for
+// repeated execution. Call this before sharing account with concurrent readers.
 func (b *BlockContext) ComputeAccountStorageStat(account *PreparedAccount) (*cell.Cell, error) {
 	storage, err := transactionOldAccountStorageForConfig(&account.runtime, b.cfg)
 	if err != nil {
 		return nil, err
 	}
-	_, root, err := transactionComputeAccountStorageStat(storage,
-		transactionStorageUsedUint64(account.runtime.storageInfo.StorageUsed.CellsUsed))
+
+	var stat transactionAccountStorageStat
+	used := account.runtime.storageInfo.StorageUsed
+	cells := transactionStorageUsedUint64(used.CellsUsed)
+	usage, root, err := stat.computeStorage(storage, cells)
 	if err != nil {
 		return nil, err
 	}
-	if root != nil && storage != nil {
-		account.runtime.accountStorageStat = root
-		account.runtime.statBoundTo = storage.HashKey()
+
+	account.runtime.accountStorageStat = root
+	account.runtime.storageStatEntries = nil
+	if root == nil {
+		account.runtime.statBoundTo = cell.Hash{}
+		return nil, nil
+	}
+
+	account.runtime.statBoundTo = storage.HashKey()
+	if cells >= minStorageBaseCells && cells <= maxStorageBaseCells &&
+		usage.cells == cells && usage.bits == transactionStorageUsedUint64(used.BitsUsed) {
+		account.runtime.storageStatEntries = stat.entries
 	}
 	return root, nil
 }
@@ -460,6 +476,7 @@ func transactionBindAccountStorageStat(acc *transactionRuntimeAccount, root *cel
 
 	acc.accountStorageStat = root
 	acc.statBoundTo = storage.HashKey()
+	acc.storageStatEntries = nil
 	return nil
 }
 
@@ -468,6 +485,7 @@ func transactionUseAccountStorageStat(acc *transactionRuntimeAccount, root *cell
 		// Keep the established state binding, but use the caller's traced view
 		// so storage-stat dictionary reads enter its Merkle proof.
 		acc.accountStorageStat = root
+		acc.storageStatEntries = nil
 		return nil
 	}
 	return transactionBindAccountStorageStat(acc, root, cfg)
@@ -496,8 +514,8 @@ func (a *PreparedAccount) runtimeForExecution(buildProof bool) (*transactionRunt
 	if err := parseTransactionAccountStateExact(&state, proof.Root()); err != nil {
 		return nil, nil, err
 	}
-	runtime, err := loadTransactionRuntimeAccountState(a.shard, &state, a.runtime.addr, true)
-	if err != nil {
+	runtime := new(transactionRuntimeAccount)
+	if err := runtime.loadState(a.shard, &state, a.runtime.addr, true); err != nil {
 		return nil, nil, err
 	}
 	if !state.IsValid {
@@ -513,8 +531,8 @@ func (a *PreparedAccount) runtimeForExecution(buildProof bool) (*transactionRunt
 	return runtime, proof, nil
 }
 
-func loadTransactionRuntimeAccountState(shard *tlb.ShardAccount, acc *tlb.AccountState, fallbackAddr *address.Address, buildStorageCell bool) (*transactionRuntimeAccount, error) {
-	out := &transactionRuntimeAccount{
+func (out *transactionRuntimeAccount) loadState(shard *tlb.ShardAccount, acc *tlb.AccountState, fallbackAddr *address.Address, buildStorageCell bool) error {
+	*out = transactionRuntimeAccount{
 		status:          tlb.AccountStatusNonExist,
 		storageInfo:     tlb.StorageInfo{StorageExtra: tlb.StorageExtraNone{}},
 		prevTxHash:      append([]byte(nil), shard.LastTransHash...),
@@ -523,31 +541,31 @@ func loadTransactionRuntimeAccountState(shard *tlb.ShardAccount, acc *tlb.Accoun
 		extraCurrencies: nil,
 	}
 	if err := out.setAddressIdentity(fallbackAddr); err != nil {
-		return nil, err
+		return err
 	}
 	if !acc.IsValid {
 		// A non-existing account holds nothing; an existing one overwrites this
 		// below with its own balance, so only one of the two is ever allocated.
 		out.balance = bigint.FromInt64(0)
 		if out.addr == nil {
-			return nil, errors.New("account address is required for non-existing shard account")
+			return errors.New("account address is required for non-existing shard account")
 		}
 		out.forgetAddressRewrite()
 		out.stateHash = append([]byte(nil), out.addr.Data()...)
-		return out, nil
+		return nil
 	}
 
 	fallbackIdentity := out.addr
 	out.nonCanonicalMyAddr = acc.Address != nil && acc.Address.Type() == address.StdAddress &&
 		acc.Address.Workchain() == 127 && acc.Address.Anycast() != nil
 	if err := out.setAddressIdentity(acc.Address); err != nil {
-		return nil, err
+		return err
 	}
 	if fallbackIdentity != nil {
 		if fallbackIdentity.Type() != address.StdAddress || out.addr.Type() != address.StdAddress ||
 			fallbackIdentity.Workchain() != out.addr.Workchain() || fallbackIdentity.BitsLen() != 256 || out.addr.BitsLen() != 256 ||
 			!bytes.Equal(fallbackIdentity.Data(), out.addr.Data()) {
-			return nil, errors.New("existing account address does not match requested account")
+			return errors.New("existing account address does not match requested account")
 		}
 	}
 	out.status = acc.Status
@@ -562,7 +580,7 @@ func loadTransactionRuntimeAccountState(shard *tlb.ShardAccount, acc *tlb.Accoun
 	// Existing accounts require max(storage.last_trans_lt, 1) to be later than
 	// the logical time stored by the shard account.
 	if lt := max(out.storageLT, 1); lt <= out.prevTxLT {
-		return nil, fmt.Errorf("account storage last transaction lt %d is not after shard account lt %d", out.storageLT, out.prevTxLT)
+		return fmt.Errorf("account storage last transaction lt %d is not after shard account lt %d", out.storageLT, out.prevTxLT)
 	}
 	out.stateHash = append([]byte(nil), acc.StateHash...)
 	if out.status == tlb.AccountStatusUninit {
@@ -572,7 +590,7 @@ func loadTransactionRuntimeAccountState(shard *tlb.ShardAccount, acc *tlb.Accoun
 	if buildStorageCell {
 		storageCell, err := buildTransactionAccountStorageCell(acc.Status, acc.LastTransactionLT, acc.Balance.NanoRef(), acc.ExtraCurrencies, acc.StateInit, acc.StateHash)
 		if err != nil {
-			return nil, fmt.Errorf("failed to serialize original account storage: %w", err)
+			return fmt.Errorf("failed to serialize original account storage: %w", err)
 		}
 		out.storageCell = storageCell
 	}
@@ -583,7 +601,7 @@ func loadTransactionRuntimeAccountState(shard *tlb.ShardAccount, acc *tlb.Accoun
 		out.stateDepth = transactionCloneUint64(acc.StateInit.Depth)
 		out.tickTock = acc.StateInit.TickTock
 	}
-	return out, nil
+	return nil
 }
 
 func (a *transactionRuntimeAccount) setAddressIdentity(raw *address.Address) error {
@@ -858,7 +876,8 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 	if removeAnycast {
 		accountAddr = acc.exactAddress()
 	}
-	storageBuilder, err := buildTransactionAccountStorageBuilder(status, endLT, balance, extraCurrencies, accountStorage.StateInit, accountStorage.StateHash)
+	var storageBuilder cell.Builder
+	err := storeTransactionAccountStorage(&storageBuilder, status, endLT, balance, extraCurrencies, accountStorage.StateInit, accountStorage.StateHash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize account storage: %w", err)
 	}
@@ -902,7 +921,7 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 		AccountStorage: accountStorage,
 	}
 
-	accountCell, err := buildTransactionAccountStateCell(accountAddr, storageInfo.StorageUsed, storageExtraDictHash, lastPaid, duePayment, storageBuilder)
+	accountCell, err := buildTransactionAccountStateCell(accountAddr, storageInfo.StorageUsed, storageExtraDictHash, lastPaid, duePayment, &storageBuilder)
 	if err != nil {
 		return nil, fmt.Errorf("failed to serialize account state: %w", err)
 	}
@@ -1014,6 +1033,9 @@ func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellFo
 		var usage transactionUsage
 		var nextStorageStat *cell.Cell
 		if stat != nil {
+			if bindingMatches && accountStorageStat == acc.accountStorageStat {
+				stat.baseEntries = acc.storageStatEntries
+			}
 			if loaded != nil {
 				err = stat.addHint(*loaded)
 			}
@@ -1090,7 +1112,7 @@ func transactionOldAccountStorageForStat(acc *transactionRuntimeAccount, extraCu
 	}
 
 	// acc.storageCell is always this emulator's own canonical serialization
-	// (loadTransactionRuntimeAccountState or the previous transaction), so
+	// (loadState or the previous transaction), so
 	// probe the account_storage layout with raw bit reads: last_trans_lt
 	// (64 bits), Grams (4-bit byte length + bytes), then the extra-currency
 	// dict maybe-bit. Bit 0 means the cell already equals its serialization
@@ -1158,6 +1180,8 @@ type transactionAccountStorageStat struct {
 	roots          [4]*cell.Cell
 	rootsNum       int
 	entries        map[cell.Hash]*transactionAccountStorageStatEntry
+	baseEntries    map[cell.Hash]*transactionAccountStorageStatEntry
+	spare          []transactionAccountStorageStatEntry
 	totalCells     uint64
 	totalBits      uint64
 	hintGeneration uint32
@@ -1216,10 +1240,13 @@ func transactionInitAccountStorageStat(dictRoot, storageCell *cell.Cell, storage
 	}
 
 	return &transactionAccountStorageStat{
-		dict:       dictRoot.AsDict(256),
-		roots:      roots,
-		rootsNum:   rootsNum,
-		entries:    make(map[cell.Hash]*transactionAccountStorageStatEntry, storageStatEntryCapacity(totalCells)),
+		dict:     dictRoot.AsDict(256),
+		roots:    roots,
+		rootsNum: rootsNum,
+		// This is an incremental update. Only paths touched by the diff or
+		// the load hint get entries, even for an account with many thousands
+		// of cells. Full walks retain the account-sized hint below.
+		entries:    make(map[cell.Hash]*transactionAccountStorageStatEntry, min(storageStatEntryCapacity(totalCells), 48)),
 		totalCells: totalCells,
 		totalBits:  totalBits,
 	}, nil
@@ -1253,9 +1280,16 @@ func storageStatEntryCapacity(cells uint64) int {
 }
 
 func transactionComputeAccountStorageStat(storageCell *cell.Cell, cellsHint uint64) (transactionUsage, *cell.Cell, error) {
-	stat := transactionAccountStorageStat{
-		dict:    cell.NewDict(256),
-		entries: make(map[cell.Hash]*transactionAccountStorageStatEntry, storageStatEntryCapacity(cellsHint)),
+	var stat transactionAccountStorageStat
+	return stat.computeStorage(storageCell, cellsHint)
+}
+
+func (stat *transactionAccountStorageStat) computeStorage(storageCell *cell.Cell, cellsHint uint64) (transactionUsage, *cell.Cell, error) {
+	// Keep the common case contiguous, with an ordinary allocation for any spill.
+	capacity := storageStatEntryCapacity(cellsHint)
+	*stat = transactionAccountStorageStat{
+		entries: make(map[cell.Hash]*transactionAccountStorageStatEntry, capacity),
+		spare:   make([]transactionAccountStorageStatEntry, min(capacity, maxStorageBaseCells)),
 	}
 	if storageCell != nil {
 		loadedStorage, roots, rootsNum, err := transactionLoadAccountStorageRootRefs(storageCell)
@@ -1306,8 +1340,7 @@ func transactionComputeAccountStorageStat(storageCell *cell.Cell, cellsHint uint
 // from there the dictionary has to be built anyway and the exact count comes
 // from that build. Bounding it that way bounds the set of visited hashes too,
 // so it fits an array the walk carries on its stack and the measurement costs
-// no allocation at all. Linear search over a few dozen 32-byte keys is cheaper
-// here than hashing them into a map.
+// no allocation at all. A fixed-size table indexes these keys by hash prefix.
 const transactionStorageCountInlineCap = 48
 
 func transactionCountAccountStorageUsage(storageCell *cell.Cell, limit uint64) (transactionUsage, bool, error) {
@@ -1345,6 +1378,7 @@ func transactionCountAccountStorageUsage(storageCell *cell.Cell, limit uint64) (
 
 type transactionStorageUsageCounter struct {
 	seen     [transactionStorageCountInlineCap]cell.Hash
+	slots    [64]uint8
 	seenNum  int
 	limit    uint64
 	cells    uint64
@@ -1357,10 +1391,14 @@ func (c *transactionStorageUsageCounter) add(cl *cell.Cell) error {
 		return nil
 	}
 	key := cl.HashKey()
-	for i := 0; i < c.seenNum; i++ {
-		if c.seen[i] == key {
+	// A zero slot is empty. At most 48 of the 64 slots can be occupied.
+	// Probe on collisions and compare the entire cell hash for equality.
+	slot := key[0] & 63
+	for c.slots[slot] != 0 {
+		if c.seen[c.slots[slot]-1] == key {
 			return nil
 		}
+		slot = (slot + 1) & 63
 	}
 	if c.seenNum == len(c.seen) {
 		c.exceeded = true
@@ -1368,6 +1406,7 @@ func (c *transactionStorageUsageCounter) add(cl *cell.Cell) error {
 	}
 	c.seen[c.seenNum] = key
 	c.seenNum++
+	c.slots[slot] = uint8(c.seenNum)
 
 	var sl cell.Slice
 	if err := cl.BeginParseInto(&sl); err != nil {
@@ -1646,7 +1685,12 @@ func (s *transactionAccountStorageStat) entry(key cell.Hash) *transactionAccount
 		return entry
 	}
 
-	entry = &transactionAccountStorageStatEntry{}
+	if len(s.spare) != 0 {
+		entry = &s.spare[0]
+		s.spare = s.spare[1:]
+	} else {
+		entry = &transactionAccountStorageStatEntry{}
+	}
 	s.entries[key] = entry
 	return entry
 }
@@ -1660,6 +1704,21 @@ func (s *transactionAccountStorageStat) fetchEntry(key cell.Hash, entry *transac
 		entry.exists = false
 		entry.refCountKnown = true
 		entry.refCount = 0
+		return nil
+	}
+
+	// A privately computed base is complete and has no proof listeners.
+	// External dictionaries always go through the cell walk below.
+	if s.baseEntries != nil {
+		prev := s.baseEntries[key]
+		entry.existsKnown = true
+		entry.refCountKnown = true
+		entry.exists = prev != nil
+		if prev != nil {
+			entry.refCount = prev.refCount
+			entry.maxMerkleDepth = prev.maxMerkleDepth
+			entry.maxMerkleDepthKnown = true
+		}
 		return nil
 	}
 
@@ -1687,6 +1746,23 @@ func (s *transactionAccountStorageStat) fetchEntry(key cell.Hash, entry *transac
 	entry.refCountKnown = true
 	entry.maxMerkleDepthKnown = true
 	return nil
+}
+
+// Both bulk builders copy their payloads. Nearly all leaves in a new
+// storage stat are ordinary cells with a single incoming edge.
+var ordinaryStorageRefs = func() [16]*cell.Builder {
+	var values [16]*cell.Builder
+	for i := range values {
+		values[i] = cell.BeginCell().MustStoreUInt(uint64(i+1)<<2, 34)
+	}
+	return values
+}()
+
+func storageStatValue(refs, depth uint64) *cell.Builder {
+	if depth == 0 && refs > 0 && refs <= uint64(len(ordinaryStorageRefs)) {
+		return ordinaryStorageRefs[refs-1]
+	}
+	return cell.BeginCell().MustStoreUInt(refs, 32).MustStoreUInt(depth, 2)
 }
 
 func (s *transactionAccountStorageStat) dictRoot() (*cell.Cell, error) {
@@ -1736,10 +1812,8 @@ func (s *transactionAccountStorageStat) dictRoot() (*cell.Cell, error) {
 			return nil, fmt.Errorf("unknown account storage stat Merkle depth for cell %x", key)
 		}
 		updates = append(updates, cell.DictBulkKV{
-			Key: dirtyKeys[i][:],
-			Value: cell.BeginCell().
-				MustStoreUInt(uint64(refCount), 32).
-				MustStoreUInt(uint64(entry.maxMerkleDepth), 2),
+			Key:   dirtyKeys[i][:],
+			Value: storageStatValue(uint64(refCount), uint64(entry.maxMerkleDepth)),
 		})
 		entry.exists = true
 		entry.refCount = uint32(refCount)
@@ -1779,9 +1853,7 @@ func (s *transactionAccountStorageStat) dictRootFromScratch() (*cell.Cell, error
 		}
 
 		keys = append(keys, key)
-		value := cell.BeginCell().
-			MustStoreUInt(uint64(refCount), 32).
-			MustStoreUInt(uint64(entry.maxMerkleDepth), 2)
+		value := storageStatValue(uint64(refCount), uint64(entry.maxMerkleDepth))
 		items = append(items, cell.DictBulkKV{Key: keys[len(keys)-1][:], Value: value})
 	}
 

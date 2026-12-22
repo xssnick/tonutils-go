@@ -679,6 +679,39 @@ func bytesWithFirstBitFlipped(src []byte) []byte {
 	return out
 }
 
+// Populate the complete table through one slot, including wraparound.
+// Identity is determined by all 256 hash bits, even when the probe chains overlap.
+func TestTransactionStorageCounterCollisions(t *testing.T) {
+	cs := make([]*cell.Cell, 0, transactionStorageCountInlineCap+1)
+	for i := uint64(0); len(cs) < cap(cs) && i < 100000; i++ {
+		c := cell.BeginCell().MustStoreUInt(i, 64).EndCell()
+		if c.HashKey()[0]&63 == 63 {
+			cs = append(cs, c)
+		}
+	}
+	if len(cs) != cap(cs) {
+		t.Fatalf("only found %d test cells", len(cs))
+	}
+	counter := transactionStorageUsageCounter{limit: 100}
+	for _, c := range cs[:len(cs)-1] {
+		if err := counter.add(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range transactionStorageCountInlineCap {
+		duplicate := cell.BeginCell().MustStoreSlice(cs[i].MustBeginParse().MustLoadSlice(64), 64).EndCell()
+		if err := counter.add(duplicate); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if counter.exceeded || counter.cells != transactionStorageCountInlineCap || counter.bits != 64*transactionStorageCountInlineCap {
+		t.Fatalf("unexpected count: %d cells, %d bits, overflow=%t", counter.cells, counter.bits, counter.exceeded)
+	}
+	if err := counter.add(cs[len(cs)-1]); err != nil || !counter.exceeded {
+		t.Fatalf("unreported table overflow: %v", err)
+	}
+}
+
 func TestTransactionSuspendedAddressesWireOrder(t *testing.T) {
 	dict := cell.NewDict(288)
 	for _, wc := range []int64{-1, 127, -128, 0} {

@@ -11,6 +11,43 @@ import (
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
+// Keep short message DAG walks on the stack. Once spilled, the map is
+// the only source of truth, including depths written by a returning parent.
+type transactionDepthSet struct {
+	keys   [32]cell.Hash
+	depths [32]uint16
+	n      int
+	spill  map[cell.Hash]uint16
+}
+
+func (s *transactionDepthSet) lookup(key cell.Hash) (uint16, bool) {
+	if s.spill != nil {
+		d, ok := s.spill[key]
+		return d, ok
+	}
+	for i := 0; i < s.n; i++ {
+		if s.keys[i][0] == key[0] && s.keys[i] == key {
+			return s.depths[i], true
+		}
+	}
+	return 0, false
+}
+
+func (s *transactionDepthSet) insert(key cell.Hash, depth uint16) {
+	if s.spill == nil {
+		if s.n < len(s.keys) {
+			s.keys[s.n], s.depths[s.n] = key, depth
+			s.n++
+			return
+		}
+		s.spill = make(map[cell.Hash]uint16, 2*len(s.keys))
+		for i, k := range s.keys {
+			s.spill[k] = s.depths[i]
+		}
+	}
+	s.spill[key] = depth
+}
+
 // transactionProofBoundary reports whether a loaded cell is a pruned branch
 // standing in for content a proof left out, rather than a cell of the tree
 // itself. Its bits are hashes of the missing subtree, so no size walk may
@@ -33,7 +70,7 @@ type transactionMessageScan struct {
 	limit transactionUsage
 	usage transactionUsage
 	refs  uint64
-	seen  map[cell.Hash]uint16
+	seen  transactionDepthSet
 	// deferBoundary keeps a proof boundary countable as the leaf it is stored
 	// as and only records in boundary that the walk met one. It is for a walk
 	// that does not stand where the reference computes the message size, so
@@ -47,13 +84,11 @@ var errTransactionMessageScanLimit = errors.New("message storage limit reached")
 
 func (s *transactionMessageScan) cell(c *cell.Cell) (uint16, error) {
 	key := c.HashKey()
-	if depth, ok := s.seen[key]; ok {
+	if depth, ok := s.seen.lookup(key); ok {
 		return depth, nil
 	}
-	if s.seen == nil {
-		s.seen = make(map[cell.Hash]uint16)
-	}
-	s.seen[key] = 0
+	slot := s.seen.n
+	s.seen.insert(key, 0)
 	var sl cell.Slice
 	if err := c.BeginParseInto(&sl); err != nil {
 		return 0, err
@@ -84,7 +119,13 @@ func (s *transactionMessageScan) cell(c *cell.Cell) (uint16, error) {
 	case cell.MerkleProofCellType, cell.MerkleUpdateCellType:
 		depth++
 	}
-	s.seen[key] = depth
+	if depth != 0 {
+		if s.seen.spill != nil {
+			s.seen.spill[key] = depth
+		} else {
+			s.seen.depths[slot] = depth
+		}
+	}
 	return depth, nil
 }
 

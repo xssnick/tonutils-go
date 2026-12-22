@@ -901,6 +901,9 @@ func newTransactionAccountStateLimitChecker(acc *transactionRuntimeAccount, cfg 
 	if stat == nil {
 		return nil, errors.New("bound account storage stat has no valid provenance")
 	}
+	if bound {
+		stat.baseEntries = acc.storageStatEntries
+	}
 	checker.stat = stat
 	return checker, nil
 }
@@ -1007,7 +1010,7 @@ func transactionCellStatsForRoots(traceLoads bool, roots ...*cell.Cell) (transac
 	// contributes its memoized depth without re-walking the shared subtree —
 	// the same technique transactionAccountStorageStat.addCell uses. Usage is
 	// counted on first visit only, exactly as before.
-	seen := make(map[cell.Hash]uint16, 64)
+	var seen transactionDepthSet
 
 	var walk func(c *cell.Cell, trace *cell.Trace) (uint16, error)
 	walk = func(c *cell.Cell, trace *cell.Trace) (uint16, error) {
@@ -1037,7 +1040,7 @@ func transactionCellStatsForRoots(traceLoads bool, roots ...*cell.Cell) (transac
 		}
 
 		key := loaded.HashKey()
-		if depth, ok := seen[key]; ok {
+		if depth, ok := seen.lookup(key); ok {
 			return depth, nil
 		}
 
@@ -1072,7 +1075,7 @@ func transactionCellStatsForRoots(traceLoads bool, roots ...*cell.Cell) (transac
 			depth++
 		}
 
-		seen[key] = depth
+		seen.insert(key, depth)
 		return depth, nil
 	}
 	for _, root := range roots {

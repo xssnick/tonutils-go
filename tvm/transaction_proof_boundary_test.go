@@ -1031,7 +1031,7 @@ func TestTransactionSendActionProofBoundaryMatchesReferenceWalk(t *testing.T) {
 			action := loaded.actions[0].action
 			if node := loaded.actions[0].node; node != nil {
 				var parsed tlb.OutList
-				if err = transactionParseCellExact(&parsed, node); err != nil {
+				if err = transactionParseAction(&parsed, node); err != nil {
 					return "", fmt.Errorf("parse the action: %w", err)
 				}
 				action = parsed.Out

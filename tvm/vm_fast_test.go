@@ -377,6 +377,28 @@ func TestFastInstructionConsumesOneOpcode(t *testing.T) {
 	}
 }
 
+func TestExecutionCellLoadSnapshot(t *testing.T) {
+	m := NewTVM()
+	target := cell.BeginCell().MustStoreUInt(0x71, 8).EndCell()
+	code := cell.BeginCell().MustStoreUInt(0xdb3c, 16).MustStoreRef(target).EndCell()
+	for _, retain := range []bool{false, true} {
+		state := vm.NewExecutionState(vm.MaxSupportedGlobalVersion, vm.GasWithLimit(500), nil, tuple.Tuple{}, vm.NewStack())
+		res, err := m.executeState(state, code, nil, executeOptions{retainCellLoads: retain, maxVMDataDepth: vm.MaxDataDepth})
+		if err != nil || res.ExitCode != 0 {
+			t.Fatalf("CALLREF failed: %v, result %v", err, res)
+		}
+		state.Cells = vm.CellManager{}
+		key := target.HashKey()
+		if res.loadedCells.Contains(key) != retain {
+			t.Fatalf("snapshot after execution, retain=%t", retain)
+		}
+		key[31] ^= 1
+		if res.loadedCells.Contains(key) {
+			t.Fatal("matched a partial hash")
+		}
+	}
+}
+
 func TestWithEd25519PublicKey(t *testing.T) {
 	base := NewTVM()
 	if machine, err := base.WithEd25519PublicKey([]byte{1}); err == nil || machine != nil {

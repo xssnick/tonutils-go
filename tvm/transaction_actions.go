@@ -269,7 +269,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 		lastProcessedActionIdx = i
 		if action.node != nil {
 			var list tlb.OutList
-			if err := transactionParseCellExact(&list, action.node); err == nil {
+			if err := transactionParseAction(&list, action.node); err == nil {
 				action.action = list.Out
 				if reserve, ok := list.Out.(tlb.ActionReserveCurrency); ok && transactionExtraDictAbsent(reserve.Currency.ExtraCurrencies) {
 					action.nonCanonical = !transactionReserveCurrencyCanonical(action.node)
@@ -290,8 +290,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 				limits := transactionGetSizeLimits(cfg)
 				projectedUsage := transactionAddUsage(totalUsage, sendRes.usage)
 				if projectedUsage.bits > limits.maxTotalMsgBits || projectedUsage.cells > limits.maxTotalMsgCells {
-					sendRes.actionFine.Set(sendRes.failActionFine)
-					sendRes.failActionFine.SetInt64(0)
+					sendRes.actionFine, sendRes.failActionFine = sendRes.failActionFine, new(big.Int)
 					sendRes = transactionSendResultCode(sendRes, act.Mode, 47, globalVersion)
 				}
 			}
@@ -545,7 +544,7 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 			continue
 		}
 		var list tlb.OutList
-		if err := transactionParseCellExact(&list, node); err != nil {
+		if err := transactionParseAction(&list, node); err != nil {
 			mode, isSend := transactionMalformedSendMode(node)
 			if handled, res := transactionLoadMalformedAction(out, actions, &actionIdx, mode, isSend, globalVersion); handled {
 				continue
@@ -602,10 +601,28 @@ func transactionLoadActions(root *cell.Cell, globalVersion uint32, historicalAct
 	return out, nil
 }
 
-func transactionParseCellExact(v any, root *cell.Cell) error {
-	sl, err := root.BeginParse()
-	if err != nil {
+func transactionParseAction(v *tlb.OutList, root *cell.Cell) error {
+	var parsed cell.Slice
+	if err := root.BeginParseInto(&parsed); err != nil {
 		return err
+	}
+	sl := &parsed
+	// action_send_msg has exactly two refs (prev, msg) and 40 bits.
+	// Keep the generic decoder for every other layout, including malformed
+	// sends whose mode determines whether the action must be skipped.
+	if sl.BitsLeft() == 40 && sl.RefsNum() == 2 && sl.MustPreloadUInt(32) == 0x0ec3c86d {
+		prev, err := sl.LoadRefCell()
+		if err != nil {
+			return err
+		}
+		tagAndMode := sl.MustLoadUInt(40)
+		msg, err := sl.LoadRefCell()
+		if err != nil {
+			return err
+		}
+		v.Prev = prev
+		v.Out = tlb.ActionSendMsg{Mode: uint8(tagAndMode), Msg: msg}
+		return nil
 	}
 	if err := tlb.LoadFromCell(v, sl); err != nil {
 		return err
@@ -754,14 +771,21 @@ func transactionMalformedSendMode(node *cell.Cell) (uint8, bool) {
 	return uint8(mode), true
 }
 
-func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRuntimeAccount, act tlb.ActionSendMsg, createdLT uint64, now uint32, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, error) {
-	out := &transactionSendActionResult{
-		debit:           transactionZeroCurrencyBalance(),
-		totalFwdFees:    bigint.FromInt64(0),
-		totalActionFees: bigint.FromInt64(0),
-		actionFine:      bigint.FromInt64(0),
-		failActionFine:  bigint.FromInt64(0),
+// Zero fees on the preflight and failure paths are read-only. Assign
+// calculated fees to the fields individually as they become available.
+func newSendActionResult() *transactionSendActionResult {
+	zero := new(big.Int)
+	return &transactionSendActionResult{
+		debit:           &transactionCurrencyBalance{grams: zero},
+		totalFwdFees:    zero,
+		totalActionFees: zero,
+		actionFine:      zero,
+		failActionFine:  zero,
 	}
+}
+
+func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRuntimeAccount, act tlb.ActionSendMsg, createdLT uint64, now uint32, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, error) {
+	out := newSendActionResult()
 
 	mode := act.Mode
 	if globalVersion >= 4 && mode&16 != 0 {
@@ -790,7 +814,8 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 	}
 
 	var suggestedMsg tlb.Message
-	if err := transactionParseCell(&suggestedMsg, act.Msg); err != nil {
+	var suggestedSlice cell.Slice
+	if act.Msg.BeginParseInto(&suggestedSlice) != nil || suggestedMsg.LoadFromCell(&suggestedSlice) != nil {
 		return transactionSendPrepassInvalid(out, mode, globalVersion), nil
 	}
 	if globalVersion >= 18 {
@@ -1012,13 +1037,12 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 			}
 		}
 
-		baseReq := req.copy()
 		sendMode := mode
 		layoutForFees := normalized.layout
 		for attempt := 0; attempt < 3; attempt++ {
 			prepared, usedLayout, err := transactionPrepareInternalSendAction(
 				scan, allUsage, out, acc, &intMsg, layoutForFees, normalized.stats.merkleDepth, normalized.stats.boundary, sendMode, extraFlags, cfg,
-				globalVersion, remainingBalance, msgBalanceRemaining, baseReq, gasFees, currentActionFine,
+				globalVersion, remainingBalance, msgBalanceRemaining, req, gasFees, currentActionFine,
 			)
 			if err != nil {
 				return nil, err
@@ -1026,6 +1050,9 @@ func transactionProcessSendAction(allUsage transactionUsage, acc *transactionRun
 			if prepared.packingFailed {
 				if usedLayout != layoutForFees {
 					layoutForFees = usedLayout
+					retry := newSendActionResult()
+					retry.bounceOnFail = out.bounceOnFail
+					out = retry
 					continue
 				}
 				return transactionSendResultCode(prepared, sendMode, 39, globalVersion), nil
@@ -1214,17 +1241,17 @@ func transactionLoadRelaxedVarUIntCanonical(sl *cell.Slice, size uint, positive 
 		return !positive, nil
 	}
 
-	val, err := sl.LoadBigUInt(uint(ln * 8))
+	// A canonical value has no leading zero byte, and a value without one is
+	// not zero either, so the first byte decides and the number itself never
+	// has to be built.
+	top, err := sl.LoadUInt(8)
 	if err != nil {
 		return false, err
 	}
-	if val.Sign() == 0 {
-		return false, nil
+	if err = sl.SkipBits(uint(ln-1) * 8); err != nil {
+		return false, err
 	}
-	if val.BitLen() <= int((ln-1)*8) {
-		return false, nil
-	}
-	return true, nil
+	return top != 0, nil
 }
 
 func transactionValidateRelaxedActionMessageTail(sl *cell.Slice, lite bool, budget *int) (transactionOutboundLayout, error) {
@@ -1311,19 +1338,10 @@ func transactionSpendActionMessageBudget(budget *int) bool {
 	return true
 }
 
-func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage transactionUsage, out *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, boundary bool, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
-	res := &transactionSendActionResult{
-		debit:           transactionZeroCurrencyBalance(),
-		totalFwdFees:    bigint.FromInt64(0),
-		totalActionFees: bigint.FromInt64(0),
-		actionFine:      bigint.FromInt64(0),
-		failActionFine:  bigint.FromInt64(0),
-		bounceOnFail:    out.bounceOnFail,
-	}
-
+func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage transactionUsage, res *transactionSendActionResult, acc *transactionRuntimeAccount, intMsg *tlb.InternalMessage, layout transactionOutboundLayout, merkleDepth uint16, boundary bool, sendMode uint8, extraFlags *big.Int, cfg *PreparedBlockchainConfig, globalVersion uint32, remainingBalance, msgBalanceRemaining, baseReq *transactionCurrencyBalance, gasFees, currentActionFine *big.Int) (*transactionSendActionResult, transactionOutboundLayout, error) {
 	var feeUsage transactionUsage
 	var err error
-	actionFine := bigint.FromInt64(0)
+	actionFine := res.actionFine
 	maxFineCells := transactionGetSizeLimits(cfg).maxMsgCells
 	fineLimitedByFunds := false
 	if scan != nil {
@@ -1392,13 +1410,13 @@ func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage
 	collectedFwdFee := transactionFirstPartForwardFee(cfg, acc.addr, intMsg.DstAddr, fwdFee)
 	remainingFwdFee := new(big.Int).Sub(fwdFee, collectedFwdFee)
 
-	req := baseReq.copy()
+	req := baseReq
 	mode := sendMode
 	clearMsgBalance := false
 	extraRewritten := globalVersion >= 10 && globalVersion < 18
 	if mode&128 != 0 {
 		if globalVersion >= 10 {
-			req.grams = bigint.Set(remainingBalance.grams)
+			req = &transactionCurrencyBalance{grams: remainingBalance.grams, extra: baseReq.extra}
 		} else {
 			req = remainingBalance.copy()
 			extraRewritten = true
@@ -1406,6 +1424,7 @@ func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage
 		mode &^= 1
 		clearMsgBalance = true
 	} else if mode&64 != 0 {
+		req = baseReq.copy()
 		req.grams.Add(req.grams, msgBalanceRemaining.grams)
 		if globalVersion < 10 && len(msgBalanceRemaining.extra) > 0 {
 			req.add(&transactionCurrencyBalance{grams: bigint.FromInt64(0), extra: msgBalanceRemaining.extra})
@@ -1459,7 +1478,7 @@ func transactionPrepareInternalSendAction(scan *transactionMessageScan, allUsage
 			return nil, layout, err
 		}
 	}
-	outMsg.FwdFee = tlb.FromNanoTON(remainingFwdFee)
+	outMsg.FwdFee = tlb.FromOwnedNanoTON(remainingFwdFee)
 	if globalVersion < 12 {
 		outMsg.IHRFee = tlb.FromNanoTON(ihrFee)
 	} else {

@@ -59,7 +59,8 @@ func TestTransactionDirectAccountStorageSerializationMatchesTLB(t *testing.T) {
 	}
 
 	for _, storage := range cases {
-		builder, err := buildTransactionAccountStorageBuilder(storage.Status, storage.LastTransactionLT, storage.Balance.Nano(), storage.ExtraCurrencies, storage.StateInit, storage.StateHash)
+		var builder cell.Builder
+		err := storeTransactionAccountStorage(&builder, storage.Status, storage.LastTransactionLT, storage.Balance.Nano(), storage.ExtraCurrencies, storage.StateInit, storage.StateHash)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -101,11 +102,12 @@ func TestTransactionDirectAccountStateSerializationMatchesTLB(t *testing.T) {
 		DuePayment:   &due,
 	}
 
-	storageBuilder, err := buildTransactionAccountStorageBuilder(storage.Status, storage.LastTransactionLT, storage.Balance.Nano(), storage.ExtraCurrencies, storage.StateInit, storage.StateHash)
+	var storageBuilder cell.Builder
+	err := storeTransactionAccountStorage(&storageBuilder, storage.Status, storage.LastTransactionLT, storage.Balance.Nano(), storage.ExtraCurrencies, storage.StateInit, storage.StateHash)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := buildTransactionAccountStateCell(addr, storageInfo.StorageUsed, dictHash, storageInfo.LastPaid, storageInfo.DuePayment, storageBuilder)
+	got, err := buildTransactionAccountStateCell(addr, storageInfo.StorageUsed, dictHash, storageInfo.LastPaid, storageInfo.DuePayment, &storageBuilder)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,21 +155,21 @@ func TestTransactionDirectSmallCellsMatchTLB(t *testing.T) {
 }
 
 func TestTransactionDirectAccountStorageRejectsInvalidInputs(t *testing.T) {
-	if _, err := buildTransactionAccountStorageBuilder(tlb.AccountStatusNonExist, 1, big.NewInt(0), nil, nil, nil); err == nil {
+	if err := storeTransactionAccountStorage(cell.BeginCell(), tlb.AccountStatusNonExist, 1, big.NewInt(0), nil, nil, nil); err == nil {
 		t.Fatal("expected non-existing account storage error")
 	}
-	if _, err := buildTransactionAccountStorageBuilder(tlb.AccountStatus("UNKNOWN"), 1, big.NewInt(0), nil, nil, nil); err == nil {
+	if err := storeTransactionAccountStorage(cell.BeginCell(), tlb.AccountStatus("UNKNOWN"), 1, big.NewInt(0), nil, nil, nil); err == nil {
 		t.Fatal("expected unknown account status error")
 	}
 	if _, err := buildTransactionAccountStorageCell(tlb.AccountStatusActive, 1, big.NewInt(-1), nil, &tlb.StateInit{}, nil); err == nil {
 		t.Fatal("expected account storage cell balance error")
 	}
-	if _, err := buildTransactionAccountStorageBuilder(tlb.AccountStatusActive, 1, big.NewInt(-1), nil, &tlb.StateInit{}, nil); err == nil {
+	if err := storeTransactionAccountStorage(cell.BeginCell(), tlb.AccountStatusActive, 1, big.NewInt(-1), nil, &tlb.StateInit{}, nil); err == nil {
 		t.Fatal("expected negative account balance error")
 	}
 
 	depth := uint64(32)
-	if _, err := buildTransactionAccountStorageBuilder(tlb.AccountStatusActive, 1, big.NewInt(0), nil, &tlb.StateInit{Depth: &depth}, nil); err == nil {
+	if err := storeTransactionAccountStorage(cell.BeginCell(), tlb.AccountStatusActive, 1, big.NewInt(0), nil, &tlb.StateInit{Depth: &depth}, nil); err == nil {
 		t.Fatal("expected oversized state init depth error")
 	}
 }
