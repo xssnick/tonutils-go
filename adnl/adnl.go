@@ -116,7 +116,7 @@ type ADNL struct {
 	queryMx sync.Mutex
 	pingMx  sync.RWMutex
 
-	customMessageHandler unsafe.Pointer // CustomMessageHandler
+	customMessageHandler atomic.Pointer[customMessageHandlers]
 	queryHandler         unsafe.Pointer // QueryHandler
 	onDisconnect         unsafe.Pointer // DisconnectHandler
 	onChannel            func(ch *Channel)
@@ -125,6 +125,7 @@ type ADNL struct {
 
 	lifecycleMx      sync.RWMutex
 	lifecycleVersion uint64
+	recvMx           sync.Mutex
 	recvSeqnoWindow  [packetReplayWindowSize / 64]uint64
 	mx               sync.RWMutex
 
@@ -197,7 +198,7 @@ func (c *Channel) process(buf []byte) error {
 
 	packet := getPacketContent()
 	defer putPacketContent(packet)
-	if err = parsePacketInto(packet, data); err != nil {
+	if err = parsePacketWithHandlers(packet, data, c.adnl.customMessageHandler.Load()); err != nil {
 		c.adnl.noteInboundError(time.Now())
 		return fmt.Errorf("failed to parse packet: %w", err)
 	}
@@ -231,21 +232,7 @@ func (a *ADNL) processChannelPacket(ch *Channel, packet *PacketContent, packetSi
 }
 
 func (a *ADNL) processInboundPacket(packet *PacketContent, fromChannel bool, ch *Channel, packetSize int) error {
-	a.lifecycleMx.Lock()
-	if ch != nil {
-		current := (*Channel)(atomic.LoadPointer(&a.channelPtr))
-		if current != ch || !ch.ready.Load() {
-			a.lifecycleMx.Unlock()
-			return errStaleChannel
-		}
-
-		ch.wantConfirm.Store(false)
-		a.noteInboundPacket(packetSize)
-	}
-	a.noteReceivedPacket()
-
-	preparation, err := a.preparePacketLocked(packet, fromChannel, ch)
-	a.lifecycleMx.Unlock()
+	preparation, err := a.prepareInboundPacket(packet, fromChannel, ch, packetSize)
 	if err != nil {
 		return err
 	}
@@ -297,8 +284,32 @@ func (a *ADNL) processInboundPacket(packet *PacketContent, fromChannel bool, ch 
 	return nil
 }
 
-func (a *ADNL) preparePacketLocked(packet *PacketContent, fromChannel bool, ch *Channel) (packetPreparation, error) {
+func (a *ADNL) prepareInboundPacket(packet *PacketContent, fromChannel bool, ch *Channel, packetSize int) (packetPreparation, error) {
 	preparation := packetPreparation{}
+
+	if ch != nil && packet.ReinitDate == nil && packet.DstReinitDate == nil {
+		// Pin the channel and epoch while allowing concurrent sends.
+		// recvMx serializes replay window updates between readers. Root
+		// packets and reinitializations take the exclusive lock instead.
+		a.lifecycleMx.RLock()
+		defer a.lifecycleMx.RUnlock()
+		a.recvMx.Lock()
+		defer a.recvMx.Unlock()
+	} else {
+		a.lifecycleMx.Lock()
+		defer a.lifecycleMx.Unlock()
+	}
+
+	if ch != nil {
+		current := (*Channel)(atomic.LoadPointer(&a.channelPtr))
+		if current != ch || !ch.ready.Load() {
+			return preparation, errStaleChannel
+		}
+
+		ch.wantConfirm.Store(false)
+		a.noteInboundPacket(packetSize)
+	}
+	a.noteReceivedPacket()
 
 	if !fromChannel && packet.From != nil {
 		if err := a.learnPeerSource(packet.From.Key); err != nil {
@@ -663,12 +674,15 @@ func (a *ADNL) processMessageWithState(state *inboundPacketState, message any) e
 		if err = a.processMessageWithState(state, msg); err != nil {
 			return fmt.Errorf("failed to process message built from parts: %w", err)
 		}
+	case *borrowedCustomMessage:
+		a.tryRespondWithNop()
+		if err := ms.handle(ms.value); err != nil {
+			return fmt.Errorf("failed to handle custom message: %w", err)
+		}
 	case MessageCustom:
 		a.tryRespondWithNop()
-		ch := atomic.LoadPointer(&a.customMessageHandler)
-		if ch != nil {
-			h := *(*CustomMessageHandler)(ch)
-			if err := h(&ms); err != nil {
+		if h := a.customMessageHandler.Load(); h != nil {
+			if err := h.owned(&ms); err != nil {
 				return fmt.Errorf("failed to handle custom message: %w", err)
 			}
 		}
@@ -781,7 +795,11 @@ func atomicMaxInt64(ptr *atomic.Int64, value int64) {
 }
 
 func (a *ADNL) SetCustomMessageHandler(handler func(msg *MessageCustom) error) {
-	atomic.StorePointer(&a.customMessageHandler, unsafe.Pointer(&handler))
+	if handler == nil {
+		a.customMessageHandler.Store(nil)
+		return
+	}
+	a.customMessageHandler.Store(&customMessageHandlers{owned: handler})
 }
 
 func (a *ADNL) SetQueryHandler(handler func(msg *MessageQuery) error) {
@@ -840,8 +858,17 @@ func (a *ADNL) processAnswer(id []byte, query any) {
 	}
 }
 
-func (a *ADNL) SendCustomMessage(_ context.Context, req tl.Serializable) error {
-	return a.sendCustomMessage(&MessageCustom{Data: req}, nil)
+func (a *ADNL) SendCustomMessage(ctx context.Context, req tl.Serializable) error {
+	// Frame the outer constructor directly, just as PrepareCustomMessageParts
+	// does. The inner value still uses the registered TL serializer.
+	body := getMessageBuild()
+	if err := appendCustomMessage(body, req); err != nil {
+		putMessageBuild(body)
+		return fmt.Errorf("failed to send custom message: %w", err)
+	}
+	err := a.sendCustomMessage(ctx, body.Bytes())
+	putMessageBuild(body)
+	return err
 }
 
 // PreparedCustomMessage is an adnl.message.custom serialized to its wire form
@@ -900,30 +927,31 @@ var ErrPreparedCustomMessageUnsupported = errors.New("transport does not support
 // SendPreparedCustomMessage sends a message prepared by PrepareCustomMessage
 // or PrepareCustomMessageParts. It splits, packs and encrypts
 // exactly as SendCustomMessage does; only the serialization is skipped.
-func (a *ADNL) SendPreparedCustomMessage(_ context.Context, msg *PreparedCustomMessage) error {
+func (a *ADNL) SendPreparedCustomMessage(ctx context.Context, msg *PreparedCustomMessage) error {
 	if msg == nil || len(msg.wire) == 0 {
 		return fmt.Errorf("failed to send custom message: empty prepared message")
 	}
-	return a.sendCustomMessage(nil, msg.wire)
+	return a.sendCustomMessage(ctx, msg.wire)
 }
 
-// sendCustomMessage takes either the message object to serialize or its
-// prepared wire form.
-func (a *ADNL) sendCustomMessage(req tl.Serializable, wire []byte) error {
-	var packet []byte
-	var packets [][]byte
-	var err error
-	if wire != nil {
-		packet, packets, err = a.buildRequestMaySplitWire(wire, false)
-	} else {
-		packet, packets, err = a.buildRequestMaySplit(req, false)
+func (a *ADNL) sendCustomMessage(ctx context.Context, wire []byte) error {
+	var p syncPacket
+	var queued *syncPacket
+	if w, ok := a.writer.(*clientConn); ok && w.queue != nil {
+		queued = &p
+		if w.queue.batch != nil && ctx != nil {
+			p.more, _ = ctx.Value(morePacketsKey{}).(bool)
+		}
 	}
+
+	packet, packets, err := a.buildRequestMaySplitWire(wire, false, queued)
 	if err != nil {
 		return fmt.Errorf("failed to send custom message: %w", err)
 	}
 
 	if packet != nil {
-		if err = a.send(packet); err != nil {
+		p.buf = packet
+		if err = a.sendPacket(p); err != nil {
 			return fmt.Errorf("failed to send custom packet: %w", err)
 		}
 	} else {
@@ -1114,14 +1142,15 @@ func (a *ADNL) buildRequestMaySplit(req tl.Serializable, useBase bool) (packet [
 		return nil, nil, err
 	}
 
-	return a.buildRequestMaySplitWire(msg, useBase)
+	return a.buildRequestMaySplitWire(msg, useBase, nil)
 }
 
 // buildRequestMaySplitWire builds the packet, or the multipart packets, for a
 // message already in boxed wire form. msg is only read: the split parts alias
 // it and every packet copies it, so a shared PreparedCustomMessage may be
-// passed straight in.
-func (a *ADNL) buildRequestMaySplitWire(msg []byte, useBase bool) (packet []byte, packets [][]byte, err error) {
+// passed straight in. If queued is supplied, a single channel datagram can
+// transfer ownership of the staging buffer to the native UDP writer.
+func (a *ADNL) buildRequestMaySplitWire(msg []byte, useBase bool, queued *syncPacket) (packet []byte, packets [][]byte, err error) {
 	mtu := BasePayloadMTU
 	var headerSz uint32
 	if !useBase { // useBase is true when packet is oversize, and we rebuild it with lower MTU
@@ -1162,7 +1191,7 @@ func (a *ADNL) buildRequestMaySplitWire(msg []byte, useBase bool) (packet []byte
 			if len(buf) > MaxMTU {
 				if !useBase {
 					// Rebuild before any part is sent so every packet uses the same split.
-					return a.buildRequestMaySplitWire(msg, true)
+					return a.buildRequestMaySplitWire(msg, true, queued)
 				}
 				return nil, nil, ErrPacketBiggerThanMTU
 			}
@@ -1171,13 +1200,13 @@ func (a *ADNL) buildRequestMaySplitWire(msg []byte, useBase bool) (packet []byte
 		return nil, packets, nil
 	}
 
-	buf, err := a.buildRequestWire(msg)
+	buf, err := a.buildRequestMessage(nil, msg, queued)
 	if err != nil {
 		return nil, nil, fmt.Errorf("filed to build message, err: %w", err)
 	}
 	if len(buf) > MaxMTU {
 		if !useBase {
-			return a.buildRequestMaySplitWire(msg, true)
+			return a.buildRequestMaySplitWire(msg, true, queued)
 		}
 		return nil, nil, ErrPacketBiggerThanMTU
 	}
@@ -1185,18 +1214,10 @@ func (a *ADNL) buildRequestMaySplitWire(msg []byte, useBase bool) (packet []byte
 }
 
 func (a *ADNL) buildRequest(req tl.Serializable) (buf []byte, err error) {
-	return a.buildRequestMessage(req, nil)
+	return a.buildRequestMessage(req, nil, nil)
 }
 
-// buildRequestWire is buildRequest for a message already in boxed wire form.
-// On an established channel, which is where every relay send lands, the wire
-// goes into the packet directly; the root-packet branches, which also carry a
-// channel message, box it as tl.Raw and take the generic path.
-func (a *ADNL) buildRequestWire(msg []byte) (buf []byte, err error) {
-	return a.buildRequestMessage(nil, msg)
-}
-
-func (a *ADNL) buildRequestMessage(req tl.Serializable, wire []byte) (buf []byte, err error) {
+func (a *ADNL) buildRequestMessage(req tl.Serializable, wire []byte, queued *syncPacket) (buf []byte, err error) {
 	a.lifecycleMx.RLock()
 	defer a.lifecycleMx.RUnlock()
 
@@ -1213,7 +1234,7 @@ func (a *ADNL) buildRequestMessage(req tl.Serializable, wire []byte) (buf []byte
 	if channelReady && !forceRoot && !ch.wantConfirm.Load() {
 		// channel is active
 		if wire != nil {
-			buf, err = ch.createPacketRaw(seqno, wire)
+			buf, err = ch.createPacketRaw(seqno, wire, queued)
 		} else {
 			buf, err = ch.createPacket(seqno, req)
 		}
@@ -1287,28 +1308,50 @@ func (a *ADNL) buildRequestMessage(req tl.Serializable, wire []byte) (buf []byte
 var ErrPacketBiggerThanMTU = fmt.Errorf("packet bigger than MTU")
 
 func (a *ADNL) send(buf []byte) error {
-	if len(buf) > MaxMTU {
+	return a.sendPacket(syncPacket{buf: buf})
+}
+
+func (a *ADNL) sendPacket(p syncPacket) error {
+	size := len(p.buf)
+	if size > MaxMTU {
+		p.release()
 		return ErrPacketBiggerThanMTU
 	}
 
-	if n, err := a.writer.Write(buf, time.Time{}); err != nil {
-		a.stats.noteOutboundError(time.Now())
-		// A missing UDP endpoint can later be learned for a QUIC-only identity.
-		// Similarly, a write timeout can be transient during network overload.
-		if !errors.Is(err, ErrNoUDPAddress) && !strings.Contains(err.Error(), "i/o timeout") {
-			// it should trigger disconnect handler in read routine
-			a.Close()
+	var n int
+	var err error
+	if p.owner != nil {
+		n, err = a.writer.(*clientConn).writePacket(p)
+		if err != nil {
+			// A failed enqueue did not pass ownership to the UDP writer.
+			p.release()
 		}
-		return err
-	} else if n != len(buf) {
+	} else {
+		n, err = a.writer.Write(p.buf, time.Time{})
+	}
+
+	if err != nil {
+		return a.packetWriteError(err)
+	} else if n != size {
 		a.stats.noteOutboundError(time.Now())
 		return fmt.Errorf("not full packet was written")
 	}
 
 	now := time.Now()
-	a.stats.noteOutboundPacket(len(buf), now)
+	a.stats.noteOutboundPacket(size, now)
 	atomic.StoreInt64(&a.respondWithNopAfter, now.Add(respondWithNopDelay).UnixNano())
 	return nil
+}
+
+func (a *ADNL) packetWriteError(err error) error {
+	a.stats.noteOutboundError(time.Now())
+	// A missing UDP endpoint can later be learned for a QUIC-only identity.
+	// Similarly, a write timeout can be transient during network overload.
+	if !errors.Is(err, ErrNoUDPAddress) && !strings.Contains(err.Error(), "i/o timeout") {
+		// it should trigger disconnect handler in read routine
+		a.Close()
+	}
+	return err
 }
 
 func decodePacket(key ed25519.PrivateKey, packet []byte) ([]byte, error) {
@@ -1543,6 +1586,14 @@ func (a *ADNL) rootReinitOptions(now time.Time) (bool, rootPacketOptions) {
 
 	lastAt := time.Unix(0, last)
 	if now.Sub(lastAt) < idleReinitSilence {
+		return false, rootPacketOptions{}
+	}
+
+	// A channel packet may have ended the idle period. Serialize recovery
+	// and address expiry with that packet's receive timestamp and versions.
+	a.recvMx.Lock()
+	defer a.recvMx.Unlock()
+	if atomic.LoadInt64(&a.lastReceivedPacket) != last {
 		return false, rootPacketOptions{}
 	}
 

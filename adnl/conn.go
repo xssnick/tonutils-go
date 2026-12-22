@@ -1,11 +1,13 @@
 package adnl
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -13,31 +15,119 @@ type clientConn struct {
 	closed  bool
 	closer  chan bool
 	onClose func()
-	writer  func(p []byte, deadline time.Time) (err error)
+	peer    *peerConn
+	queue   *SyncConn
 	mx      sync.Mutex
 }
 
-func newWriter(writer func(p []byte, deadline time.Time) (err error), close func()) *clientConn {
-	return &clientConn{
-		onClose: close,
-		closer:  make(chan bool, 1),
-		writer:  writer,
+func newWriter(peer *peerConn, close func()) *clientConn {
+	// Only native UDP completes a write before it returns. Wrappers (even
+	// nested SyncConns) can retain the bytes and need a private copy.
+	var conn net.PacketConn
+	switch m := peer.server.reader.(type) {
+	case *SingleNetManager:
+		conn = m.conn
+	case *MultiNetManager:
+		conn = m.conn
 	}
+
+	c := &clientConn{onClose: close, closer: make(chan bool, 1), peer: peer}
+	if queue, ok := conn.(*SyncConn); ok {
+		if _, native := queue.conn.(*net.UDPConn); native {
+			c.queue = queue
+		}
+	}
+	return c
 }
 
 var ErrPeerConnClosed = errors.New("peer connection was closed")
 
-func (c *clientConn) Write(b []byte, deadline time.Time) (n int, err error) {
+func (c *clientConn) Write(b []byte, _ time.Time) (int, error) {
+	return c.writePacket(syncPacket{buf: b})
+}
+
+func (c *clientConn) writePacket(p syncPacket) (int, error) {
 	select {
 	case <-c.closer:
 		return 0, ErrPeerConnClosed
 	default:
 	}
 
-	if err = c.writer(b, deadline); err != nil {
+	p.addr = *(*net.Addr)(atomic.LoadPointer(&c.peer.addr))
+	if p.addr == nil {
+		return 0, ErrNoUDPAddress
+	}
+	if p.owner != nil {
+		return c.queue.enqueue(p)
+	}
+	if err := c.peer.server.write(p.addr, p.buf); err != nil {
 		return 0, err
 	}
-	return len(b), nil
+	return len(p.buf), nil
+}
+
+// writePackets transfers one native UDP batch to the writer in FIFO order.
+// Only the descriptors are copied. The caller keeps all buffers on error.
+func (c *clientConn) writePackets(ctx context.Context, packets []syncPacket) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-c.closer:
+		return ErrPeerConnClosed
+	default:
+	}
+	addr := *(*net.Addr)(atomic.LoadPointer(&c.peer.addr))
+	if addr == nil {
+		return ErrNoUDPAddress
+	}
+
+	s := c.queue
+	s.writeMx.RLock()
+	defer s.writeMx.RUnlock()
+	if s.closerCtx.Err() != nil {
+		return net.ErrClosed
+	}
+
+	// A queue slot can now represent up to udpBatchSize packets. Bound
+	// the extra packets by the original queue capacity, rounded up to at
+	// least one batch for small and unbuffered queues.
+	s.batchOnce.Do(func() {
+		s.batchSlots = make(chan struct{}, max(1, cap(s.chWrite)/udpBatchSize))
+	})
+	select {
+	case s.batchSlots <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.closerCtx.Done():
+		return net.ErrClosed
+	case <-c.closer:
+		return ErrPeerConnClosed
+	}
+
+	batch := queuedBatchPool.Get().(*queuedBatch)
+	batch.n = len(packets)
+	for i, p := range packets {
+		p.addr = addr
+		batch.packets[i] = p
+	}
+
+	// The shared UDP writer can outlive this peer. Cancel both waits
+	// on peer close, including when the queue is full of single packets.
+	var err error
+	select {
+	case s.chWrite <- syncPacket{batch: batch}:
+		return nil
+	case <-ctx.Done():
+		err = ctx.Err()
+	case <-s.closerCtx.Done():
+		err = net.ErrClosed
+	case <-c.closer:
+		err = ErrPeerConnClosed
+	}
+	clear(batch.packets[:batch.n])
+	s.putBatch(batch)
+	return err
 }
 
 func (c *clientConn) Close() error {
@@ -55,21 +145,40 @@ func (c *clientConn) Close() error {
 	return nil
 }
 
+type queuedBatch struct {
+	packets [udpBatchSize]syncPacket
+	n       int
+}
+
+var queuedBatchPool = sync.Pool{New: func() any { return new(queuedBatch) }}
+
 type syncPacket struct {
-	addr net.Addr
-	buf  []byte
+	addr  net.Addr
+	buf   []byte
+	owner *bytes.Buffer // if set, the writer returns it to packetBuildPool after use
+	batch *queuedBatch  // queue entry for a preassembled batch, never nested
+	more  bool          // another packet is being prepared in this burst
+}
+
+func (p *syncPacket) release() {
+	if p.owner != nil {
+		putPacketBuild(p.owner)
+	}
+	*p = syncPacket{}
 }
 
 type SyncConn struct {
-	conn      net.PacketConn
-	batch     packetBatchConn
-	chWrite   chan syncPacket
-	closerCtx context.Context
-	closer    context.CancelFunc
-	writeMx   sync.RWMutex
-	closeOnce sync.Once
-	closeErr  error
-	writeDone chan struct{}
+	conn       net.PacketConn
+	batch      packetBatchConn
+	chWrite    chan syncPacket
+	batchOnce  sync.Once
+	batchSlots chan struct{}
+	closerCtx  context.Context
+	closer     context.CancelFunc
+	writeMx    sync.RWMutex
+	closeOnce  sync.Once
+	closeErr   error
+	writeDone  chan struct{}
 }
 
 func NewSyncConn(conn net.PacketConn, packetsBufSz int) *SyncConn {
@@ -90,11 +199,37 @@ func NewSyncConn(conn net.PacketConn, packetsBufSz int) *SyncConn {
 	return sc
 }
 
+func (s *SyncConn) putBatch(batch *queuedBatch) {
+	queuedBatchPool.Put(batch)
+	<-s.batchSlots
+}
+
+func (s *SyncConn) discard(p syncPacket) {
+	if p.batch == nil {
+		p.release()
+		return
+	}
+	for i := range p.batch.n {
+		p.batch.packets[i].release()
+	}
+	s.putBatch(p.batch)
+}
+
 func (s *SyncConn) writer() {
+	var next *queuedBatch
 	var slots [udpBatchSize]syncPacket
+	var timer *time.Timer
 	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
 		_ = s.closeConn()
-		clear(slots[:])
+		if next != nil {
+			s.discard(syncPacket{batch: next})
+		}
+		for i := range slots {
+			slots[i].release()
+		}
 
 		// Cancelled enqueues leave before taking the exclusive lock. This
 		// makes draining final: no sender can retain a new buffer after exit.
@@ -103,7 +238,8 @@ func (s *SyncConn) writer() {
 		defer close(s.writeDone)
 		for {
 			select {
-			case <-s.chWrite:
+			case p := <-s.chWrite:
+				s.discard(p)
 			default:
 				return
 			}
@@ -115,61 +251,120 @@ func (s *SyncConn) writer() {
 			return
 		}
 
-		select {
-		case p := <-s.chWrite:
-			slots[0] = p
-		case <-s.closerCtx.Done():
-			return
+		if next == nil {
+			select {
+			case p := <-s.chWrite:
+				if p.batch != nil {
+					next = p.batch
+				} else {
+					slots[0] = p
+				}
+			case <-s.closerCtx.Done():
+				return
+			}
+		}
+
+		if next != nil {
+			if !s.writeQueued(next.packets[:next.n]) {
+				return
+			}
+			s.putBatch(next)
+			next = nil
+			continue
 		}
 
 		n := 1
 		if s.batch != nil {
+			more := slots[0].more
+			var timeout <-chan time.Time
 		drain:
 			for n < len(slots) {
+				var p syncPacket
 				select {
-				case p := <-s.chWrite:
-					slots[n] = p
-					n++
+				case p = <-s.chWrite:
 				default:
-					break drain
+					if !more || n >= udpBatchTarget {
+						break drain
+					}
+
+					// An explicit burst can outrun its producer. Use one
+					// deadline for the whole batch in case it was interrupted.
+					if timeout == nil {
+						if timer == nil {
+							timer = time.NewTimer(udpBatchWait)
+						} else {
+							timer.Reset(udpBatchWait)
+						}
+						timeout = timer.C
+					}
+					select {
+					case p = <-s.chWrite:
+					case <-s.closerCtx.Done():
+						return
+					case <-timeout:
+						break drain
+					}
 				}
+
+				// Flush earlier singles first. Keep this batch intact so
+				// the UDP writer can group all of its segments at once.
+				if p.batch != nil {
+					next = p.batch
+					break
+				}
+
+				// Never hold a control packet behind another sender's burst.
+				more = more && p.more
+				slots[n] = p
+				n++
 			}
 		}
 
-		for written := 0; written < n; {
-			var sent int
-			var err error
-			if s.batch != nil {
-				sent, err = s.batch.writeBatch(slots[written:n])
-			} else {
-				p := slots[written]
-				_, err = s.conn.WriteTo(p.buf, p.addr)
-				if err == nil {
-					sent = 1
-				}
-			}
+		if !s.writeQueued(slots[:n]) {
+			return
+		}
+	}
+}
 
-			clear(slots[written : written+sent])
-			written += sent
-			if err == nil && sent == 0 {
-				err = io.ErrNoProgress
+// writeQueued releases sent and failed packets. On shutdown the caller
+// releases the unconsumed tail with the rest of the queue.
+func (s *SyncConn) writeQueued(slots []syncPacket) bool {
+	for written := 0; written < len(slots); {
+		var sent int
+		var err error
+		if s.batch != nil {
+			sent, err = s.batch.writeBatch(slots[written:])
+		} else {
+			p := slots[written]
+			_, err = s.conn.WriteTo(p.buf, p.addr)
+			if err == nil {
+				sent = 1
 			}
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || s.closerCtx.Err() != nil {
-					return
-				}
-				if Logger != nil {
-					Logger("[CONN] Write error:", err.Error())
-				}
-				if written < n {
-					// As with a single WriteTo error, discard the failing
-					// datagram and keep later queued packets deliverable.
-					slots[written] = syncPacket{}
-					written++
-				}
+		}
+
+		for i := written; i < written+sent; i++ {
+			slots[i].release()
+		}
+		written += sent
+		if err == nil && sent == 0 {
+			err = io.ErrNoProgress
+		}
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) || s.closerCtx.Err() != nil {
+				return false
+			}
+			if Logger != nil {
+				Logger("[CONN] Write error:", err.Error())
+			}
+			if written < len(slots) {
+				// As with a single WriteTo error, discard the failing
+				// datagram and keep later queued packets deliverable.
+				slots[written].release()
+				written++
 			}
 		}
 	}
+	return true
 }
 
 func (s *SyncConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
@@ -179,6 +374,10 @@ func (s *SyncConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 // WriteTo queues p for asynchronous transmission. Its contents must remain
 // immutable after return; ADNL sends independent packet buffers for this reason.
 func (s *SyncConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
+	return s.enqueue(syncPacket{addr: addr, buf: p})
+}
+
+func (s *SyncConn) enqueue(p syncPacket) (int, error) {
 	s.writeMx.RLock()
 	defer s.writeMx.RUnlock()
 
@@ -188,8 +387,8 @@ func (s *SyncConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	select {
 	case <-s.closerCtx.Done():
 		return 0, net.ErrClosed
-	case s.chWrite <- syncPacket{addr, p}:
-		return len(p), nil
+	case s.chWrite <- p:
+		return len(p.buf), nil
 	}
 }
 

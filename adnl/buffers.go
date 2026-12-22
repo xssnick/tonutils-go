@@ -11,13 +11,9 @@ import (
 // + ephemeral public key + checksum).
 var packetHeaderPad [96]byte
 
-// A packet is assembled in a pooled staging buffer and copied out exactly
-// sized. The copy is what makes the pool safe: the datagram we return is
-// handed to the net manager, which may keep it queued past our return (see
-// SyncConn.WriteTo), so the staging array can never be handed over -- only
-// reused. In exchange every packet used to burn three allocations of a fixed
-// 1648 bytes (the 64-byte seed slice, the bytes.Buffer, and the MaxMTU grow)
-// no matter how small the packet actually was.
+// The native UDP writer owns the staging buffer until it finishes sending.
+// Other transports may retain the datagram indefinitely, so they always
+// receive an independent copy.
 var packetBuildPool = sync.Pool{
 	New: func() any { return bytes.NewBuffer(make([]byte, 0, MaxMTU)) },
 }

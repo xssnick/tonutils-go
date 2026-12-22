@@ -9,7 +9,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.2.0
 	github.com/xssnick/quic-go-ton v0.0.0-20261001181112-f2ad8f940a32
 	github.com/xssnick/raptorq v1.6.0
-	golang.org/x/crypto v0.57.0
-	golang.org/x/net v0.59.0
-	golang.org/x/sys v0.48.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/net v0.65.0
+	golang.org/x/sys v0.51.0
 )

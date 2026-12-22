@@ -91,6 +91,10 @@ type UDPPacket struct {
 	from net.Addr
 	data []byte
 	n    int
+
+	// Only native channel queues link packets from one UDP GRO message.
+	next    *UDPPacket
+	groMore bool
 }
 
 type Gateway struct {
@@ -337,14 +341,21 @@ func (g *Gateway) listenPackets(input <-chan *UDPPacket, channelsOnly bool) {
 			if !ok {
 				return
 			}
-			if p.n >= 32 {
-				if !channelsOnly && bytes.Equal(g.id, p.data[:32]) {
-					g.processRootPacket(p)
-				} else {
-					g.processChannelPacket(p)
+			// Each segment retains its own packet checks and buffer ownership.
+			// A handler may close the gateway while processing the group.
+			for p != nil {
+				next := p.next
+				p.next = nil
+				if p.n >= 32 && g.globalCtx.Err() == nil {
+					if !channelsOnly && bytes.Equal(g.id, p.data[:32]) {
+						g.processRootPacket(p)
+					} else {
+						g.processChannelPacket(p)
+					}
 				}
+				g.reader.Free(p)
+				p = next
 			}
-			g.reader.Free(p)
 		}
 	}
 }
@@ -897,13 +908,7 @@ func (g *Gateway) registerClient(addr net.Addr, key ed25519.PublicKey, id string
 	if addr != nil {
 		a.addr = addr.String()
 	}
-	a.writer = newWriter(func(p []byte, deadline time.Time) (err error) {
-		currentAddr := *(*net.Addr)(atomic.LoadPointer(&peer.addr))
-		if currentAddr == nil {
-			return ErrNoUDPAddress
-		}
-		return g.write(currentAddr, p)
-	}, a.Close)
+	a.writer = newWriter(peer, a.Close)
 	peer.client = a
 
 	g.peers[id] = peer

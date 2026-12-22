@@ -37,6 +37,7 @@ type PacketContent struct {
 	reinitDateStore, dstReinitDateStore        int32
 	fromStore                                  keys.PublicKeyED25519
 	messageStore                               [1]any
+	borrowedStore                              borrowedCustomMessage
 }
 
 func (p *PacketContent) SeqnoValue() int64 {
@@ -112,7 +113,11 @@ func parsePacket(data []byte) (*PacketContent, error) {
 // parsePacketInto avoids allocating PacketContent itself on synchronous
 // receive paths. Nested messages may still allocate; packet and all slices
 // that alias data must not outlive data.
-func parsePacketInto(packet *PacketContent, data []byte) (err error) {
+func parsePacketInto(packet *PacketContent, data []byte) error {
+	return parsePacketWithHandlers(packet, data, nil)
+}
+
+func parsePacketWithHandlers(packet *PacketContent, data []byte, handlers *customMessageHandlers) (err error) {
 	*packet = PacketContent{}
 	orig := data
 
@@ -157,7 +162,11 @@ func parsePacketInto(packet *PacketContent, data []byte) (err error) {
 	}
 
 	if flags&_FlagOneMessage != 0 {
-		data, err = parseMessageNoCopyInto(&packet.messageStore[0], data)
+		if handlers != nil && handlers.borrowed != nil && flags&_FlagMultipleMessages == 0 {
+			data, err = handlers.parseSingleMessage(packet, data)
+		} else {
+			data, err = parseMessageNoCopyInto(&packet.messageStore[0], data)
+		}
 		if err != nil {
 			return fmt.Errorf("failed to parse 'message', err: %w", err)
 		}
