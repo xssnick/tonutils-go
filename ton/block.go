@@ -801,18 +801,30 @@ func LoadShardsFromHashesWithBudget(shardHashes *cell.Dictionary, skipPruned boo
 		return []*BlockIDExt{}, nil
 	}
 
-	kvs, err := shardHashes.LoadAllWithBudget(budget)
+	// Charge all workchain entries before walking their shard trees. Only
+	// the trees may skip pruned branches, never the workchain dictionary.
+	type shardTree struct {
+		workchain [4]byte
+		value     cell.Slice
+	}
+	var first [1]shardTree
+	trees := first[:0]
+	err = shardHashes.ForEachRawWithBudget(budget, false, func(key []byte, value cell.Slice) error {
+		tree := shardTree{value: value}
+		copy(tree.workchain[:], key)
+		trees = append(trees, tree)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load shard hashes dict: %w", err)
 	}
+	if bits := shardHashes.GetKeySize(); bits < 32 && len(trees) != 0 {
+		return nil, fmt.Errorf("failed to load workchain: %w", cell.ErrNotEnoughData(int(bits), 32))
+	}
 
-	for _, kv := range kvs {
-		workchain, err := kv.Key.LoadInt(32)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load workchain: %w", err)
-		}
-
-		binTreeRef, err := kv.Value.LoadRef()
+	for _, tree := range trees {
+		workchain := int32(binary.BigEndian.Uint32(tree.workchain[:]))
+		binTreeRef, err := tree.value.LoadRef()
 		if err != nil {
 			return nil, fmt.Errorf("failed to load bin tree ref: %w", err)
 		}
@@ -851,7 +863,7 @@ func LoadShardsFromHashesWithBudget(shardHashes *cell.Dictionary, skipPruned boo
 					return fmt.Errorf("load ShardDesc err: %w", err)
 				}
 				shards = append(shards, &BlockIDExt{
-					Workchain: int32(workchain),
+					Workchain: workchain,
 					Shard:     shardID,
 					SeqNo:     shardDesc.SeqNo,
 					RootHash:  shardDesc.RootHash,
@@ -863,7 +875,7 @@ func LoadShardsFromHashesWithBudget(shardHashes *cell.Dictionary, skipPruned boo
 					return fmt.Errorf("load ShardDescB err: %w", err)
 				}
 				shards = append(shards, &BlockIDExt{
-					Workchain: int32(workchain),
+					Workchain: workchain,
 					Shard:     shardID,
 					SeqNo:     shardDesc.SeqNo,
 					RootHash:  shardDesc.RootHash,

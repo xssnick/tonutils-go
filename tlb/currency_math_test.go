@@ -172,6 +172,38 @@ func TestCurrencyCollectionSubUnderflow(t *testing.T) {
 	}
 }
 
+func TestCurrencyCollectionSubRawPayload(t *testing.T) {
+	const id = 0xffffffff
+	left := mustExtraDict(t, map[uint32]int64{1: 10})
+	payload := cell.BeginCell().MustStoreVarUInt(3, 32).MustStoreUInt(5, 3).MustStoreRef(cell.BeginCell().EndCell())
+	if err := left.SetBuilderByUintKey(id, payload); err != nil {
+		t.Fatal(err)
+	}
+	right := ccFromNano(0, mustExtraDict(t, map[uint32]int64{1: 2}))
+	result, err := ccFromNano(0, left).Sub(right)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := result.ExtraCurrencies.LoadValueByUintKey(id)
+	if err != nil || got.MustToCell().HashKey() != payload.EndCell().HashKey() {
+		t.Fatalf("unmodified extra currency lost data: %v", err)
+	}
+
+	for _, width := range []uint{7, 31} {
+		short := cell.NewDict(width)
+		if err = short.SetBuilderByUintKey(1, payload); err != nil {
+			t.Fatal(err)
+		}
+		bad := ccFromNano(0, short)
+		if _, err = bad.Sub(right); !cell.IsNotEnoughDataError(err) {
+			t.Fatalf("short left key (%d): %v", width, err)
+		}
+		if _, err = right.GreaterOrEqual(bad); !cell.IsNotEnoughDataError(err) {
+			t.Fatalf("short right key (%d): %v", width, err)
+		}
+	}
+}
+
 func TestCurrencyCollectionSubDropsZeroEntries(t *testing.T) {
 	a := ccFromNano(1000, mustExtraDict(t, map[uint32]int64{1: 10, 2: 20}))
 	b := ccFromNano(400, mustExtraDict(t, map[uint32]int64{1: 10, 2: 5}))

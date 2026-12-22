@@ -120,19 +120,26 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 		return nil, fmt.Errorf("failed to load shard account blocks root: %w", err)
 	}
 
-	accountList, err := root.AsDict(256).LoadAllWithBudget(budget)
+	// Charge the entire account dictionary before any nested transaction
+	// walks. Keep just the value cursors, without building 256-bit key cells.
+	var accountValues []cell.Slice
+	err = root.AsDict(256).ForEachRawWithBudget(budget, false, func(_ []byte, value cell.Slice) error {
+		accountValues = append(accountValues, value)
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load account blocks: %w", err)
 	}
 
 	txList := make([]*Transaction, 0)
-	for _, accountKV := range accountList {
-		if err = skipCurrencyCollectionBoundary(accountKV.Value); err != nil {
+	for i := range accountValues {
+		value := &accountValues[i]
+		if err = skipCurrencyCollectionBoundary(value); err != nil {
 			return nil, fmt.Errorf("failed to load account block fees: %w", err)
 		}
 
 		var accountBlock AccountBlock
-		if err = LoadFromCell(&accountBlock, accountKV.Value); err != nil {
+		if err = LoadFromCell(&accountBlock, value); err != nil {
 			return nil, fmt.Errorf("failed to load account block: %w", err)
 		}
 
@@ -140,29 +147,41 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 			continue
 		}
 
+		var txErr error
 		txRoot := accountBlock.Transactions.AsCell()
-		txKVList, err := txRoot.AsDict(64).LoadAllWithBudget(budget)
-		if err != nil {
-			return nil, fmt.Errorf("failed to load account transactions: %w", err)
-		}
-
-		for _, txKV := range txKVList {
-			if err = skipCurrencyCollectionBoundary(txKV.Value); err != nil {
-				return nil, fmt.Errorf("failed to load tx fees: %w", err)
+		err = txRoot.AsDict(64).ForEachRawWithBudget(budget, false, func(_ []byte, value cell.Slice) error {
+			// Traversal errors take precedence over malformed transaction
+			// payloads, so finish charging this dictionary after a decode error.
+			if txErr != nil {
+				return nil
 			}
 
-			txCell, err := txKV.Value.LoadRefCell()
+			if err := skipCurrencyCollectionBoundary(&value); err != nil {
+				txErr = fmt.Errorf("failed to load tx fees: %w", err)
+				return nil
+			}
+
+			txCell, err := value.LoadRefCell()
 			if err != nil {
-				return nil, fmt.Errorf("failed to load tx ref: %w", err)
+				txErr = fmt.Errorf("failed to load tx ref: %w", err)
+				return nil
 			}
 
 			var tx Transaction
 			if err = Parse(&tx, txCell); err != nil {
-				return nil, fmt.Errorf("failed to load tx from cell: %w", err)
+				txErr = fmt.Errorf("failed to load tx from cell: %w", err)
+				return nil
 			}
 
 			tx.Hash = txCell.Hash()
 			txList = append(txList, &tx)
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to load account transactions: %w", err)
+		}
+		if txErr != nil {
+			return nil, txErr
 		}
 	}
 

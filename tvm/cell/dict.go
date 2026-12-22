@@ -8,7 +8,6 @@ import (
 	"math/big"
 	"math/bits"
 	"sort"
-	"strings"
 )
 
 type Dictionary struct {
@@ -1292,6 +1291,9 @@ func (d *Dictionary) IsEmpty() bool {
 }
 
 // LoadAll collects the dictionary entries using DefaultDictWalkBudget.
+//
+// Deprecated: use [Dictionary.ForEachRaw] or [Dictionary.ForEachRawWithBudget]
+// to visit entries without allocating a key cell and two slices per entry.
 func (d *Dictionary) LoadAll(skipPruned ...bool) ([]DictKV, error) {
 	budget := DefaultDictWalkBudget
 	return d.LoadAllWithBudget(&budget, skipPruned...)
@@ -1299,91 +1301,116 @@ func (d *Dictionary) LoadAll(skipPruned ...bool) ([]DictKV, error) {
 
 // LoadAllWithBudget collects every entry, charging even skipped pruned branches.
 // It returns no entries when the supplied budget is exhausted before completion.
+//
+// Deprecated: use [Dictionary.ForEachRawWithBudget] for incremental traversal.
 func (d *Dictionary) LoadAllWithBudget(budget *DictWalkBudget, skipPruned ...bool) ([]DictKV, error) {
 	if d == nil || d.root == nil {
 		return []DictKV{}, nil
 	}
-	return d.mapInner(nil, d.keySz, d.keySz, d.tracedRoot(), BeginCell(), len(skipPruned) > 0 && skipPruned[0], budget)
-}
-
-func (d *Dictionary) mapInner(out []DictKV, keySz, leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool, budget *DictWalkBudget) ([]DictKV, error) {
-	if err := budget.Visit(); err != nil {
+	if err := validateDictKeySize(d.keySz); err != nil {
 		return nil, err
 	}
 
-	var err error
-	var sz uint
+	var out []DictKV
+	err := walkDictEntries(d.keySz, d.tracedRoot(), BeginCell(), len(skipPruned) > 0 && skipPruned[0], budget, func(key *Builder, value Slice) error {
+		out = append(out, DictKV{Key: key.ToSlice(), Value: &value})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ForEachRaw visits entries in unsigned key order using [DefaultDictWalkBudget].
+// Keys are read-only packed bits. Only the first GetKeySize bits are significant.
+// Copy the key before the callback returns to retain it. Each value is an
+// independent slice cursor. Returning an error stops the walk.
+func (d *Dictionary) ForEachRaw(fn func(key []byte, value Slice) error) error {
+	budget := DefaultDictWalkBudget
+	return d.ForEachRawWithBudget(&budget, false, fn)
+}
+
+// ForEachRawWithBudget is [Dictionary.ForEachRaw] with a shared visit budget.
+// It accepts augmented fork payloads. With skipPruned, pruned branches cost
+// one visit each but yield no entries. An error can follow earlier callbacks.
+func (d *Dictionary) ForEachRawWithBudget(budget *DictWalkBudget, skipPruned bool, fn func(key []byte, value Slice) error) error {
+	if d == nil {
+		return nil
+	}
+	if err := validateDictKeySize(d.keySz); err != nil {
+		return err
+	}
+	if d.root == nil {
+		return nil
+	}
+
+	return walkDictEntries(d.keySz, d.tracedRoot(), BeginCell(), skipPruned, budget, func(key *Builder, value Slice) error {
+		raw := key.dataSlice()
+		return fn(raw[:len(raw):len(raw)], value)
+	})
+}
+
+func walkDictEntries(leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool, budget *DictWalkBudget, visit func(*Builder, Slice) error) error {
+	if err := budget.Visit(); err != nil {
+		return err
+	}
 
 	if c.IsSpecial() && (!c.IsLazy() || skipPruned) {
 		if skipPruned && c.GetType() == PrunedCellType {
 			// ignore pruned keys
-			return out, nil
+			return nil
 		}
 		if c.Trace().dictSpecialResolver() == nil {
-			return nil, fmt.Errorf("dict %w, cannot load some values", ErrDictHasSpecialCells)
+			return fmt.Errorf("dict %w, cannot load some values", ErrDictHasSpecialCells)
 		}
 	}
 
 	// the walk reuses a value slice, only leaf values escape
 	var loader Slice
-	if err = c.BeginParseInto(&loader); err != nil {
-		return nil, err
+	if err := c.BeginParseInto(&loader); err != nil {
+		return err
 	}
 	if loader.cell.IsSpecial() {
 		if skipPruned && loader.cell.GetType() == PrunedCellType {
-			return out, nil
+			return nil
 		}
 		resolved, err := resolveDictNodeCell(loader.cell, loader.Trace(), nil, "dict")
 		if err != nil {
-			return nil, err
+			return err
 		}
 		trace := CombineTraces(resolved.Trace(), loader.Trace())
 		if err = resolved.BeginParseIntoWithTrace(&loader, nil); err != nil {
-			return nil, err
+			return err
 		}
 		loader.SetTrace(trace)
 	}
 
-	sz, keyPrefix, err = loadLabel(leftKeySz, &loader, keyPrefix)
+	sz, _, err := loadLabel(leftKeySz, &loader, keyPrefix)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// LoadAll is also the raw HashmapAug walker used by block parsers: a fork
-	// may carry augmentation bits after its label, while its first two refs are
-	// still the dictionary children.
-
-	// until key size is not equals we go deeper
-	if keyPrefix.BitsUsed() < keySz {
-		// the walk shares one key builder: append a bit, descend, roll back
-		saved := keyPrefix.BitsUsed()
-
-		// 0 bit branch
-		left, err := loadDictMapRef(&loader, skipPruned)
-		if err != nil {
-			return nil, err
-		}
-
-		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), left, keyPrefix.MustStoreUInt(0, 1), skipPruned, budget)
-		if err != nil {
-			return nil, err
-		}
-		keyPrefix.truncateBits(saved)
-
-		// 1 bit branch
-		right, err := loadDictMapRef(&loader, skipPruned)
-		if err != nil {
-			return nil, err
-		}
-		out, err = d.mapInner(out, keySz, leftKeySz-(1+sz), right, keyPrefix.MustStoreUInt(1, 1), skipPruned, budget)
-		keyPrefix.truncateBits(saved)
-		return out, err
+	if sz == leftKeySz {
+		return visit(keyPrefix, loader)
 	}
 
-	value := loader
-	return append(out, DictKV{
-		Key:   keyPrefix.ToSlice(),
-		Value: &value,
-	}), nil
+	// A HashmapAug fork may carry extra payload after its label. Only the
+	// first two refs are children. Share one key builder across both paths.
+	saved := keyPrefix.BitsUsed()
+	for bit := uint64(0); bit < 2; bit++ {
+		child, err := loadDictMapRef(&loader, skipPruned)
+		if err != nil {
+			return err
+		}
+
+		keyPrefix.MustStoreUInt(bit, 1)
+		err = walkDictEntries(leftKeySz-sz-1, child, keyPrefix, skipPruned, budget, visit)
+		if err != nil {
+			return err
+		}
+		keyPrefix.truncateBits(saved)
+	}
+	return nil
 }
 
 func loadDictMapRef(loader *Slice, skipPruned bool) (*Cell, error) {
@@ -1648,19 +1675,28 @@ func (d *Dictionary) ToCell() (*Cell, error) {
 }
 
 func (d *Dictionary) String() string {
-	kv, err := d.LoadAll(true)
-	if err != nil {
-		return "{Corrupted Dict}"
-	}
-
-	list := make([]string, 0, len(kv))
-	for _, dictKV := range kv {
-		list = append(list, fmt.Sprintf("Key %s: Value %d bits, %d refs", dictKV.Key.String(), dictKV.Value.BitsLeft(), dictKV.Value.RefsNum()))
-	}
-
-	if len(list) == 0 {
+	if d == nil || d.root == nil {
 		return "{}"
 	}
 
-	return "{\n\t" + strings.Join(list, "\n\t") + "\n}"
+	w := dumpWriter{limit: defaultDumpLimit}
+	budget := DefaultDictWalkBudget
+	err := d.ForEachRawWithBudget(&budget, true, func(key []byte, value Slice) error {
+		if w.builder.Len() == 0 {
+			w.builder.WriteByte('{')
+		}
+		fmt.Fprintf(&w.builder, "\n\tKey %d[", d.keySz)
+		writeDumpHex(&w, key, d.keySz)
+		fmt.Fprintf(&w.builder, "]: Value %d bits, %d refs", value.BitsLeft(), value.RefsNum())
+		return nil
+	})
+	if err != nil {
+		return "{Corrupted Dict}"
+	}
+	if w.builder.Len() == 0 {
+		return "{}"
+	}
+
+	w.builder.WriteString("\n}")
+	return w.builder.String()
 }

@@ -509,3 +509,55 @@ func mustBlockchainConfigStoragePricesDict(t *testing.T, values ...ConfigStorage
 
 	return dict.AsCell()
 }
+
+func TestBlockchainConfigAllSignedKeysAndMissingRef(t *testing.T) {
+	low := cell.BeginCell().MustStoreUInt(1, 4).EndCell()
+	high := cell.BeginCell().MustStoreUInt(2, 4).EndCell()
+	cfg := BlockchainConfig{Root: mustBlockchainConfigRoot(t, map[uint32]*cell.Cell{
+		0: low, 1 << 31: high, ^uint32(0): low,
+	})}
+
+	got := cfg.All()
+	if len(got) != 3 || got[0] != low || got[-1<<31] != high || got[-1] != low {
+		t.Fatalf("incorrect signed config keys: %v", got)
+	}
+
+	dict := cfg.Root.AsDict(32)
+	if err := dict.SetIntKey(big.NewInt(-1), cell.BeginCell().EndCell()); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Root = dict.AsCell()
+	if cfg.All() != nil {
+		t.Fatal("returned a partial config after a missing ref")
+	}
+}
+
+func TestBlockchainConfigStoragePricesUnsignedOrder(t *testing.T) {
+	first := ConfigStoragePrices{ValidSince: 1, BitPrice: 42}
+	last := ConfigStoragePrices{ValidSince: 1 << 31, BitPrice: 99}
+	prices := mustBlockchainConfigStoragePricesDict(t, last, first)
+	cfg := BlockchainConfig{Root: mustBlockchainConfigRoot(t, map[uint32]*cell.Cell{
+		ConfigParamStoragePrices: prices,
+	})}
+
+	for now, want := range map[uint32]ConfigStoragePrices{1: first, 1<<31 - 1: first, 1 << 31: last, 0: last} {
+		got, err := cfg.GetStoragePrices(now)
+		if err != nil || *got != want {
+			t.Fatalf("at %d: got %+v, want %+v, err=%v", now, got, want, err)
+		}
+	}
+
+	// Even a future price must match its key when querying an earlier time.
+	dict := prices.AsDict(32)
+	v, err := ToCell(&first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dict.SetIntKey(big.NewInt(1<<31), v); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Root = mustBlockchainConfigRoot(t, map[uint32]*cell.Cell{ConfigParamStoragePrices: dict.AsCell()})
+	if _, err = cfg.GetStoragePrices(1); err == nil {
+		t.Fatal("accepted a mismatching future price")
+	}
+}

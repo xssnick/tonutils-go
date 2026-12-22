@@ -678,3 +678,32 @@ func bytesWithFirstBitFlipped(src []byte) []byte {
 	out[0] ^= 0x80
 	return out
 }
+
+func TestTransactionSuspendedAddressesWireOrder(t *testing.T) {
+	dict := cell.NewDict(288)
+	for _, wc := range []int64{-1, 127, -128, 0} {
+		for _, suffix := range []byte{0xff, 0, 0x80} {
+			key := cell.BeginCell().MustStoreInt(wc, 32).MustStoreSlice(make([]byte, 31), 248).MustStoreUInt(uint64(suffix), 8)
+			if err := dict.Set(key.EndCell(), cell.BeginCell().EndCell()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	list, err := tlb.ToCell(&tlb.SuspendedAddressList{Addresses: dict, SuspendedUntil: 42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := transactionTestConfigWithParams(t, map[uint32]*cell.Cell{tlb.ConfigParamSuspendedAddressList: list})
+
+	for _, wc := range []int8{-128, -1, 0, 1, 127} {
+		for _, suffix := range []byte{0, 1, 0x7f, 0x80, 0xfe, 0xff} {
+			data := make([]byte, 32)
+			data[31] = suffix
+			addr := address.NewAddress(0, byte(wc), data)
+			want := wc != 1 && (suffix == 0 || suffix == 0x80 || suffix == 0xff)
+			if cfg.isAddressSuspended(41, addr) != want || cfg.isAddressSuspended(42, addr) {
+				t.Fatalf("workchain %d, suffix %x, want suspended=%v until 42", wc, suffix, want)
+			}
+		}
+	}
+}

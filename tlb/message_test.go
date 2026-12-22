@@ -4,12 +4,70 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
+
+func TestMessagesListToSliceOrderAndErrors(t *testing.T) {
+	var list MessagesList
+	for _, d := range []*cell.Dictionary{nil, cell.NewDict(15)} {
+		list.List = d
+		if got, err := list.ToSlice(); err != nil || got != nil {
+			t.Fatalf("empty list: got %v, err %v", got, err)
+		}
+	}
+
+	for _, id := range []uint64{32767, 3} {
+		msg, err := ToCell(ExternalMessageOut{
+			SrcAddr: address.NewAddress(0, 0, make([]byte, 32)),
+			DstAddr: address.NewAddressNone(), CreatedLT: id, Body: cell.BeginCell().EndCell(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The legacy decoder reads the first reference and ignores extra data.
+		value := cell.BeginCell().MustStoreBoolBit(true).MustStoreRef(msg).MustStoreRef(msg)
+		if err = list.List.SetBuilderByUintKey(id, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := list.ToSlice()
+	if err != nil || len(got) != 2 || got[0].AsExternalOut().CreatedLT != 3 || got[1].AsExternalOut().CreatedLT != 32767 {
+		t.Fatalf("unexpected messages: %v, err %v", got, err)
+	}
+
+	if err = list.List.SetBuilderByUintKey(9, cell.BeginCell()); err != nil {
+		t.Fatal(err)
+	}
+	got, err = list.ToSlice()
+	if got != nil || !errors.Is(err, cell.ErrNoMoreRefs) || !strings.Contains(err.Error(), "message 1:") {
+		t.Fatalf("bad message ref: got %v, err %v", got, err)
+	}
+
+	bad := cell.BeginCell().MustStoreRef(cell.BeginCell().EndCell())
+	if err = list.List.SetBuilderByUintKey(9, bad); err != nil {
+		t.Fatal(err)
+	}
+	got, err = list.ToSlice()
+	if got != nil || !cell.IsNotEnoughDataError(err) || !strings.Contains(err.Error(), "parse message 1:") {
+		t.Fatalf("bad message: got %v, err %v", got, err)
+	}
+
+	// The broken right branch takes precedence over the bad message on the left.
+	left := cell.NewDict(14)
+	if err = left.SetBuilderByUintKey(0, bad); err != nil {
+		t.Fatal(err)
+	}
+	list.List = cell.BeginCell().MustStoreUInt(0, 2).MustStoreRef(left.AsCell()).EndCell().AsDict(15)
+	if got, err = list.ToSlice(); got != nil || !errors.Is(err, cell.ErrNoMoreRefs) {
+		t.Fatalf("bad dictionary: got %v, err %v", got, err)
+	}
+}
 
 func TestInternalMessage_ToCell(t *testing.T) { // need to deploy contract on test-net - > than change config to test-net.
 	src := address.MustParseAddr("EQAOp1zuKuX4zY6L9rEdSLam7J3gogIHhfRu_gH70u2MQnmd") // new address from test net

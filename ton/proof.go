@@ -477,70 +477,58 @@ func GetMainValidators(block *BlockIDExt, catConfig tlb.CatchainConfig, validato
 		return nil, fmt.Errorf("unknown validator set type")
 	}
 
-	type validatorWithKey struct {
-		addr *tlb.ValidatorAddr
-		key  uint16
-	}
+	// Unsigned dictionary order is already validator index order. Only the
+	// first Main entries take part in the shuffle, but every weight counts.
+	validators := make([]*tlb.ValidatorAddr, 0)
+	var totalWeight uint64
+	var seen bool
+	var tail tlb.ValidatorAddr
+	var entryErr error
+	err := validatorsListDict.ForEachRaw(func(_ []byte, value cell.Slice) error {
+		// Finish the traversal so a broken branch still takes precedence.
+		if entryErr != nil {
+			return nil
+		}
 
-	kvs, err := validatorsListDict.LoadAll()
+		val := &tail
+		if len(validators) < validatorsNum {
+			val = new(tlb.ValidatorAddr)
+		}
+		if err := tlb.LoadFromCell(val, &value); err != nil {
+			entryErr = fmt.Errorf("failed to parse validator addr: %w", err)
+			return nil
+		}
+		if bits := validatorsListDict.GetKeySize(); bits < 16 {
+			entryErr = fmt.Errorf("failed to parse validator key: %w", cell.ErrNotEnoughData(int(bits), 16))
+			return nil
+		}
+
+		seen = true
+		totalWeight += val.Weight
+		if len(validators) < validatorsNum {
+			validators = append(validators, val)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load validators list dict: %w", err)
 	}
-
-	var totalWeight uint64
-	var validatorsKeys = make([]validatorWithKey, len(kvs))
-	for i, kv := range kvs {
-		var val tlb.ValidatorAddr
-		if err := tlb.LoadFromCell(&val, kv.Value); err != nil {
-			return nil, fmt.Errorf("failed to parse validator addr: %w", err)
-		}
-
-		key, err := kv.Key.LoadUInt(16)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse validator key: %w", err)
-		}
-
-		totalWeight += val.Weight
-		validatorsKeys[i].addr = &val
-		validatorsKeys[i].key = uint16(key)
+	if entryErr != nil {
+		return nil, entryErr
 	}
-
 	if definedWeight != nil && totalWeight != *definedWeight {
 		return nil, fmt.Errorf("incorrect sum of weights")
 	}
-
-	if len(validatorsKeys) == 0 {
+	if !seen {
 		return nil, fmt.Errorf("zero validators")
 	}
 
-	sort.Slice(validatorsKeys, func(i, j int) bool {
-		return validatorsKeys[i].key < validatorsKeys[j].key
-	})
-
-	if validatorsNum > len(validatorsKeys) {
-		validatorsNum = len(validatorsKeys)
-	}
-
-	var validators = make([]*tlb.ValidatorAddr, validatorsNum)
 	if shuffle {
 		prng := NewValidatorSetPRNG(block.Shard, block.Workchain, ccSeqno, nil)
-
-		idx := make([]uint32, validatorsNum)
-		for i := 0; i < validatorsNum; i++ {
+		for i := range validators {
 			j := prng.NextRanged(uint64(i) + 1)
-			idx[i] = idx[j]
-			idx[j] = uint32(i)
+			validators[i], validators[j] = validators[j], validators[i]
 		}
-
-		for i := 0; i < validatorsNum; i++ {
-			validators[i] = validatorsKeys[idx[i]].addr
-		}
-
-		return validators, nil
-	}
-
-	for i := 0; i < validatorsNum; i++ {
-		validators[i] = validatorsKeys[i].addr
 	}
 
 	return validators, nil

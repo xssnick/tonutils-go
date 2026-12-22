@@ -1,6 +1,8 @@
 package tvm
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -20,10 +22,9 @@ var (
 
 type preparedAddr256 [32]byte
 
-type preparedSuspendedAddr struct {
-	workchain int32
-	addr      preparedAddr256
-}
+// The dictionary is already sorted by the wire representation (a
+// big-endian workchain followed by a 256-bit account id).
+type preparedSuspendedAddr [36]byte
 
 type preparedStoragePrice struct {
 	price tlb.ConfigStoragePrices
@@ -76,7 +77,7 @@ type PreparedBlockchainConfig struct {
 	configAddr     *preparedAddr256
 	blackholeAddr  *preparedAddr256
 	suspendedUntil uint32
-	suspended      map[preparedSuspendedAddr]struct{}
+	suspended      []preparedSuspendedAddr
 	precompiled    map[preparedAddr256]uint64
 	workchains     map[int32]*tlb.WorkchainDescr
 	hasWorkchains  bool
@@ -294,6 +295,22 @@ func (c *PreparedBlockchainConfig) storageDueLimitsFor(masterchain bool) transac
 	return c.dueLimits[transactionConfigMasterchainIndex(masterchain)]
 }
 
+// walkConfigEntries preserves the error order of a full dictionary load:
+// an inaccessible branch takes priority over a malformed entry.
+func walkConfigEntries(dict *cell.Dictionary, name string, decode func([]byte, cell.Slice) error) error {
+	var entryErr error
+	err := dict.ForEachRaw(func(key []byte, value cell.Slice) error {
+		if entryErr == nil {
+			entryErr = decode(key, value)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to load %s: %w", name, err)
+	}
+	return entryErr
+}
+
 func (c *PreparedBlockchainConfig) prepareStoragePrices(bc tlb.BlockchainConfig, strict bool) error {
 	param, err := bc.GetParam(tlb.ConfigParamStoragePrices)
 	if err != nil {
@@ -305,36 +322,28 @@ func (c *PreparedBlockchainConfig) prepareStoragePrices(bc tlb.BlockchainConfig,
 		return fmt.Errorf("failed to load storage prices config param: %w", err)
 	}
 
-	entries, err := param.AsDict(32).LoadAll()
-	if err != nil {
-		return fmt.Errorf("failed to load storage prices dict: %w", err)
-	}
-
-	prices := make([]preparedStoragePrice, 0, len(entries))
-	for _, entry := range entries {
-		key, err := entry.Key.LoadUInt(32)
-		if err != nil {
-			return fmt.Errorf("failed to decode storage prices key: %w", err)
-		}
-
+	// The unsigned dictionary order is chronological after key validation.
+	var prices []preparedStoragePrice
+	err = walkConfigEntries(param.AsDict(32), "storage prices dict", func(key []byte, value cell.Slice) error {
+		validSince := binary.BigEndian.Uint32(key)
+		raw := value // c7 needs the complete, unconsumed value.
 		var price tlb.ConfigStoragePrices
-		value := entry.Value.Copy()
-		if err = tlb.LoadFromCell(&price, value); err != nil {
-			return fmt.Errorf("failed to decode storage prices entry %d: %w", key, err)
+		if err := tlb.LoadFromCell(&price, &value); err != nil {
+			return fmt.Errorf("failed to decode storage prices entry %d: %w", validSince, err)
 		}
 		if value.BitsLeft() != 0 || value.RefsNum() != 0 {
-			return fmt.Errorf("storage prices entry %d has trailing data", key)
+			return fmt.Errorf("storage prices entry %d has trailing data", validSince)
 		}
-		if price.ValidSince != uint32(key) {
-			return fmt.Errorf("invalid storage prices entry %d: valid_since=%d", uint32(key), price.ValidSince)
+		if price.ValidSince != validSince {
+			return fmt.Errorf("invalid storage prices entry %d: valid_since=%d", validSince, price.ValidSince)
 		}
 
-		prices = append(prices, preparedStoragePrice{price: price, slice: entry.Value})
-	}
-
-	sort.Slice(prices, func(i, j int) bool {
-		return prices[i].price.ValidSince < prices[j].price.ValidSince
+		prices = append(prices, preparedStoragePrice{price: price, slice: &raw})
+		return nil
 	})
+	if err != nil {
+		return err
+	}
 	c.storagePrices = prices
 	return nil
 }
@@ -366,27 +375,25 @@ func (c *PreparedBlockchainConfig) prepareSpecialAccounts(bc tlb.BlockchainConfi
 	}
 	// The config root commonly comes from lazy CellDB state. Skipping pruned
 	// branches here silently turns fundamental contracts into ordinary accounts.
-	items, err := fundamental.Addresses.LoadAll()
-	if err != nil {
-		return fmt.Errorf("failed to load fundamental smart contracts dictionary: %w", err)
-	}
-	// The order is built here rather than derived from the map: map iteration is
-	// unordered, and the sequence below is what a masterchain collator executes.
-	order := make([][32]byte, 0, len(items)+1)
-	listed := false
-	for i, item := range items {
-		addr, err := item.Key.LoadSlice(256)
-		if err != nil || len(addr) != 32 || item.Key.BitsLeft() != 0 ||
-			item.Value.BitsLeft() != 0 || item.Value.RefsNum() != 0 {
-			return fmt.Errorf("invalid fundamental smart contract entry %d", i)
+	// Keep the dictionary order used by the masterchain collator.
+	var order [][32]byte
+	err = walkConfigEntries(fundamental.Addresses, "fundamental smart contracts dictionary", func(key []byte, value cell.Slice) error {
+		if value.BitsLeft() != 0 || value.RefsNum() != 0 {
+			return fmt.Errorf("invalid fundamental smart contract entry %d", len(order))
 		}
-		stored := preparedAddr256(addr)
+
+		stored := preparedAddr256(key)
 		c.fundamentalAccounts[stored] = struct{}{}
 		order = append(order, stored)
-		listed = listed || configAddr != nil && stored == *configAddr
+		return nil
+	})
+	if err != nil {
+		return err
 	}
-	if configAddr != nil && !listed {
-		order = append(order, *configAddr)
+	if configAddr != nil {
+		if _, listed := c.fundamentalAccounts[*configAddr]; !listed {
+			order = append(order, *configAddr)
+		}
 	}
 	c.specialAccountOrder = order
 	return nil
@@ -410,28 +417,22 @@ func (c *PreparedBlockchainConfig) prepareSuspended(bc tlb.BlockchainConfig) err
 		return fmt.Errorf("failed to load suspended address list config param: %w", err)
 	}
 	c.suspendedUntil = list.SuspendedUntil
-	c.suspended = map[preparedSuspendedAddr]struct{}{}
+	c.suspended = nil
 	if list.Addresses == nil || list.Addresses.IsEmpty() {
 		return nil
 	}
 
-	items, err := list.Addresses.LoadAll()
+	// The list contains 288-bit keys. Borrow them during the walk instead
+	// of allocating and hashing a new cell and two slices for every address.
+	err = list.Addresses.ForEachRaw(func(key []byte, _ cell.Slice) error {
+		if len(key) != 36 {
+			return errors.New("invalid suspended address length")
+		}
+		c.suspended = append(c.suspended, preparedSuspendedAddr(key))
+		return nil
+	})
 	if err != nil {
 		return fmt.Errorf("failed to load suspended address list: %w", err)
-	}
-	for _, item := range items {
-		workchain, err := item.Key.LoadInt(32)
-		if err != nil {
-			return fmt.Errorf("failed to decode suspended address workchain: %w", err)
-		}
-		addr, err := item.Key.LoadSlice(256)
-		if err != nil {
-			return fmt.Errorf("failed to decode suspended address: %w", err)
-		}
-		c.suspended[preparedSuspendedAddr{
-			workchain: int32(workchain),
-			addr:      preparedAddr256(addr),
-		}] = struct{}{}
 	}
 	return nil
 }
@@ -448,23 +449,15 @@ func (c *PreparedBlockchainConfig) preparePrecompiled(bc tlb.BlockchainConfig) e
 		return nil
 	}
 
-	items, err := precompiled.List.LoadAll()
-	if err != nil {
-		return fmt.Errorf("failed to load precompiled contracts list: %w", err)
-	}
-	c.precompiled = make(map[preparedAddr256]uint64, len(items))
-	for _, item := range items {
-		codeHash, err := item.Key.LoadSlice(256)
-		if err != nil {
-			return fmt.Errorf("failed to decode precompiled contract code hash: %w", err)
-		}
+	c.precompiled = make(map[preparedAddr256]uint64)
+	return walkConfigEntries(precompiled.List, "precompiled contracts list", func(key []byte, value cell.Slice) error {
 		var smc tlb.PrecompiledSmc
-		if err = tlb.LoadFromCell(&smc, item.Value); err != nil {
+		if err := tlb.LoadFromCell(&smc, &value); err != nil {
 			return fmt.Errorf("failed to decode precompiled contract entry: %w", err)
 		}
-		c.precompiled[preparedAddr256(codeHash)] = smc.GasUsage
-	}
-	return nil
+		c.precompiled[preparedAddr256(key)] = smc.GasUsage
+		return nil
+	})
 }
 
 func (c *PreparedBlockchainConfig) prepareWorkchains(bc tlb.BlockchainConfig, strict bool) error {
@@ -488,29 +481,25 @@ func (c *PreparedBlockchainConfig) prepareWorkchains(bc tlb.BlockchainConfig, st
 	// A production config commonly comes from a lazy CellDB tree. Its unresolved
 	// refs are pruned boundaries too, so skip-pruned traversal would silently
 	// turn a present workchain dictionary into a partial or empty map.
-	items, err := workchains.Workchains.LoadAll()
-	if err != nil {
-		if strict {
-			return fmt.Errorf("failed to load workchains config dict: %w", err)
-		}
-		return nil
-	}
-	for _, item := range items {
-		workchain, err := item.Key.LoadInt(32)
-		if err != nil {
-			if strict {
-				return fmt.Errorf("failed to decode workchain id: %w", err)
-			}
-			continue
-		}
+	err = walkConfigEntries(workchains.Workchains, "workchains config dict", func(key []byte, value cell.Slice) error {
+		workchain := int32(binary.BigEndian.Uint32(key))
 		var descr tlb.WorkchainDescr
-		if err = tlb.LoadFromCell(&descr, item.Value); err != nil {
+		if err := tlb.LoadFromCell(&descr, &value); err != nil {
 			if strict {
 				return fmt.Errorf("failed to decode workchain %d descriptor: %w", workchain, err)
 			}
-			continue
+			return nil
 		}
-		c.workchains[int32(workchain)] = &descr
+
+		c.workchains[workchain] = &descr
+		return nil
+	})
+	if err != nil {
+		if strict {
+			return err
+		}
+		// A failed walk used to leave the entire workchain list empty.
+		clear(c.workchains)
 	}
 	return nil
 }
@@ -542,10 +531,10 @@ func (c *PreparedBlockchainConfig) isAddressSuspended(now uint32, addr *address.
 	if len(addrData) != 32 {
 		return false
 	}
-	_, ok := c.suspended[preparedSuspendedAddr{
-		workchain: addr.Workchain(),
-		addr:      preparedAddr256(addrData),
-	}]
+	var key preparedSuspendedAddr
+	binary.BigEndian.PutUint32(key[:4], uint32(addr.Workchain()))
+	copy(key[4:], addrData)
+	_, ok := sort.Find(len(c.suspended), func(i int) int { return bytes.Compare(key[:], c.suspended[i][:]) })
 	return ok
 }
 
