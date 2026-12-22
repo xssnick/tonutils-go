@@ -441,5 +441,8 @@ func anycastEqual(a, b *Anycast) bool {
 }
 
 func (a *Address) Equals(b *Address) bool {
-	return a.workchain == b.workchain && bytes.Equal(a.data, b.data) && anycastEqual(a.anycast, b.anycast)
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.addrType == b.addrType && a.bitsLen == b.bitsLen && a.workchain == b.workchain && bytes.Equal(a.data, b.data) && anycastEqual(a.anycast, b.anycast)
 }
