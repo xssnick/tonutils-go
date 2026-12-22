@@ -1,6 +1,7 @@
 package rldp
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -43,14 +44,14 @@ const maxInitialFastSymbols = 32
 var MultiFECMode = false // TODO: activate after some versions
 var RoundRobinFECLimit = 50 * DefaultSymbolSize
 
-type fecEncoder interface {
-	GenSymbol(id uint32) []byte
-}
-
 type activeTransferPart struct {
-	encoder fecEncoder
-	seqno   uint32
-	index   uint32
+	payload   []byte // immutable, owned by the serialized outbound transfer
+	encoderMx sync.Mutex
+	encoder   repairEncoder // created for the first repair
+	// roundRobin replaces payload and encoder in a round-robin part.
+	roundRobin *roundrobin.Encoder
+	seqno      uint32
+	index      uint32
 
 	fec             FEC
 	fecSymbolSize   uint32
@@ -67,6 +68,7 @@ type activeTransferPart struct {
 	recoveryReady    atomic.Bool
 
 	sendClock *SendClock
+	delivery  partDelivery
 
 	transfer *activeTransfer
 }
@@ -109,6 +111,14 @@ type cancelledTransfer struct {
 	lastCompleteMS atomic.Int64
 }
 
+// A completed transfer only needs to suppress duplicate deliveries and
+// re-acknowledge a straggler if the sender missed our Complete.
+type completedTransfer struct {
+	admissionIP    netip.Addr
+	expiresAt      time.Time
+	lastCompleteMS atomic.Int64
+}
+
 type RLDP struct {
 	adnl  ADNL
 	useV2 atomic.Bool
@@ -123,7 +133,8 @@ type RLDP struct {
 	// cancelledSweepAtMS is the earliest time the next expiry sweep may run.
 	cancelledSweepAtMS int64
 
-	recvStreams map[[32]byte]*decoderStream
+	recvStreams        map[[32]byte]*decoderStream
+	completedTransfers map[[32]byte]*completedTransfer
 
 	onQuery   atomic.Pointer[queryHandler]
 	onMessage atomic.Pointer[messageHandler]
@@ -149,7 +160,8 @@ type fecDecoder interface {
 }
 
 type decoderStreamPart struct {
-	decoder fecDecoder
+	decoder    fecDecoder
+	dataOffset uint64 // position in the assembled transfer
 
 	fecDataSize     uint32
 	fecSymbolSize   uint32
@@ -168,7 +180,6 @@ type decoderStreamPart struct {
 }
 
 type decoderStream struct {
-	finishedAt    *time.Time
 	lastMessageAt time.Time
 	startedAt     time.Time
 
@@ -184,7 +195,8 @@ type decoderStream struct {
 
 	totalSize uint64
 
-	dataParts [][]byte // decoded data of each part, by part index
+	assembly  []byte   // optional contiguous destination for all parts
+	dataParts [][]byte // decoded parts when assembling on completion
 	partsSize uint64
 	retired   bool // guarded by mx
 
@@ -192,8 +204,7 @@ type decoderStream struct {
 	processing atomic.Bool
 	mx         sync.Mutex
 
-	// Valid while this stream holds a shared per-IP admission slot, including
-	// completed streams retained for duplicate completion handling.
+	// Valid while this stream holds a shared per-IP decoder slot.
 	admissionIP netip.Addr
 }
 
@@ -244,6 +255,14 @@ var InitialRateBytesSec = int64(1 << 20)
 var MaxRateBytesSec = int64(512 << 20)
 
 func NewClient(a ADNL) *RLDP {
+	return newClient(a, false)
+}
+
+func NewClientV2(a ADNL) *RLDP {
+	return newClient(a, true)
+}
+
+func newClient(a ADNL, v2 bool) *RLDP {
 	now := time.Now()
 	r := &RLDP{
 		adnl:                   a,
@@ -274,17 +293,22 @@ func NewClient(a ADNL) *RLDP {
 		MinSampleMs:        50,
 	})
 
+	// Only v2 confirmations feed the delivery-rate controller.
+	r.rateCtrl.fastStart = true
+	if v2 {
+		r.useV2.Store(true)
+		// Sibling senders can share a recent delivery estimate for the same
+		// peer. Keep the default first burst and measure RTT independently.
+		if peer, ok := a.(interface{ RLDPInitialRateBytesPerSecond() int64 }); ok {
+			r.rateCtrl.seedPacing(peer.RLDPInitialRateBytesPerSecond())
+		}
+	}
+
 	a.SetCustomMessageHandler(r.handleMessage)
 	go r.recoverySender()
 	go r.stateCleaner()
 
 	return r
-}
-
-func NewClientV2(a ADNL) *RLDP {
-	c := NewClient(a)
-	c.useV2.Store(true)
-	return c
 }
 
 func (r *RLDP) GetADNL() ADNL {
@@ -376,18 +400,6 @@ func (r *RLDP) activateRequestCleanupLoop() {
 	}
 }
 
-func isRecvStreamExpired(stream *decoderStream, now time.Time) bool {
-	if stream == nil {
-		return false
-	}
-
-	if stream.lastMessageAt.Add(_recvStreamIdleTimeout).Before(now) {
-		return true
-	}
-
-	return stream.finishedAt != nil && stream.finishedAt.Add(_recvStreamFinishedTimeout).Before(now)
-}
-
 type outboundTransferOutcome uint8
 
 const (
@@ -400,6 +412,10 @@ const (
 func (r *RLDP) finishOutboundTransfer(transfer *activeTransfer, outcome outboundTransferOutcome) {
 	if !transfer.terminal.CompareAndSwap(false, true) {
 		return
+	}
+
+	if part := transfer.getCurrentPart(); part != nil {
+		part.releaseEncoder()
 	}
 
 	switch outcome {
@@ -427,19 +443,51 @@ func (r *RLDP) retireInboundStreamLocked(stream *decoderStream, outcome inboundS
 		return
 	}
 
-	if stream.finishedAt == nil {
-		r.accountInboundStreamParts(stream)
-		switch outcome {
-		case inboundStreamExpired:
-			r.stats.inboundTransfersExpired.Add(1)
-		case inboundStreamCanceled:
-			r.stats.inboundTransfersCanceled.Add(1)
-		}
+	r.accountInboundStreamParts(stream)
+	switch outcome {
+	case inboundStreamExpired:
+		r.stats.inboundTransfersExpired.Add(1)
+	case inboundStreamCanceled:
+		r.stats.inboundTransfersCanceled.Add(1)
 	}
 
 	clear(stream.activeParts)
+	stream.releaseAssembly()
 	if stream.admissionIP.IsValid() {
-		releaseInboundTransfer(stream.admissionIP)
+		releaseInboundTransfer(stream.admissionIP, false)
+		stream.admissionIP = netip.Addr{}
+	}
+	stream.retired = true
+}
+
+// finishInboundStreamLocked runs after dispatch with stream.mx held. Keep the
+// stream registered throughout the callback, then replace it atomically so
+// even concurrent copies of the first symbol cannot re-open the transfer.
+func (r *RLDP) finishInboundStreamLocked(id [32]byte, stream *decoderStream) {
+	stream.releaseAssembly()
+	r.mx.Lock()
+	defer r.mx.Unlock()
+
+	// Close or request cancellation may already have detached this stream.
+	// Its pending retirement will see stream.retired when it gets stream.mx.
+	registered := r.recvStreams[id] == stream
+	if registered {
+		delete(r.recvStreams, id)
+	}
+	if registered && stream.admissionIP.IsValid() {
+		if r.completedTransfers == nil {
+			r.completedTransfers = make(map[[32]byte]*completedTransfer)
+		}
+		receipt := &completedTransfer{
+			admissionIP: stream.admissionIP,
+			expiresAt:   time.Now().Add(_recvStreamFinishedTimeout),
+		}
+		receipt.lastCompleteMS.Store(stream.lastCompleteAt.UnixMilli())
+		r.completedTransfers[id] = receipt
+	}
+
+	if stream.admissionIP.IsValid() {
+		releaseInboundTransfer(stream.admissionIP, registered)
 		stream.admissionIP = netip.Addr{}
 	}
 	stream.retired = true
@@ -472,7 +520,7 @@ func (r *RLDP) cleanupRecvStreams(now time.Time) {
 		if !stream.mx.TryLock() {
 			continue
 		}
-		expired := isRecvStreamExpired(stream, now)
+		expired := stream.lastMessageAt.Add(_recvStreamIdleTimeout).Before(now)
 		if expired {
 			r.retireInboundStreamLocked(stream, inboundStreamExpired)
 		}
@@ -481,6 +529,16 @@ func (r *RLDP) cleanupRecvStreams(now time.Time) {
 		if expired {
 			delete(r.recvStreams, id)
 		}
+	}
+
+	for id, receipt := range r.completedTransfers {
+		if !now.Before(receipt.expiresAt) {
+			delete(r.completedTransfers, id)
+			releaseInboundReceipt(receipt.admissionIP)
+		}
+	}
+	if len(r.completedTransfers) == 0 {
+		r.completedTransfers = nil
 	}
 }
 
@@ -510,7 +568,25 @@ func setQueryResult(dst tl.Serializable, src any) error {
 	return nil
 }
 
+// EnableBorrowedParts routes single RLDP2 symbols on the underlying native
+// channel directly to r. Enable it only when wrappers do not intercept symbols.
+// Other custom messages, including confirmations, still use the usual handlers.
+func (r *RLDP) EnableBorrowedParts(peer adnl.Peer) {
+	adnl.SetTypedBorrowedCustomMessageHandler(peer, messagePartV2ID, r.handleBorrowedPart)
+}
+
+func (r *RLDP) handleBorrowedPart(part *MessagePartV2) error {
+	if !r.useV2.Load() {
+		r.useV2.Store(true)
+	}
+	return r.receivePart((*MessagePart)(part), true, true)
+}
+
 func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
+	return r.receivePart(m, isV2, false)
+}
+
+func (r *RLDP) receivePart(m *MessagePart, isV2, borrowed bool) error {
 	if len(m.TransferID) != 32 {
 		return errors.New("invalid transfer id")
 	}
@@ -519,29 +595,25 @@ func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
 	id := [32]byte(m.TransferID)
 	r.mx.RLock()
 	stream := r.recvStreams[id]
-	var expected *activeRequest
-	var cancelled *cancelledTransfer
-	var closed bool
 	if stream == nil {
-		closed = r.closed
-		expected = r.expectedTransfers[id]
-		if expected == nil {
-			cancelled = r.cancelledTransfers[id]
+		var lastComplete *atomic.Int64
+		closed := r.closed
+		expected := r.expectedTransfers[id]
+		if receipt := r.completedTransfers[id]; receipt != nil {
+			lastComplete = &receipt.lastCompleteMS
+		} else if expected == nil {
+			if cancelled := r.cancelledTransfers[id]; cancelled != nil && cancelled.expireAtMS > tm.UnixMilli() {
+				lastComplete = &cancelled.lastCompleteMS
+			}
 		}
-	}
-	r.mx.RUnlock()
+		r.mx.RUnlock()
 
-	if cancelled != nil {
-		if cancelled.expireAtMS > tm.UnixMilli() {
-			// Late part of a transfer nobody will consume; the size checks
-			// below are irrelevant since nothing is allocated for it.
-			r.replyCancelledTransferComplete(cancelled, m, isV2, tm)
+		if lastComplete != nil {
+			// No size validation is needed since this path never opens a stream.
+			r.replyTransferComplete(lastComplete, m, isV2, tm)
 			return nil
 		}
-		cancelled = nil
-	}
 
-	if stream == nil {
 		// Later parts can arrive before part zero over UDP. They cannot start a
 		// transfer and will be retransmitted once its first part is accepted.
 		if closed || m.Part != 0 {
@@ -580,10 +652,15 @@ func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
 			return nil
 		} else if r.recvStreams[id] != nil {
 			stream = r.recvStreams[id]
-		} else if expected != nil && r.expectedTransfers[id] != expected {
+		} else if r.completedTransfers[id] != nil || (expected != nil && r.expectedTransfers[id] != expected) {
 			r.mx.Unlock()
 			return nil
 		} else {
+			// A client may migrate addresses, so bound its own maps too.
+			if len(r.recvStreams) >= maxInboundTransfersPerIP || len(r.recvStreams)+len(r.completedTransfers) >= maxRetainedTransferIDs {
+				r.mx.Unlock()
+				return fmt.Errorf("%w: %s", ErrTooManyInboundTransfers, ip)
+			}
 			if err = acquireInboundTransfer(ip); err != nil {
 				r.mx.Unlock()
 				return err
@@ -606,19 +683,34 @@ func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
 			// Signalled after the unlock: the cleaner takes the same mutex.
 			r.activateStreamCleanupLoop()
 		}
+		// The cleaner may have retired the newly registered stream.
+		r.mx.RLock()
+		if r.recvStreams[id] != stream {
+			r.mx.RUnlock()
+			return nil
+		}
 	}
 
 	// Keep the stream registered until the message is visible to cleanup.
-	r.mx.RLock()
-	if r.recvStreams[id] != stream {
-		r.mx.RUnlock()
-		return nil
+	// Both FEC decoders consume the symbol during AddSymbol. Keep it on
+	// this goroutine if we can claim an empty queue. A contended symbol
+	// must own its bytes before the ADNL reader can recycle its datagram.
+	var first *MessagePart
+	if borrowed && !stream.pending.Load() && stream.processing.CompareAndSwap(false, true) {
+		first = m
+	} else {
+		if borrowed {
+			owned := *m
+			owned.TransferID = bytes.Clone(m.TransferID)
+			owned.Data = bytes.Clone(m.Data)
+			m = &owned
+		}
+		stream.msgBuf.Enqueue(m)
+		stream.pending.Store(true)
 	}
-	stream.msgBuf.Enqueue(m)
-	stream.pending.Store(true)
 	r.mx.RUnlock()
 
-	if !stream.processing.CompareAndSwap(false, true) {
+	if first == nil && !stream.processing.CompareAndSwap(false, true) {
 		return nil
 	}
 	stream.mx.Lock()
@@ -633,9 +725,15 @@ func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
 		stream.pending.Store(false)
 
 		for {
-			part, ok := stream.msgBuf.Dequeue()
-			if !ok {
-				break
+			part := first
+			if part != nil {
+				first = nil
+			} else {
+				var ok bool
+				part, ok = stream.msgBuf.Dequeue()
+				if !ok {
+					break
+				}
 			}
 
 			if err := r.processStreamMessagePart(stream, part, tm, isV2); err != nil {
@@ -654,6 +752,12 @@ func (r *RLDP) handleMessagePart(m *MessagePart, isV2 bool) error {
 					stream.processing.Store(false)
 					return err
 				}
+			}
+			if stream.retired {
+				// No queued symbols are needed after the final Complete.
+				stream.pending.Store(false)
+				stream.processing.Store(false)
+				return nil
 			}
 		}
 
@@ -729,6 +833,7 @@ func (r *RLDP) handleMessage(msg *adnl.MessageCustom) error {
 
 			hadRemainingData := len(t.data) > 0
 			more, err := t.prepareNextPart()
+			next := t.getCurrentPart()
 			t.mx.Unlock()
 
 			if err != nil {
@@ -759,7 +864,7 @@ func (r *RLDP) handleMessage(msg *adnl.MessageCustom) error {
 			}
 			Logger("[RLDP] next part", m.Part+1, "prepared for transfer", hex.EncodeToString(m.TransferID), "sending fast symbols")
 
-			if err = r.sendFastSymbols(context.Background(), t); err != nil {
+			if err = r.sendFastSymbols(r.adnl.GetCloserCtx(), next); err != nil {
 				r.mx.Lock()
 				if r.activeTransfers[string(t.id)] == t {
 					delete(r.activeTransfers, string(t.id))
@@ -806,14 +911,17 @@ func (r *RLDP) handleMessage(msg *adnl.MessageCustom) error {
 				confirmedSymbols = uint64(recvDelta)
 			}
 
-			totalDelta := seqDelta
-			if totalDelta < recvDelta {
-				totalDelta = recvDelta
-			}
-			if totalDelta > 0 {
+			// The receive workers can process symbols out of order. A later
+			// ACK filling a gap must not count that symbol as sent again.
+			totalDelta := max(int64(prevSeq)+seqDelta, int64(prevRecv)+recvDelta) - int64(max(prevSeq, prevRecv))
+			if totalDelta > 0 || recvDelta > 0 {
 				if m.MaxSeqno > 0 {
 					if tms, ok := part.sendClock.SentAt(m.MaxSeqno - 1); ok {
-						r.rateCtrl.ObserveRTT(confirmationAt.UnixMilli() - tms)
+						now := confirmationAt.UnixMilli()
+						r.rateCtrl.ObserveRTT(now - tms)
+						if seqDelta > 0 && recvDelta > 0 && m.MaxSeqno <= part.fecSymbolsCount {
+							part.delivery.observe(r.rateCtrl, now, tms, m.MaxSeqno, m.ReceivedCount, part.fecSymbolSize)
+						}
 					}
 				}
 
@@ -870,13 +978,15 @@ func (r *RLDP) handleMessage(msg *adnl.MessageCustom) error {
 }
 
 // processStreamMessagePart consumes a single message part of an inbound transfer, stream.mx must be held.
+// A direct symbol may borrow its transfer ID. Copy it only for outgoing
+// control messages, which the transport can retain beyond the callback.
 // Parts are created strictly in order, but up to maxActiveStreamParts of them are decoded
 // concurrently and may complete in any order, same as InboundTransfer in reference C++ rldp2.
 func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart, tm time.Time, isV2 bool) error {
-	if stream.finishedAt != nil || (part.Part < stream.nextPartIndex && stream.activeParts[part.Part] == nil) {
+	if part.Part < stream.nextPartIndex && stream.activeParts[part.Part] == nil {
 		if stream.lastCompleteAt.Add(10 * time.Millisecond).Before(tm) { // to not send completions too often
 			var complete tl.Serializable = Complete{
-				TransferID: part.TransferID,
+				TransferID: bytes.Clone(part.TransferID),
 				Part:       part.Part,
 			}
 
@@ -906,13 +1016,14 @@ func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart
 			return nil
 		}
 
-		dec, err := createFECDecoder(part.FecType, stream.totalSize-stream.partsOffset)
+		dec, err := stream.createFECDecoder(part.FecType)
 		if err != nil {
 			return fmt.Errorf("failed to create decoder for part %d: %w", part.Part, err)
 		}
 
 		cur = &decoderStreamPart{
 			decoder:         dec,
+			dataOffset:      stream.partsOffset,
 			fecDataSize:     part.FecType.GetDataSize(),
 			fecSymbolSize:   part.FecType.GetSymbolSize(),
 			fecSymbolsCount: part.FecType.GetSymbolsCount(),
@@ -920,7 +1031,9 @@ func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart
 		}
 
 		stream.activeParts[part.Part] = cur
-		stream.dataParts = append(stream.dataParts, nil)
+		if stream.assembly == nil {
+			stream.dataParts = append(stream.dataParts, nil)
+		}
 		stream.partsOffset += uint64(cur.fecDataSize)
 		stream.nextPartIndex++
 
@@ -973,7 +1086,15 @@ func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart
 
 	if canTryDecode {
 		tmd := time.Now()
-		decoded, data, err := cur.decoder.Decode()
+		var decoded bool
+		var data []byte
+		// Successful decoders are retired below and never reset. Their
+		// output can safely outlive the stream, including slices held by TL.
+		if dec, ok := cur.decoder.(interface{ DecodeView() (bool, []byte, error) }); ok {
+			decoded, data, err = dec.DecodeView()
+		} else {
+			decoded, data, err = cur.decoder.Decode()
+		}
 		if err != nil {
 			return fmt.Errorf("failed to decode raptorq packet: %w", err)
 		}
@@ -990,11 +1111,16 @@ func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart
 				tmd,
 			)
 			delete(stream.activeParts, part.Part)
-			stream.dataParts[part.Part] = data
+			if stream.assembly == nil {
+				stream.dataParts[part.Part] = data
+			} else if &data[0] != &stream.assembly[cur.dataOffset] {
+				// A transfer may switch to round robin for a short final part.
+				copy(stream.assembly[cur.dataOffset:], data)
+			}
 			stream.partsSize += uint64(len(data))
 
 			var complete tl.Serializable = Complete{
-				TransferID: part.TransferID,
+				TransferID: bytes.Clone(part.TransferID),
 				Part:       part.Part,
 			}
 
@@ -1008,17 +1134,25 @@ func (r *RLDP) processStreamMessagePart(stream *decoderStream, part *MessagePart
 				return nil
 			}
 
-			stream.finishedAt = &tmd
+			defer r.finishInboundStreamLocked([32]byte(part.TransferID), stream)
 			r.stats.noteInboundComplete(stream.totalSize, tmd)
 
 			if stream.partsSize > stream.totalSize {
 				return fmt.Errorf("received more data than expected, expected %d, got %d", stream.totalSize, stream.partsSize)
 			}
 
-			buf := make([]byte, stream.totalSize)
-			off := 0
-			for _, p := range stream.dataParts {
-				off += copy(buf[off:], p)
+			// TL can retain slices of the message after the stream retires.
+			// Both a single part and a contiguous assembly are already final.
+			buf := stream.assembly
+			if buf == nil && len(stream.dataParts) == 1 {
+				buf = data
+			}
+			if buf == nil {
+				buf = make([]byte, stream.totalSize)
+				off := 0
+				for _, p := range stream.dataParts {
+					off += copy(buf[off:], p)
+				}
 			}
 			stream.dataParts = nil
 			stream.partsSize = 0
@@ -1110,7 +1244,7 @@ func (r *RLDP) sendStreamConfirmation(cur *decoderStreamPart, part *MessagePart,
 		if isV2 {
 			// RLDP2 ACKs use 1-based seqno, while messagePart.seqno is 0-based.
 			confirm = ConfirmV2{
-				TransferID:    part.TransferID,
+				TransferID:    bytes.Clone(part.TransferID),
 				Part:          part.Part,
 				MaxSeqno:      cur.maxSeqno + 1,
 				ReceivedMask:  cur.receivedMask,
@@ -1118,7 +1252,7 @@ func (r *RLDP) sendStreamConfirmation(cur *decoderStreamPart, part *MessagePart,
 			}
 		} else {
 			confirm = Confirm{
-				TransferID: part.TransferID,
+				TransferID: bytes.Clone(part.TransferID),
 				Part:       part.Part,
 				Seqno:      cur.maxSeqno,
 			}
@@ -1185,8 +1319,8 @@ func validateFEC(fec FEC, maxDataSize uint64) error {
 	}
 }
 
-func createFECDecoder(fec FEC, maxDataSize uint64) (fecDecoder, error) {
-	if err := validateFEC(fec, maxDataSize); err != nil {
+func (s *decoderStream) createFECDecoder(fec FEC) (fecDecoder, error) {
+	if err := validateFEC(fec, s.totalSize-s.partsOffset); err != nil {
 		return nil, err
 	}
 
@@ -1194,7 +1328,18 @@ func createFECDecoder(fec FEC, maxDataSize uint64) (fecDecoder, error) {
 
 	switch fec.(type) {
 	case FECRaptorQ:
-		dec, err := raptorq.NewRaptorQ(symbolSize).CreateDecoder(dataSize)
+		rq := raptorq.NewRaptorQ(symbolSize)
+		if s.partsOffset == 0 && uint64(dataSize) < s.totalSize {
+			s.reserveAssembly(dataSize, symbolSize)
+		}
+		if s.assembly != nil {
+			end := s.partsOffset + uint64(dataSize)
+			return rq.CreateDecoderInto(s.assembly[s.partsOffset:end:end])
+		}
+
+		// A single part or a transfer outside the budget uses
+		// decoder-owned storage.
+		dec, err := rq.CreateDecoder(dataSize)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init raptorq decoder: %w", err)
 		}
@@ -1370,6 +1515,22 @@ func (r *RLDP) recoverySender() {
 						quantum = int64(sc)
 					}
 
+					if isV2 {
+						if quantum == 0 {
+							// This part is not due yet. Other parts may still
+							// use this tick's pacing budget.
+							continue
+						}
+						if seqno < part.fastSeqnoTill {
+							// Tokens already pace the initial flight. After a
+							// partial grant retry on the next sender tick.
+							delay = 0
+						} else if part.fecSymbolsCount >= adaptiveRepairMinSymbols {
+							quantum = part.repairBudget(seqno, quantum, ms, max(rtt, r.rateCtrl.CurrentRTT()))
+							delay = max(4, rtt/4)
+						}
+					}
+
 					requested := int(quantum)
 					consumed := r.rateLimit.ConsumePackets(requested, int(part.fecSymbolSize))
 					if consumed == 0 {
@@ -1378,45 +1539,27 @@ func (r *RLDP) recoverySender() {
 					}
 
 					prevSeqno := seqno
-					var sent uint64
-					sendFailed := false
-					for j := 0; j < consumed; j++ {
-						p := MessagePart{
-							TransferID: part.transfer.id,
-							FecType:    part.fec,
-							Part:       part.index,
-							TotalSize:  part.transfer.totalSize,
-							Seqno:      seqno,
-							Data:       part.encoder.GenSymbol(seqno),
-						}
-						seqno++
-
-						var msgPart tl.Serializable = p
-						if isV2 {
-							msgPart = MessagePartV2(p)
-						}
-
-						part.sendClock.OnSend(p.Seqno, ms)
-						if err := r.adnl.SendCustomMessage(closerCtx, msgPart); err != nil {
-							Logger("failed to send recovery message part", p.Seqno, err.Error())
-							drained = true
-							sendFailed = true
-							break
-						}
-						sent++
-					}
-					r.stats.noteOutboundSymbols(sent, part.fecSymbolSize, time.UnixMilli(ms))
-					if sendFailed {
-						break sendLoop
-					}
+					sent, err := r.sendSymbols(closerCtx, part, seqno, consumed, ms, isV2)
+					seqno += sent
 
 					if seqno > prevSeqno {
+						if isV2 && part.fecSymbolsCount >= adaptiveRepairMinSymbols &&
+							prevSeqno < part.fastSeqnoTill && seqno >= part.fastSeqnoTill {
+							delay = part.repairDelay(seqno, max(rtt, r.rateCtrl.CurrentRTT()))
+						}
 						part.nextRecoverDelay = delay
 						part.lastRecoverAt = ms
 						lastServedIdx = idx
 						atomic.StoreUint32(&part.seqno, seqno)
 					}
 
+					// A batch may accept a prefix before failing. Resume after
+					// that prefix on the next tick instead of resending it.
+					if err != nil {
+						Logger("failed to send recovery message part", seqno, err.Error())
+						drained = true
+						break sendLoop
+					}
 					if consumed < requested {
 						drained = true
 						break
@@ -1586,7 +1729,7 @@ func (r *RLDP) stateCleaner() {
 			}
 		case <-streamTickerC:
 			r.mx.RLock()
-			hasStreams := len(r.recvStreams) > 0
+			hasStreams := len(r.recvStreams) > 0 || len(r.completedTransfers) > 0
 			r.mx.RUnlock()
 			if !hasStreams {
 				// Disarm until the next inbound stream arrives. A stream created
@@ -1643,11 +1786,12 @@ func (r *RLDP) startTransfer(ctx context.Context, transferId, data []byte, recov
 		r.mx.Unlock()
 		return adnl.ErrPeerConnClosed
 	}
+	first := at.getCurrentPart()
 	r.activeTransfers[string(at.id)] = at
 	r.stats.outboundTransfersStarted.Add(1)
 	r.mx.Unlock()
 
-	if err := r.sendFastSymbols(ctx, at); err != nil {
+	if err := r.sendFastSymbols(ctx, first); err != nil {
 		r.mx.Lock()
 		if r.activeTransfers[string(at.id)] == at {
 			delete(r.activeTransfers, string(at.id))
@@ -1687,15 +1831,19 @@ func (t *activeTransfer) prepareNextPart() (bool, error) {
 	remaining := t.data[len(payload):]
 
 	// ceil, reference C++ nodes drop parts with symbols count not matching data and symbol sizes
+	if DefaultSymbolSize == 0 || DefaultSymbolSize > MaxSymbolSize {
+		return false, fmt.Errorf("invalid outbound symbol size %d", DefaultSymbolSize)
+	}
 	cnt := uint32((uint64(len(payload)) + uint64(DefaultSymbolSize) - 1) / uint64(DefaultSymbolSize))
 
 	var err error
-	var enc fecEncoder
+	var rr *roundrobin.Encoder
+	var source []byte
 	var fec FEC
 
 	//goland:noinspection GoBoolExpressions
 	if MultiFECMode && len(payload) < int(RoundRobinFECLimit) {
-		enc, err = roundrobin.NewEncoder(payload, DefaultSymbolSize)
+		rr, err = roundrobin.NewEncoder(payload, DefaultSymbolSize)
 		if err != nil {
 			return false, fmt.Errorf("failed to create rr object encoder: %w", err)
 		}
@@ -1706,9 +1854,14 @@ func (t *activeTransfer) prepareNextPart() (bool, error) {
 			SymbolsCount: cnt,
 		}
 	} else {
-		enc, err = raptorq.NewRaptorQ(DefaultSymbolSize).CreateEncoder(payload)
-		if err != nil {
-			return false, fmt.Errorf("failed to create raptorq object encoder: %w", err)
+		// Reject unsupported block sizes before sending any source symbols.
+		if cnt > raptorq.ParamsTable[len(raptorq.ParamsTable)-1].KPadded {
+			return false, fmt.Errorf("too many RaptorQ source symbols: %d", cnt)
+		}
+		source = payload[:len(payload):len(payload)]
+		if partIndex != 0 && len(remaining) == 0 {
+			// Do not pin the whole multipart transfer through its last part.
+			source = bytes.Clone(source)
 		}
 
 		fec = FECRaptorQ{
@@ -1719,7 +1872,8 @@ func (t *activeTransfer) prepareNextPart() (bool, error) {
 	}
 
 	part := activeTransferPart{
-		encoder:          enc,
+		payload:          source,
+		roundRobin:       rr,
 		seqno:            0,
 		index:            partIndex,
 		fec:              fec,
@@ -1743,60 +1897,163 @@ func (t *activeTransfer) prepareNextPart() (bool, error) {
 	}
 
 	t.nextPartIndex++
-	t.currentPart.Store(&part)
+	if prev := t.currentPart.Swap(&part); prev != nil {
+		prev.releaseEncoder()
+	}
 	return true, nil
 }
 
-func (r *RLDP) sendFastSymbols(ctx context.Context, transfer *activeTransfer) error {
-	part := transfer.getCurrentPart()
-	if part == nil {
-		return fmt.Errorf("no active parts")
-	}
+// Keep the TL structs addressable through serialization. Passing values to
+// an interface boxes them, then TL needs a second copy for pointer methods.
+// The pool is per handoff, never per transfer: a synchronous callback may
+// retire a part while the sender still holds its messages.
+type symbolMessages struct {
+	parts [32]MessagePartV2
+	msgs  [32]tl.Serializable
+}
 
+var symbolMessagesPool = sync.Pool{New: func() any { return new(symbolMessages) }}
+
+func (b *symbolMessages) release(n int) {
+	clear(b.parts[:n])
+	clear(b.msgs[:n])
+	symbolMessagesPool.Put(b)
+}
+
+// The initial burst and recovery share the same symbol generation and
+// ownership rules. Never hold the encoder lock across an ADNL callback.
+func (r *RLDP) sendSymbols(ctx context.Context, part *activeTransferPart, start uint32, count int, ms int64, isV2 bool) (uint32, error) {
+	t := part.transfer
 	p := MessagePart{
-		TransferID: transfer.id,
+		TransferID: t.id,
 		FecType:    part.fec,
 		Part:       part.index,
-		TotalSize:  transfer.totalSize,
+		TotalSize:  t.totalSize,
 	}
 
+	var sender adnl.CustomMessageBatchSender
+	var pending []tl.Serializable
+	var borrowed *symbolMessages
+	moreCtx := ctx
+	if count > 1 {
+		if isV2 {
+			sender, _ = r.adnl.(adnl.CustomMessageBatchSender)
+		}
+		if sender != nil {
+			// Some wrappers type-assert message values. Only use pointers
+			// when the whole path has explicitly opted in.
+			n := min(count, 32)
+			if s, ok := sender.(interface{ SupportsBatchMessagePointers() bool }); ok && s.SupportsBatchMessagePointers() {
+				borrowed = symbolMessagesPool.Get().(*symbolMessages)
+				defer borrowed.release(n)
+				pending = borrowed.msgs[:0:n]
+			} else {
+				pending = make([]tl.Serializable, 0, n)
+			}
+		} else {
+			moreCtx = adnl.WithMorePackets(ctx)
+		}
+	}
+
+	batch := symbolBatch{end: start + uint32(count)}
+	var sent uint32
+	var err error
+	for i := range count {
+		seq := start + uint32(i)
+		p.Seqno = seq
+		p.Data, err = part.symbol(seq, &batch)
+		if err == errPartRetired || t.terminal.Load() || t.getCurrentPart() != part {
+			// A completion can also arrive while generating the first repair.
+			err = nil
+			break
+		}
+		if err != nil {
+			// A failed solve is permanent. Do not keep retrying on every tick.
+			r.mx.Lock()
+			if r.activeTransfers[string(t.id)] == t && t.getCurrentPart() == part {
+				delete(r.activeTransfers, string(t.id))
+				r.finishOutboundTransfer(t, outboundTransferFailed)
+			}
+			r.mx.Unlock()
+			err = fmt.Errorf("failed to generate symbol %d: %w", seq, err)
+			break
+		}
+		// Submit all sources before starting a potentially expensive solve.
+		flush := seq+1 == batch.end || seq+1 == part.fecSymbolsCount
+		if sender != nil {
+			if borrowed != nil {
+				slot := &borrowed.parts[len(pending)]
+				*slot = MessagePartV2(p)
+				pending = append(pending, slot)
+			} else {
+				pending = append(pending, MessagePartV2(p))
+			}
+			if !flush && len(pending) < cap(pending) {
+				continue
+			}
+			// Timestamp at handoff, before a synchronous peer could ACK.
+			now := time.Now().UnixMilli()
+			for i := range pending {
+				part.sendClock.OnSend(start+sent+uint32(i), now)
+			}
+			var n int
+			n, err = sender.SendCustomMessages(ctx, pending)
+			if n < 0 || n > len(pending) {
+				err = fmt.Errorf("invalid ADNL batch count %d of %d", n, len(pending))
+				break
+			}
+			sent += uint32(n)
+			if err != nil {
+				err = fmt.Errorf("failed to send message part %d: %w", start+sent, err)
+				break
+			}
+			if n != len(pending) {
+				err = fmt.Errorf("short ADNL batch write: %d of %d", n, len(pending))
+				break
+			}
+			pending = pending[:0]
+			continue
+		}
+
+		var msg tl.Serializable
+		if isV2 {
+			msg = MessagePartV2(p)
+		} else {
+			msg = p
+		}
+		sendCtx := moreCtx
+		if flush {
+			sendCtx = ctx
+		}
+		part.sendClock.OnSend(seq, ms)
+		if err = r.adnl.SendCustomMessage(sendCtx, msg); err != nil {
+			err = fmt.Errorf("failed to send message part %d: %w", seq, err)
+			break
+		}
+		sent++
+	}
+	if int(sent) < count {
+		r.rateLimit.AddTokens(int64(count-int(sent)) * int64(part.fecSymbolSize))
+	}
+	r.stats.noteOutboundSymbols(uint64(sent), part.fecSymbolSize, time.UnixMilli(ms))
+	return sent, err
+}
+
+func (r *RLDP) sendFastSymbols(ctx context.Context, part *activeTransferPart) error {
 	r.rateCtrl.OnNewSendBurst()
 
 	isV2 := r.useV2.Load()
 
-	seqno := uint32(0)
-	batchLimit := int(part.fastSeqnoTill)
-	if batchLimit > maxInitialFastSymbols {
-		batchLimit = maxInitialFastSymbols
-	}
+	batchLimit := r.initialFlightLimit(part, isV2)
 	batch := r.rateLimit.ConsumePackets(batchLimit, int(part.fecSymbolSize))
-	now := time.Now().UnixMilli()
-	var sent uint64
-
-	for i := 0; i < batch; i++ {
-		currentSeqno := seqno
-		p.Seqno = currentSeqno
-		p.Data = part.encoder.GenSymbol(currentSeqno)
-
-		var msgPart tl.Serializable = p
-		if isV2 {
-			msgPart = MessagePartV2(p)
-		}
-
-		part.sendClock.OnSend(currentSeqno, now)
-		if err := r.adnl.SendCustomMessage(ctx, msgPart); err != nil {
-			r.stats.noteOutboundSymbols(sent, part.fecSymbolSize, time.Now())
-			return fmt.Errorf("failed to send message part %d: %w", currentSeqno, err)
-		}
-
-		seqno++
-		sent++
+	sent, err := r.sendSymbols(ctx, part, 0, batch, time.Now().UnixMilli(), isV2)
+	if err != nil {
+		return err
 	}
 
-	atomic.StoreUint32(&part.seqno, seqno)
+	atomic.StoreUint32(&part.seqno, sent)
 	part.startedAt = time.Now()
 	part.recoveryReady.Store(true)
-	r.stats.noteOutboundSymbols(sent, part.fecSymbolSize, part.startedAt)
 
 	r.activateRecoveryLoop()
 
@@ -2040,20 +2297,19 @@ func (r *RLDP) rememberCancelledTransferLocked(id [32]byte, deadlineMS int64) {
 	}
 }
 
-// replyCancelledTransferComplete tells the sender of a consumer-less transfer
-// that the part is complete, so it stops streaming; throttled per transfer.
-func (r *RLDP) replyCancelledTransferComplete(record *cancelledTransfer, part *MessagePart, isV2 bool, tm time.Time) {
+// Throttle duplicate Complete replies per completed or cancelled transfer.
+func (r *RLDP) replyTransferComplete(lastComplete *atomic.Int64, part *MessagePart, isV2 bool, tm time.Time) {
 	nowMS := tm.UnixMilli()
-	lastMS := record.lastCompleteMS.Load()
+	lastMS := lastComplete.Load()
 	if lastMS+cancelledTransferCompleteThrottle.Milliseconds() > nowMS {
 		return
 	}
-	if !record.lastCompleteMS.CompareAndSwap(lastMS, nowMS) {
+	if !lastComplete.CompareAndSwap(lastMS, nowMS) {
 		return
 	}
 
 	var complete tl.Serializable = Complete{
-		TransferID: part.TransferID,
+		TransferID: bytes.Clone(part.TransferID),
 		Part:       part.Part,
 	}
 	if isV2 {
@@ -2116,7 +2372,13 @@ func (r *RLDP) closeState() {
 	clear(r.expectedTransfers)
 	clear(r.cancelledTransfers)
 	clear(r.recvStreams)
+	completed := r.completedTransfers
+	r.completedTransfers = nil
 	r.mx.Unlock()
+
+	for _, receipt := range completed {
+		releaseInboundReceipt(receipt.admissionIP)
+	}
 
 	for _, transfer := range transfers {
 		r.finishOutboundTransfer(transfer, outboundTransferCanceled)
@@ -2154,19 +2416,9 @@ func (r *RLDP) waitQueryResult(request *activeRequest, result AsyncQueryResult) 
 }
 
 func (r *RLDP) SendAnswer(ctx context.Context, maxAnswerSize uint64, timeoutAt uint32, queryId, toTransferId []byte, answer tl.Serializable) error {
-	ansData, err := tl.Serialize(answer, true)
+	data, err := serializeAnswer(queryId, answer)
 	if err != nil {
-		return fmt.Errorf("failed to serialize query: %w", err)
-	}
-
-	a := Answer{
-		ID:   queryId,
-		Data: ansData,
-	}
-
-	data, err := tl.Serialize(a, true)
-	if err != nil {
-		return fmt.Errorf("failed to serialize query: %w", err)
+		return fmt.Errorf("failed to serialize answer: %w", err)
 	}
 
 	if uint64(len(data)) > maxAnswerSize {

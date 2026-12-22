@@ -142,10 +142,11 @@ func TestRLDPSendFastSymbolsPublishesStartTime(t *testing.T) {
 			t.Fatal(err)
 		}
 		part := &activeTransferPart{
-			encoder: encoder, fec: FECRoundRobin{DataSize: 16, SymbolSize: 768, SymbolsCount: 1},
+			roundRobin: encoder, fec: FECRoundRobin{DataSize: 16, SymbolSize: 768, SymbolsCount: 1},
 			fecSymbolSize: 768, fecSymbolsCount: 1, fastSeqnoTill: 1, sendClock: NewSendClock(64),
 		}
 		transfer := &activeTransfer{id: make([]byte, 32), totalSize: 16}
+		part.transfer = transfer
 		transfer.currentPart.Store(part)
 		started := make(chan time.Time, 1)
 		go func() {
@@ -154,7 +155,7 @@ func TestRLDPSendFastSymbolsPublishesStartTime(t *testing.T) {
 			}
 			started <- part.startedAt
 		}()
-		if err := client.sendFastSymbols(t.Context(), transfer); err != nil {
+		if err := client.sendFastSymbols(t.Context(), part); err != nil {
 			t.Fatal(err)
 		}
 		if at := <-started; at.IsZero() {

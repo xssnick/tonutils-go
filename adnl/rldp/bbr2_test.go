@@ -710,3 +710,74 @@ func TestBBR_RecentActivityDoesNotRestart(t *testing.T) {
 		}
 	})
 }
+
+func TestBBRInitialFlight(t *testing.T) {
+	for _, test := range []struct {
+		name                       string
+		rtt, elapsed, total, acked int64
+		wantRate                   int64
+	}{
+		{"initial", 5, 25, 64 << 10, 64 << 10, 2 << 20},
+		{"compressed", 5, 25, 256 << 10, 256 << 10, 2 << 20},
+		{"short", 5, 24, 64 << 10, 64 << 10, 1 << 20},
+		{"no-rtt", 0, 25, 64 << 10, 64 << 10, 1 << 20},
+		{"long-rtt", 20, 25, 64 << 10, 64 << 10, 1 << 20},
+		{"small", 5, 25, 63 << 10, 63 << 10, 1 << 20},
+		{"loss", 5, 25, 96 << 10, 64 << 10, 1 << 20},
+		{"moderate-loss", 5, 25, 70 << 10, 64 << 10, 1 << 20},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b, _ := newBBR(t, 1<<20, BBRv2Options{MinSampleMs: 50, HighLoss: 0.2})
+				b.fastStart = true
+				b.ObserveRTT(test.rtt)
+				time.Sleep(time.Duration(test.elapsed) * time.Millisecond)
+				b.ObserveDelta(test.total, test.acked)
+				if got := b.btlbw.Load(); got != test.wantRate {
+					t.Fatalf("first bandwidth %d, want %d", got, test.wantRate)
+				}
+				if test.wantRate == 1<<20 && b.pacingRate.Load() != 1<<20 {
+					t.Fatal("insufficient feedback changed pacing early")
+				}
+				if test.wantRate > 1<<20 {
+					if b.pacingRate.Load() <= 1<<20 {
+						t.Fatal("initial feedback did not accelerate pacing")
+					}
+					time.Sleep(25 * time.Millisecond)
+					b.ObserveDelta(256<<10, 256<<10)
+					if got := b.btlbw.Load(); got != test.wantRate {
+						t.Fatalf("second sample arrived early: %d", got)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestBBRAppLimitedCanRaiseEstimate(t *testing.T) {
+	c, _ := newBBR(t, 1<<20, appLimitedOpts())
+	c.SetAppLimited(true)
+	for i := range 5 {
+		c.updateBtlBw(12<<20, nowMs()+int64(i))
+	}
+	if c.btlbw.Load() != 12<<20 || c.fullBWCount.Load() != 0 || c.fullBW.Load() != 0 {
+		t.Fatal("app-limited samples should only raise the bandwidth estimate")
+	}
+}
+
+func TestBBRIdleDiscardsPartialSample(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := newBBR(t, 1<<20, BBRv2Options{MinSampleMs: 50})
+		c.fastStart = true
+		c.ObserveRTT(5)
+		c.ObserveDelta(64<<10, 64<<10)
+		time.Sleep(time.Second)
+		c.OnNewSendBurst()
+		c.ObserveRTT(5)
+		time.Sleep(30 * time.Millisecond)
+		c.ObserveDelta(1024, 1024)
+		if c.btlbw.Load() != 1<<20 || c._recv.Load() != 1024 || c._total.Load() != 1024 {
+			t.Fatal("the first post-idle window included old delivery feedback")
+		}
+	})
+}
