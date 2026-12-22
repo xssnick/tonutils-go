@@ -132,7 +132,7 @@ func runReferenceCrossCodeViaEmulatorStackCell(code, data, stackCell *cell.Cell,
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference run_get_method returned nil")
 	}
-	defer C.free(unsafe.Pointer(resPtr))
+	defer C.string_destroy(resPtr)
 
 	var raw referenceRunGetMethodJSON
 	if err := json.Unmarshal([]byte(C.GoString(resPtr)), &raw); err != nil {

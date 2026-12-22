@@ -22,7 +22,7 @@ var indexOp = helpers.NewArgOP(&helpers.ArgOP{
 		if err != nil {
 			return err
 		}
-		v, err := tup.Index(int(uint8(args)))
+		v, err := tup.RawIndex(int(uint8(args)))
 		if err != nil {
 			return err
 		}

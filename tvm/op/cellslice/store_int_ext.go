@@ -25,9 +25,9 @@ func signedStoreFits(x *big.Int, bits uint) bool {
 		return x.BitLen() <= int(bits-1)
 	}
 
-	absMinusOne := new(big.Int).Neg(x)
-	absMinusOne.Sub(absMinusOne, cellsliceBigIntOne)
-	return absMinusOne.BitLen() <= int(bits-1)
+	// The only negative magnitude with bits bits that fits is 2^(bits-1).
+	n := uint(x.BitLen())
+	return n < bits || n == bits && x.TrailingZeroBits() == bits-1
 }
 
 func unsignedStoreFits(x *big.Int, bits uint) bool {
@@ -75,7 +75,7 @@ func storeIntExtCommon(state *vm.State, bits uint, mode uint8) error {
 	var x *big.Int
 	var err error
 	if reverse {
-		x, err = state.Stack.PopInt()
+		x, err = state.Stack.PopIntRead()
 		if err != nil {
 			return err
 		}
@@ -88,7 +88,7 @@ func storeIntExtCommon(state *vm.State, bits uint, mode uint8) error {
 		if err != nil {
 			return err
 		}
-		x, err = state.Stack.PopInt()
+		x, err = state.Stack.PopIntRead()
 		if err != nil {
 			return err
 		}

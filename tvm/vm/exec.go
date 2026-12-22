@@ -13,13 +13,27 @@ const (
 )
 
 type continuationStackPlan struct {
-	data     *ControlData
-	passArgs int
-	cp       int
-	skip     int
+	data *ControlData
+	cp   int
+	skip int
 }
 
 func (s *State) Return(args ...int) error {
+	if len(args) == 0 && !s.TraceEnabled() {
+		// A simple return has one jump, no stack adjustment, and restores
+		// only c0. The return frame itself may be shared: never modify it.
+		if c, ok := s.Reg.C[0].(*OrdinaryContinuation); ok && c != nil && c.Data.Stack == nil && c.Data.NumArgs < 0 {
+			saved := &c.Data.Save
+			if saved.C[1] == nil && saved.C[2] == nil && saved.C[3] == nil && saved.D[0] == nil && saved.D[1] == nil && saved.C7.IsNull() {
+				s.Reg.C[0] = saved.C[0]
+				if IsNullContinuation(s.Reg.C[0]) {
+					s.Reg.C[0] = quitContinuation(0)
+				}
+				s.adoptCurrentCode(c.Code)
+				return forceContinuationCodepage(s, c.Data.CP)
+			}
+		}
+	}
 	return s.returnTo(0, 0, args...)
 }
 
@@ -40,9 +54,8 @@ func (s *State) returnTo(regIdx int, exitCode int64, args ...int) error {
 
 func planContinuationStack(current *Stack, data *ControlData, passArgs int, action string) (continuationStackPlan, error) {
 	plan := continuationStackPlan{
-		data:     data,
-		passArgs: passArgs,
-		cp:       -1,
+		data: data,
+		cp:   -1,
 	}
 
 	depth := current.Len()
@@ -78,105 +91,69 @@ func (p continuationStackPlan) hasCapturedStack() bool {
 	return p.data != nil && p.data.Stack != nil && p.data.Stack.Len() > 0
 }
 
-func (p continuationStackPlan) buildCallStack(s *State) (*Stack, error) {
-	if p.data != nil {
-		// copy=-1 : pass whole stack, else pass top `cp` elements, drop next `skip` elements.
-		if p.hasCapturedStack() {
-			newStack := p.data.Stack.Copy()
-			newStack.SetTrace(cell.CombineTraces(newStack.trace, s.Cells.Trace()))
-			copyCount := p.cp
-			if copyCount < 0 {
-				copyCount = s.Stack.Len()
-			}
-			if copyCount > 0 {
-				if err := newStack.MoveFrom(s.Stack, copyCount); err != nil {
-					return nil, err
-				}
-			}
-			if p.skip > 0 {
-				if err := s.Stack.Drop(p.skip); err != nil {
-					return nil, err
-				}
-			}
-			if err := s.ConsumeStackGas(newStack); err != nil {
-				return nil, err
-			}
-			return newStack, nil
-		}
-
-		if p.cp >= 0 {
-			newStack, err := s.Stack.SplitTop(p.cp, p.skip)
-			if err != nil {
-				return nil, err
-			}
-			if err = s.ConsumeStackGas(newStack); err != nil {
-				return nil, err
-			}
-			return newStack, nil
-		}
-		// copy < 0: the whole stack is moved over without a stack-depth charge
-		newStack := s.Stack
-		s.Stack = nil
-		return newStack, nil
+// planContinuationStack has already checked the available arguments and the
+// continuation's arity. Charge the resulting depth before copying any captured
+// values or moving arguments out of the caller's stack.
+func (p continuationStackPlan) extendCapturedStack(s *State) (*Stack, error) {
+	copyCount := p.cp
+	if copyCount < 0 {
+		copyCount = s.Stack.Len()
+	}
+	if err := s.ConsumeStackGasLen(p.data.Stack.Len() + copyCount); err != nil {
+		return nil, err
 	}
 
-	if p.cp >= 0 {
-		newStack, err := s.Stack.SplitTop(p.cp, 0)
+	next := p.data.Stack.Copy()
+	next.SetTrace(cell.CombineTraces(next.trace, s.Cells.Trace()))
+	if copyCount > 0 {
+		if err := next.MoveFrom(s.Stack, copyCount); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
+}
+
+func (p continuationStackPlan) buildCallStack(s *State) (*Stack, error) {
+	if p.hasCapturedStack() {
+		next, err := p.extendCapturedStack(s)
 		if err != nil {
 			return nil, err
 		}
-		if err = s.ConsumeStackGas(newStack); err != nil {
+		if p.skip > 0 {
+			if err = s.Stack.Drop(p.skip); err != nil {
+				return nil, err
+			}
+		}
+		return next, nil
+	}
+
+	if p.cp >= 0 {
+		if err := s.ConsumeStackGasLen(p.cp); err != nil {
 			return nil, err
 		}
-		return newStack, nil
+		return s.Stack.SplitTop(p.cp, p.skip)
 	}
-	// pass_args < 0: the whole stack is moved over without a stack-depth charge
-	newStack := s.Stack
+	// Passing the whole stack transfers ownership without a depth charge.
+	next := s.Stack
 	s.Stack = nil
-	return newStack, nil
+	return next, nil
 }
 
 func (p continuationStackPlan) applyJumpStack(s *State) error {
-	if p.data != nil {
-		if p.hasCapturedStack() {
-			copyCount := p.cp
-			if copyCount < 0 {
-				copyCount = s.Stack.Len()
-			}
-
-			newStack := p.data.Stack.Copy()
-			newStack.SetTrace(cell.CombineTraces(newStack.trace, s.Cells.Trace()))
-			if copyCount > 0 {
-				if err := newStack.MoveFrom(s.Stack, copyCount); err != nil {
-					return err
-				}
-			}
-
-			if err := s.ConsumeStackGas(newStack); err != nil {
-				return err
-			}
-			s.Stack = newStack
-			return nil
+	if p.hasCapturedStack() {
+		next, err := p.extendCapturedStack(s)
+		if err != nil {
+			return err
 		}
-
-		if p.cp >= 0 && p.cp < s.Stack.Len() {
-			if err := s.Stack.DropAfter(p.cp); err != nil {
-				return err
-			}
-			if err := s.ConsumeStackGas(s.Stack); err != nil {
-				return err
-			}
-		}
+		s.Stack = next
 		return nil
 	}
 
-	if p.passArgs >= 0 && p.passArgs < s.Stack.Len() {
-		if err := s.Stack.DropAfter(p.passArgs); err != nil {
+	if p.cp >= 0 && p.cp < s.Stack.Len() {
+		if err := s.ConsumeStackGasLen(p.cp); err != nil {
 			return err
 		}
-		if err := s.ConsumeStackGas(s.Stack); err != nil {
-			return err
-		}
+		return s.Stack.DropAfter(p.cp)
 	}
 	return nil
 }
@@ -193,19 +170,48 @@ func (s *State) Call(c Continuation) error {
 		}
 	}
 
-	ret := &OrdinaryContinuation{
-		Data: ControlData{
-			NumArgs: ControlDataAllArgs,
-			CP:      s.CP,
-		},
-		Code: s.CurrentCode,
+	// An arbitrary continuation can inspect or keep the current cursor.
+	// Let it see the same saved window as the caller.
+	s.currentCodeOwned = false
+	s.saveReturn()
+	return s.JumpTo(c)
+}
+
+// CallCode calls an ordinary code window that takes all stack arguments
+// and restores no control registers. It never retains the supplied window.
+func (s *State) CallCode(code *cell.Slice) error {
+	s.saveReturn()
+	return s.JumpToCode(code, s.CP)
+}
+
+// NewCodeContinuation snapshots a code window with no saved registers
+// and no argument limit. The caller may immediately reuse its cursor.
+func NewCodeContinuation(code *cell.Slice, cp int) *OrdinaryContinuation {
+	frame := new(struct {
+		cont   OrdinaryContinuation
+		window cell.Slice
+	})
+	frame.window = *code
+	frame.cont.Code = &frame.window
+	frame.cont.Data.NumArgs = ControlDataAllArgs
+	frame.cont.Data.CP = cp
+	return &frame.cont
+}
+
+func (s *State) saveReturn() {
+	var ret *OrdinaryContinuation
+	if s.currentCodeOwned {
+		// Keep the return position in the frame and reuse the State's
+		// private cursor for the callee. A re-entered frame always sees
+		// the original position, even after nested calls.
+		ret = NewCodeContinuation(s.CurrentCode, s.CP)
+	} else {
+		ret = &OrdinaryContinuation{Code: s.CurrentCode}
+		ret.Data.NumArgs = ControlDataAllArgs
+		ret.Data.CP = s.CP
 	}
 	ret.Data.Save.C[0] = shareContinuation(s.Reg.C[0])
 	s.Reg.C[0] = ret
-	// ret captured the CurrentCode pointer, the next jump must not overwrite it
-	s.currentCodeOwned = false
-
-	return s.JumpTo(c)
 }
 
 func (s *State) CallArgs(c Continuation, passArgs, retArgs int) error {
@@ -343,16 +349,18 @@ func (s *State) ExtractCurrentContinuation(saveCR, stackCopy, ccArgs int) (*Ordi
 		// the whole stack moves along as the current stack; cc captures nothing
 		newStack = s.Stack
 	} else if stackCopy > 0 {
+		if stackCopy > s.Stack.Len() {
+			return nil, errStackUnderflow
+		}
+		if err := s.ConsumeStackGasLen(stackCopy); err != nil {
+			return nil, err
+		}
 		ns, err := s.Stack.SplitTop(stackCopy, 0)
 		if err != nil {
 			return nil, err
 		}
 		newStack = ns
 		capturedStack = s.Stack
-
-		if err = s.ConsumeStackGas(newStack); err != nil {
-			return nil, err
-		}
 	} else {
 		newStack = NewStack()
 		newStack.trace = s.Stack.trace

@@ -304,7 +304,7 @@ func (op *OpPFXDICTSWITCH) Interpret(state *vm.State) error {
 	if err = state.Stack.PushOwnedSlice(input); err != nil {
 		return err
 	}
-	return state.Jump(newOrdContinuation(&value, state.CP))
+	return state.JumpToCode(&value, state.CP)
 }
 
 func registerDictValueFamily(base uint16, suffix string, factory func(dictValueVariant) func(*vm.State) error) {
@@ -1220,9 +1220,9 @@ func execPfxDictGet(op int) func(*vm.State) error {
 		case 1:
 			return nil
 		case 2:
-			return state.Jump(newOrdContinuation(&value, state.CP))
+			return state.JumpToCode(&value, state.CP)
 		default:
-			return state.Call(newOrdContinuation(&value, state.CP))
+			return state.CallCode(&value)
 		}
 	}
 }
@@ -1324,7 +1324,7 @@ func execDictGetExec(unsigned bool, call bool, keepOnMiss bool) func(*vm.State) 
 		if err != nil {
 			return err
 		}
-		idx, err := state.Stack.PopIntFinite()
+		idx, err := state.Stack.PopIntFiniteRead()
 		if err != nil {
 			return err
 		}
@@ -1339,11 +1339,10 @@ func execDictGetExec(unsigned bool, call bool, keepOnMiss bool) func(*vm.State) 
 			key := directDictKey{kind: kind, integer: idx}
 			lookupErr := key.loadValueInto(dict, &value)
 			if lookupErr == nil {
-				cont := newOrdContinuation(&value, state.CP)
 				if call {
-					return state.Call(cont)
+					return state.CallCode(&value)
 				}
-				return state.Jump(cont)
+				return state.JumpToCode(&value, state.CP)
 			}
 			if !errors.Is(lookupErr, cell.ErrNoSuchKeyInDict) {
 				return mapDictError(lookupErr)
@@ -1439,16 +1438,6 @@ func popSubdictPrefix(state *vm.State, keyBits uint, kind dictKeyKind) (directSu
 		}
 		prefix.integer = val
 		return prefix, nil
-	}
-}
-
-func newOrdContinuation(code *cell.Slice, cp int) *vm.OrdinaryContinuation {
-	return &vm.OrdinaryContinuation{
-		Data: vm.ControlData{
-			NumArgs: vm.ControlDataAllArgs,
-			CP:      cp,
-		},
-		Code: code,
 	}
 }
 

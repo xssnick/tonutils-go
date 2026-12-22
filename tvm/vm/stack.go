@@ -26,14 +26,18 @@ type Stack struct {
 	trace *cell.Trace
 }
 
+var errStackUnderflow error = vmerr.Error(vmerr.CodeStackUnderflow)
+
 var maxTVMInt = new(big.Int).Sub(new(big.Int).Lsh(bigint.FromInt64(1), 256), bigint.FromInt64(1))
 var minTVMInt = new(big.Int).Neg(new(big.Int).Lsh(bigint.FromInt64(1), 256))
 
 const (
 	defaultStackCapacity = 16
-	stackStaticIntMin    = -5
-	stackStaticIntMax    = 10
-	stackStaticIntCount  = stackStaticIntMax - stackStaticIntMin + 1
+
+	// Cover signed byte immediates, bit widths, and the 267-bit standard address.
+	stackStaticIntMin   = -128
+	stackStaticIntMax   = 267
+	stackStaticIntCount = stackStaticIntMax - stackStaticIntMin + 1
 )
 
 var stackStaticInts = makeStackStaticInts()
@@ -104,7 +108,11 @@ func (s *Stack) SetTrace(trace *cell.Trace) {
 // stackValueCopier snapshots or binds tuple DAGs without expanding shared
 // subtuples. A nil trace snapshots cursors; a non-nil trace also binds them.
 type stackValueCopier struct {
-	trace  *cell.Trace
+	trace *cell.Trace
+	// A typical c7 has just an outer and an inner tuple containing
+	// mutable values. Larger DAGs still memoize every snapshot.
+	inline [2]struct{ src, dst tuple.Tuple }
+	count  int
 	tuples map[tuple.Tuple]tuple.Tuple
 }
 
@@ -122,6 +130,11 @@ func (c *stackValueCopier) tuple(t tuple.Tuple) tuple.Tuple {
 	}
 	if !t.NeedsValueSnapshot() {
 		return t
+	}
+	for i := 0; i < c.count; i++ {
+		if c.inline[i].src == t {
+			return c.inline[i].dst
+		}
 	}
 	if copied, ok := c.tuples[t]; ok {
 		return copied
@@ -149,10 +162,15 @@ func (c *stackValueCopier) tuple(t tuple.Tuple) tuple.Tuple {
 	} else {
 		dst = tuple.NewTupleOwnedBound(vals, c.trace)
 	}
-	if c.tuples == nil {
-		c.tuples = make(map[tuple.Tuple]tuple.Tuple)
+	if c.count < len(c.inline) {
+		c.inline[c.count].src, c.inline[c.count].dst = t, dst
+		c.count++
+	} else {
+		if c.tuples == nil {
+			c.tuples = make(map[tuple.Tuple]tuple.Tuple)
+		}
+		c.tuples[t] = dst
 	}
-	c.tuples[t] = dst
 	return dst
 }
 
@@ -504,7 +522,10 @@ func (s *Stack) PushSmallInt(val int64) error {
 	if static := stackStaticInt(val); static != nil {
 		return s.pushStaticInt(static)
 	}
-	return s.PushOwnedInt(bigint.FromInt64(val))
+	// Every int64 fits the TVM range. Zero and both unit values were
+	// already handled by the static lookup above.
+	s.elems = append(s.elems, bigint.FromInt64(val))
+	return nil
 }
 
 func (s *Stack) PushAny(val any) error {
@@ -562,7 +583,7 @@ func (s *Stack) pushOwnedValueChecked(val any) error {
 func (s *Stack) SplitTop(top, drop int) (*Stack, error) {
 	n := s.Len()
 	if top < 0 || drop < 0 || top > n || drop > n-top {
-		return nil, vmerr.Error(vmerr.CodeStackUnderflow)
+		return nil, errStackUnderflow
 	}
 
 	newStack := newStackWithCap(top)
@@ -587,7 +608,7 @@ func (s *Stack) Clear() {
 
 func (s *Stack) MoveFrom(from *Stack, num int) error {
 	if num < 0 || len(from.elems) < num {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	fromStart := len(from.elems) - num
@@ -603,14 +624,14 @@ func (s *Stack) index(i int) int {
 
 func (s *Stack) PushAt(at int) error {
 	if at < 0 || at >= len(s.elems) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 	return s.PushAny(s.elems[s.index(at)])
 }
 
 func (s *Stack) Drop(num int) error {
 	if uint(num) > uint(len(s.elems)) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	s.elems = s.elems[:len(s.elems)-num]
@@ -619,7 +640,7 @@ func (s *Stack) Drop(num int) error {
 
 func (s *Stack) DropMany(num, offs int) error {
 	if uint(num) > uint(len(s.elems)) || uint(offs) > uint(len(s.elems)-num) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 	if num == 0 {
 		return nil
@@ -633,7 +654,7 @@ func (s *Stack) DropMany(num, offs int) error {
 
 func (s *Stack) DropAfter(num int) error {
 	if uint(num) > uint(len(s.elems)) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	s.elems = s.elems[len(s.elems)-num:]
@@ -642,7 +663,7 @@ func (s *Stack) DropAfter(num int) error {
 
 func (s *Stack) PopSwapAt(at int) error {
 	if at < 0 || at >= len(s.elems) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	s.elems[s.index(at)] = s.elems[len(s.elems)-1]
@@ -650,9 +671,18 @@ func (s *Stack) PopSwapAt(at int) error {
 	return nil
 }
 
+// PopAny removes a stack entry without exposing mutable aliases to pooled integers.
 func (s *Stack) PopAny() (any, error) {
+	e, err := s.pop()
+	if v, ok := e.(*big.Int); ok && isStaticStackInt(v) {
+		return bigint.Set(v), nil
+	}
+	return e, err
+}
+
+func (s *Stack) pop() (any, error) {
 	if len(s.elems) == 0 {
-		return nil, vmerr.Error(vmerr.CodeStackUnderflow)
+		return nil, errStackUnderflow
 	}
 	e := s.elems[len(s.elems)-1]
 	s.elems = s.elems[:len(s.elems)-1]
@@ -660,7 +690,7 @@ func (s *Stack) PopAny() (any, error) {
 }
 
 func (s *Stack) PopInt() (*big.Int, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -693,7 +723,7 @@ func (s *Stack) PopIntFinite() (*big.Int, error) {
 // returned as-is instead of a defensive copy, so the caller must not mutate
 // the result. nil result means NaN.
 func (s *Stack) PopIntRead() (*big.Int, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -722,7 +752,7 @@ func (s *Stack) PopIntFiniteRead() (*big.Int, error) {
 }
 
 func (s *Stack) PopBool() (bool, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return false, err
 	}
@@ -737,7 +767,7 @@ func (s *Stack) PopBool() (bool, error) {
 }
 
 func (s *Stack) PopCell() (*cell.Cell, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -749,7 +779,7 @@ func (s *Stack) PopCell() (*cell.Cell, error) {
 }
 
 func (s *Stack) PopMaybeCell() (*cell.Cell, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -764,7 +794,7 @@ func (s *Stack) PopMaybeCell() (*cell.Cell, error) {
 }
 
 func (s *Stack) PopContinuation() (Continuation, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -776,7 +806,7 @@ func (s *Stack) PopContinuation() (Continuation, error) {
 }
 
 func (s *Stack) PopBuilder() (*cell.Builder, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +818,7 @@ func (s *Stack) PopBuilder() (*cell.Builder, error) {
 }
 
 func (s *Stack) PopSlice() (*cell.Slice, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -800,7 +830,7 @@ func (s *Stack) PopSlice() (*cell.Slice, error) {
 }
 
 func (s *Stack) PopTuple() (tuple.Tuple, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return tuple.Tuple{}, err
 	}
@@ -811,7 +841,7 @@ func (s *Stack) PopTuple() (tuple.Tuple, error) {
 }
 
 func (s *Stack) PopTupleRange(max int, min ...int) (tuple.Tuple, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return tuple.Tuple{}, err
 	}
@@ -833,7 +863,7 @@ func (s *Stack) PopTupleRange(max int, min ...int) (tuple.Tuple, error) {
 }
 
 func (s *Stack) PopMaybeTupleRange(max int) (*tuple.Tuple, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return nil, err
 	}
@@ -882,7 +912,7 @@ func (s *Stack) PopIntRange(min, max int64) (*big.Int, error) {
 }
 
 func (s *Stack) PopIntRangeInt64(min, max int64) (int64, error) {
-	e, err := s.PopAny()
+	e, err := s.pop()
 	if err != nil {
 		return 0, err
 	}
@@ -904,11 +934,16 @@ func (s *Stack) PopIntRangeInt64(min, max int64) (int64, error) {
 	}
 }
 
+// Get borrows a stack entry, copying pooled integers to protect shared values.
 func (s *Stack) Get(at int) (any, error) {
 	if at < 0 || at >= len(s.elems) {
-		return nil, vmerr.Error(vmerr.CodeStackUnderflow)
+		return nil, errStackUnderflow
 	}
-	return s.elems[s.index(at)], nil
+	e := s.elems[s.index(at)]
+	if v, ok := e.(*big.Int); ok && isStaticStackInt(v) {
+		return bigint.Set(v), nil
+	}
+	return e, nil
 }
 
 func (s *Stack) Len() int {
@@ -916,8 +951,8 @@ func (s *Stack) Len() int {
 }
 
 func (s *Stack) Exchange(a, b int) error {
-	if (a < 0 || a >= len(s.elems)) || (b < 0 || b >= len(s.elems)) {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+	if uint(a) >= uint(len(s.elems)) || uint(b) >= uint(len(s.elems)) {
+		return errStackUnderflow
 	}
 	aIdx, bIdx := s.index(a), s.index(b)
 	s.elems[aIdx], s.elems[bIdx] = s.elems[bIdx], s.elems[aIdx]
@@ -1016,7 +1051,7 @@ func (s *Stack) FromTop(offset int) (int, error) {
 func (s *Stack) Rotate(from, to int) error {
 	stackLen := len(s.elems)
 	if from < 0 || to < 0 || from+to <= 0 || from+to > stackLen {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	if err := s.Reverse(stackLen, from+to); err != nil {
@@ -1033,7 +1068,7 @@ func (s *Stack) Rotate(from, to int) error {
 func (s *Stack) Reverse(from, to int) error {
 	stackLen := len(s.elems)
 	if from < 0 || to < 0 || from > stackLen || to > stackLen || from < to {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
+		return errStackUnderflow
 	}
 
 	for l, r := stackLen-from, stackLen-to-1; l < r; l, r = l+1, r-1 {

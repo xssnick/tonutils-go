@@ -26,8 +26,11 @@ func TPUSH() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
+			if err = state.ConsumeTupleGasLen(tup.Len() + 1); err != nil {
+				return err
+			}
 			tup.Append(val)
-			return state.PushTupleCharged(tup)
+			return state.Stack.PushTuple(tup)
 		},
 	}
 }

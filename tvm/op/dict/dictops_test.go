@@ -289,7 +289,9 @@ func TestDictHelpers(t *testing.T) {
 		t.Fatalf("unexpected pushed unsigned dict key value: %v err=%v", got, err)
 	}
 
-	cont := newOrdContinuation(cell.BeginCell().MustStoreUInt(0xAA, 8).EndCell().MustBeginParse(), 7)
+	window := cell.BeginCell().MustStoreUInt(0xAA, 8).EndCell().MustBeginParse()
+	cont := vm.NewCodeContinuation(window, 7)
+	window.MustLoadUInt(8)
 	if cont.Data.CP != 7 || cont.Code.MustLoadUInt(8) != 0xAA {
 		t.Fatalf("unexpected ordinary continuation contents")
 	}

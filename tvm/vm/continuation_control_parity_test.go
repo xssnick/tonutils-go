@@ -260,3 +260,59 @@ func TestNullSavedC0DoesNotChangeContinuationControlFlow(t *testing.T) {
 		}
 	})
 }
+
+func TestStackGasChargedBeforeChangingContinuationArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		jump     bool
+		captured int
+		args     int
+		skip     int
+	}{
+		{"call-split", false, 0, 33, 1},
+		{"jump-drop", true, 0, 33, 1},
+		{"call-captured", false, 32, 1, 1},
+		{"jump-captured", true, 32, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, version := range []int{4, 18, 19} {
+				state := &State{Stack: NewStack(), GlobalVersion: version, Gas: GasWithLimit(0)}
+				for i := 0; i < tc.args+tc.skip; i++ {
+					if err := state.Stack.PushSmallInt(int64(i)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				data := ControlData{NumArgs: tc.args}
+				if tc.captured != 0 {
+					data.Stack = NewStack()
+					for i := 0; i < tc.captured; i++ {
+						if err := data.Stack.PushSmallInt(int64(i)); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				target := &OrdinaryContinuation{Data: data, Code: cell.BeginCell().EndCell().MustBeginParse()}
+				before := state.Stack.String()
+				var err error
+				if tc.jump {
+					err = state.JumpArgs(target, state.Stack.Len())
+				} else {
+					err = state.CallArgs(target, state.Stack.Len(), -1)
+				}
+				assertVMErrorCode(t, err, vmerr.CodeOutOfGas)
+				if state.Stack.String() != before || state.Gas.Used() != 1 {
+					t.Fatalf("v%d after stack charge: stack=%v, gas=%d", version, state.Stack, state.Gas.Used())
+				}
+			}
+		})
+	}
+}
+
+func TestExtractContinuationChecksDepthBeforeCharging(t *testing.T) {
+	state := &State{Stack: NewStack(), GlobalVersion: MaxSupportedGlobalVersion, Gas: GasWithLimit(0)}
+	_, err := state.ExtractCurrentContinuation(0, FreeStackDepth+1, -1)
+	assertVMErrorCode(t, err, vmerr.CodeStackUnderflow)
+	if state.Gas.Used() != 0 {
+		t.Fatalf("charged %d on underflow", state.Gas.Used())
+	}
+}

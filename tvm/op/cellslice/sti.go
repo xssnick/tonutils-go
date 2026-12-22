@@ -29,7 +29,7 @@ var stiOp = helpers.NewArgOP(&helpers.ArgOP{
 			return err
 		}
 
-		i1, err := state.Stack.PopInt()
+		i1, err := state.Stack.PopIntRead()
 		if err != nil {
 			return err
 		}

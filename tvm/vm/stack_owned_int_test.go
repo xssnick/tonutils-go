@@ -63,3 +63,25 @@ func TestStackPushOwnedSliceKeepsOwnedValueAndBindsTrace(t *testing.T) {
 		t.Fatal("owned slice was not bound to stack trace")
 	}
 }
+
+func TestStackPublicAccessProtectsStaticInts(t *testing.T) {
+	st := NewStack()
+	for n := int64(stackStaticIntMin); n <= stackStaticIntMax; n++ {
+		if err := st.PushSmallInt(n); err != nil {
+			t.Fatal(err)
+		}
+		got, err := st.Get(0)
+		if err != nil || got.(*big.Int) == StaticInt(n) || got.(*big.Int).Int64() != n {
+			t.Fatalf("Get exposed a static integer or a wrong value for %d: %v", n, err)
+		}
+		got.(*big.Int).SetInt64(1000)
+		got, err = st.PopAny()
+		if err != nil || got.(*big.Int) == StaticInt(n) || got.(*big.Int).Int64() != n {
+			t.Fatalf("PopAny exposed a static integer or a wrong value for %d: %v", n, err)
+		}
+		got.(*big.Int).SetInt64(2000)
+		if StaticInt(n).Int64() != n {
+			t.Fatalf("mutated static integer %d", n)
+		}
+	}
+}

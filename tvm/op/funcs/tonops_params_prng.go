@@ -249,26 +249,20 @@ func setRandSeed(state *vm.State, seed *big.Int) error {
 	if inner.Len() > 255 {
 		return vmerr.Error(vmerr.CodeTypeCheck, "intermediate value is not a tuple")
 	}
-	inner = inner.Copy()
-	innerCharge := inner.Len()
-	if paramIdxRandomSeed >= inner.Len() {
-		inner.Resize(paramIdxRandomSeed + 1)
-		innerCharge = inner.Len()
+	// The inner and outer tuples have separate charges. An exhausted
+	// instruction pays only up to the first failed charge and leaves c7 empty.
+	if err = state.ConsumeTupleGasLen(max(inner.Len(), paramIdxRandomSeed+1)); err == nil {
+		err = state.ConsumeTupleGasLen(top.Len())
 	}
-	if err = inner.Set(paramIdxRandomSeed, new(big.Int).Set(seed)); err != nil {
+	if err != nil {
+		_ = state.SetC7(tuple.NewTupleValue())
 		return err
 	}
 
-	if err = state.SetC7(tuple.NewTupleValue()); err != nil {
-		return err
-	}
-	if err = state.ConsumeTupleGasLen(innerCharge); err != nil {
+	if err = inner.SetExtend(paramIdxRandomSeed, new(big.Int).Set(seed)); err != nil {
 		return err
 	}
 	if err = top.Set(0, inner); err != nil {
-		return err
-	}
-	if err = state.ConsumeTupleGasLen(top.Len()); err != nil {
 		return err
 	}
 	return state.SetC7(top)

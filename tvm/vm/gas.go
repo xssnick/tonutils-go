@@ -158,20 +158,27 @@ func (g *Gas) ChangeLimit(limit int64) {
 	g.ChangeBase(limit)
 }
 
+// These VMErrors are immutable values. Keep their construction off
+// the instruction path so the compiler can inline both gas checks.
+var (
+	errOutOfGas          error = vmerr.Error(vmerr.CodeOutOfGas)
+	errNegativeGasAmount error = vmerr.Error(vmerr.CodeRangeCheck, "negative gas amount")
+)
+
 func (g *Gas) Consume(amount int64) error {
 	if amount < 0 {
-		return vmerr.Error(vmerr.CodeRangeCheck, "negative gas amount")
+		return errNegativeGasAmount
 	}
 	g.Remaining -= amount
 	if g.Remaining < 0 {
-		return vmerr.Error(vmerr.CodeOutOfGas)
+		return errOutOfGas
 	}
 	return nil
 }
 
 func (g *Gas) Check() error {
 	if g.Remaining < 0 {
-		return vmerr.Error(vmerr.CodeOutOfGas)
+		return errOutOfGas
 	}
 	return nil
 }

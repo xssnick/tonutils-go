@@ -96,7 +96,7 @@ func runReferenceCrossMethodWithLibsAndGas(code, data *cell.Cell, c7 tuple.Tuple
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference emulator returned nil for method %s", method)
 	}
-	defer C.free(resPtr)
+	defer C.string_destroy((*C.char)(resPtr))
 
 	resSize := *(*C.uint32_t)(resPtr)
 	resData := C.GoBytes(unsafe.Pointer(uintptr(resPtr)+4), C.int(resSize))
@@ -163,7 +163,7 @@ func runReferenceCrossCodeWithLibsAndGas(code, data *cell.Cell, c7 tuple.Tuple, 
 	if resPtr == nil {
 		return nil, fmt.Errorf("reference emulator returned nil for raw code execution")
 	}
-	defer C.free(resPtr)
+	defer C.string_destroy((*C.char)(resPtr))
 
 	resSize := *(*C.uint32_t)(resPtr)
 	resData := C.GoBytes(unsafe.Pointer(uintptr(resPtr)+4), C.int(resSize))

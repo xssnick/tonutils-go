@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/xssnick/tonutils-go/tvm/op/helpers"
+	tuplepkg "github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
@@ -56,13 +57,16 @@ func execUntuple(state *vm.State, count int, exact bool) error {
 		return err
 	}
 
-	limit := count
-	if !exact && limit > tup.Len() {
-		limit = tup.Len()
-	}
+	return unpackTuple(state, tup, count)
+}
 
+func unpackTuple(state *vm.State, tup tuplepkg.Tuple, limit int) error {
+	if err := state.ConsumeTupleGasLen(limit); err != nil {
+		return err
+	}
 	for i := 0; i < limit; i++ {
-		val, err := tup.Index(i)
+		// PushAny makes the copy the stack needs.
+		val, err := tup.RawIndex(i)
 		if err != nil {
 			return err
 		}
@@ -71,5 +75,5 @@ func execUntuple(state *vm.State, count int, exact bool) error {
 		}
 	}
 
-	return state.ConsumeTupleGasLen(limit)
+	return nil
 }

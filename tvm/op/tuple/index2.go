@@ -56,7 +56,7 @@ func execIndex2(state *vm.State, i, j int) error {
 		return err
 	}
 
-	val, err := current.Index(j)
+	val, err := current.RawIndex(j)
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func execIndex3(state *vm.State, i, j, k int) error {
 		return err
 	}
 
-	val, err := current.Index(k)
+	val, err := current.RawIndex(k)
 	if err != nil {
 		return err
 	}
@@ -88,7 +88,7 @@ func execIndex3(state *vm.State, i, j, k int) error {
 }
 
 func indexIntermediateTuple(current tuplepkg.Tuple, idx int) (tuplepkg.Tuple, error) {
-	val, err := current.Index(idx)
+	val, err := current.RawIndex(idx)
 	if err != nil {
 		var zero tuplepkg.Tuple
 		return zero, err

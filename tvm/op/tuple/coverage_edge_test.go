@@ -323,33 +323,30 @@ func TestTupleNestedIndexAndGasErrorStackEffects(t *testing.T) {
 		assertTupleStackLen(t, state, 0)
 	})
 
-	t.Run("ExplodeOutOfGasLeavesPushedItems", func(t *testing.T) {
-		state := &vm.State{Stack: vm.NewStack(), Gas: vm.Gas{}, GlobalVersion: vm.MaxSupportedGlobalVersion}
-		mustPushTupleValue(t, state, big.NewInt(4), big.NewInt(5))
-
-		assertTupleVMError(t, EXPLODE(2).Interpret(state), vmerr.CodeOutOfGas)
+	t.Run("TupleOutOfGasKeepsInputs", func(t *testing.T) {
+		state := newState()
+		state.Gas = vm.GasWithLimit(1)
+		pushInts(t, state, 4, 5)
+		assertTupleVMError(t, TUPLE(2).Interpret(state), vmerr.CodeOutOfGas)
 		assertTupleStackLen(t, state, 2)
-		if got := popInt(t, state); got != 5 {
-			t.Fatalf("top exploded item = %d, want 5", got)
-		}
-		if got := popInt(t, state); got != 4 {
-			t.Fatalf("bottom exploded item = %d, want 4", got)
+		if popInt(t, state) != 5 || popInt(t, state) != 4 {
+			t.Fatal("tuple construction consumed inputs before charging")
 		}
 	})
 
-	t.Run("UntupleOutOfGasLeavesPushedItems", func(t *testing.T) {
-		state := &vm.State{Stack: vm.NewStack(), Gas: vm.Gas{}, GlobalVersion: vm.MaxSupportedGlobalVersion}
-		mustPushTupleValue(t, state, big.NewInt(6), big.NewInt(7))
+	for _, op := range []vm.OP{EXPLODE(2), UNTUPLE(2), UNPACKFIRST(2)} {
+		t.Run(op.SerializeText()+"OutOfGasPushesNothing", func(t *testing.T) {
+			state := newState()
+			state.Gas = vm.GasWithLimit(1)
+			mustPushTupleValue(t, state, big.NewInt(4), big.NewInt(5))
 
-		assertTupleVMError(t, UNTUPLE(2).Interpret(state), vmerr.CodeOutOfGas)
-		assertTupleStackLen(t, state, 2)
-		if got := popInt(t, state); got != 7 {
-			t.Fatalf("top untupled item = %d, want 7", got)
-		}
-		if got := popInt(t, state); got != 6 {
-			t.Fatalf("bottom untupled item = %d, want 6", got)
-		}
-	})
+			assertTupleVMError(t, op.Interpret(state), vmerr.CodeOutOfGas)
+			assertTupleStackLen(t, state, 0)
+			if state.Gas.Used() != 2 {
+				t.Fatalf("gas used = %d, want 2", state.Gas.Used())
+			}
+		})
+	}
 
 	t.Run("TuplePredicatesUnderflow", func(t *testing.T) {
 		state := newState()

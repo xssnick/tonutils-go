@@ -18,11 +18,14 @@ func TPOP() *helpers.SimpleOP {
 			if err != nil {
 				return err
 			}
+			if err = state.ConsumeTupleGasLen(tup.Len() - 1); err != nil {
+				return err
+			}
 			val, err := tup.PopLast()
 			if err != nil {
 				return err
 			}
-			if err = state.PushTupleCharged(tup); err != nil {
+			if err = state.Stack.PushTuple(tup); err != nil {
 				return err
 			}
 			return state.Stack.PushAny(val)

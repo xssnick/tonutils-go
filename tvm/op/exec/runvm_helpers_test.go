@@ -216,9 +216,10 @@ func TestRunChildVMWithModeOperandErrors(t *testing.T) {
 			code: vmerr.CodeStackUnderflow,
 		},
 		{
-			name: "child stack gas out of gas",
-			mode: 0,
-			gas:  vm.GasWithLimit(vm.RunvmGasPrice),
+			name:   "child stack gas out of gas",
+			leftOn: vm.FreeStackDepth + 1,
+			mode:   0,
+			gas:    vm.GasWithLimit(vm.RunvmGasPrice),
 			setup: func(t *testing.T, st *vm.Stack) {
 				for i := int64(0); i < vm.FreeStackDepth+1; i++ {
 					pushInt(t, st, i)
@@ -421,16 +422,17 @@ func TestContinuationHelpers(t *testing.T) {
 	state.InitForExecution()
 
 	codeCell := cell.BeginCell().MustStoreUInt(0xAB, 8).EndCell()
-	cont, err := loadContinuationFromCodeCell(state, codeCell, codeCell.Trace())
+	caller := state.CurrentCode
+	err := callCodeCell(state, codeCell, codeCell.Trace())
 	if err != nil {
-		t.Fatalf("load continuation: %v", err)
+		t.Fatalf("call code cell: %v", err)
 	}
-	ord, ok := cont.(*vm.OrdinaryContinuation)
-	if !ok {
-		t.Fatalf("expected ordinary continuation, got %T", cont)
+	ord, ok := state.Reg.C[0].(*vm.OrdinaryContinuation)
+	if !ok || ord.Data.CP != 9 || ord.Data.NumArgs != vm.ControlDataAllArgs || ord.Code != caller {
+		t.Fatalf("unexpected return continuation %v", state.Reg.C[0])
 	}
-	if ord.Data.CP != 9 || ord.Code.MustLoadUInt(8) != 0xAB {
-		t.Fatalf("unexpected continuation contents")
+	if state.CP != 9 || state.CurrentCode.MustPreloadUInt(8) != 0xAB {
+		t.Fatal("unexpected code window")
 	}
 
 	if err = pushCurrentCode(state); err != nil {

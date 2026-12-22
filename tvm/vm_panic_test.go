@@ -52,7 +52,7 @@ func TestVMRecoversOpcodePanicsAsFatalError(t *testing.T) {
 	dispatch.addPrefix((&panicTestOP{}).GetPrefixes()[0], &dispatchEntry{get: getter})
 	dispatch.buildFastTable()
 
-	machine := NewTVM()
+	machine := &TVM{dispatches: new(opcodeDispatches)}
 	for i := range machine.dispatches {
 		machine.dispatches[i] = dispatch
 	}

@@ -36,6 +36,18 @@ func encodeCopyMore(copyCount, more int) uint64 {
 	return uint64(((copyCount & 0x0F) << 4) | (more & 0x0F))
 }
 
+func chargeClosureArgs(state *vm.State, data *vm.ControlData, count int) error {
+	if data != nil {
+		if data.NumArgs >= 0 && data.NumArgs < count {
+			return closureStackOverflow()
+		}
+		if data.Stack != nil {
+			count += data.Stack.Len()
+		}
+	}
+	return state.ConsumeStackGasLen(count)
+}
+
 func setContinuationArgsCommon(state *vm.State, copyCount, more int) error {
 	if state.Stack.Len() < copyCount+1 {
 		return vmerr.Error(vmerr.CodeStackUnderflow)
@@ -51,8 +63,8 @@ func setContinuationArgsCommon(state *vm.State, copyCount, more int) error {
 		data := cont.GetControlData()
 
 		if copyCount > 0 {
-			if data.NumArgs >= 0 && data.NumArgs < copyCount {
-				return closureStackOverflow()
+			if err = chargeClosureArgs(state, data, copyCount); err != nil {
+				return err
 			}
 
 			if data.Stack == nil {
@@ -66,9 +78,6 @@ func setContinuationArgsCommon(state *vm.State, copyCount, more int) error {
 				}
 			}
 
-			if err = state.ConsumeStackGas(data.Stack); err != nil {
-				return err
-			}
 			if data.NumArgs >= 0 {
 				data.NumArgs -= copyCount
 			}
@@ -103,11 +112,13 @@ func returnArgsCommon(state *vm.State, count int) error {
 	}
 	state.Stack = newStack
 
+	// RETURNARGS has already separated the return values on failure. Only
+	// clone c0 and its captured stack once the closure can afford the move.
+	if err = chargeClosureArgs(state, state.Reg.C[0].GetControlData(), copyCount); err != nil {
+		return err
+	}
 	cont := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
 	data := cont.GetControlData()
-	if data.NumArgs >= 0 && data.NumArgs < copyCount {
-		return closureStackOverflow()
-	}
 
 	if data.Stack == nil {
 		data.Stack = altStack
@@ -117,9 +128,6 @@ func returnArgsCommon(state *vm.State, count int) error {
 		}
 	}
 
-	if err = state.ConsumeStackGas(data.Stack); err != nil {
-		return err
-	}
 	if data.NumArgs >= 0 {
 		data.NumArgs -= copyCount
 	}
@@ -137,14 +145,11 @@ func blessArgsCommon(state *vm.State, copyCount, more int) error {
 		return err
 	}
 
-	stack := vm.NewStack()
-	if copyCount > 0 {
-		stack, err = state.Stack.SplitTop(copyCount, 0)
-		if err != nil {
-			return err
-		}
+	if err = state.ConsumeStackGasLen(copyCount); err != nil {
+		return err
 	}
-	if err = state.ConsumeStackGas(stack); err != nil {
+	stack, err := state.Stack.SplitTop(copyCount, 0)
+	if err != nil {
 		return err
 	}
 

@@ -1,6 +1,7 @@
 package tvm
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -9,12 +10,13 @@ import (
 	"sync"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
-	_ "github.com/xssnick/tonutils-go/tvm/op/cellslice"
+	"github.com/xssnick/tonutils-go/tvm/op/cellslice"
 	_ "github.com/xssnick/tonutils-go/tvm/op/dict"
 	_ "github.com/xssnick/tonutils-go/tvm/op/exec"
 	_ "github.com/xssnick/tonutils-go/tvm/op/funcs"
+	"github.com/xssnick/tonutils-go/tvm/op/helpers"
 	_ "github.com/xssnick/tonutils-go/tvm/op/math"
-	_ "github.com/xssnick/tonutils-go/tvm/op/stack"
+	opstack "github.com/xssnick/tonutils-go/tvm/op/stack"
 	_ "github.com/xssnick/tonutils-go/tvm/op/tuple"
 	"github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vm"
@@ -26,10 +28,8 @@ type trieNode struct {
 	op   *dispatchEntry
 }
 
-// dispatchEntry is what a matched prefix resolves to. Which of the two shapes
-// an opcode has is decided once, when the table is built, so the step loop
-// picks between them on a nil check instead of a type assertion per
-// instruction.
+// dispatchEntry holds the general decoder and the optional execution
+// shortcuts chosen once, when a prefix is registered.
 type dispatchEntry struct {
 	// arg is set for operand-carrying opcodes: a single shared instance that
 	// executes without allocating.
@@ -37,6 +37,16 @@ type dispatchEntry struct {
 	// get builds an instance per instruction, for opcodes that still keep
 	// their decoded operand inside themselves.
 	get vm.OPGetter
+
+	// A fixed-width helper that fits in the lookup word needs no second
+	// read of the instruction stream. Use the original action and retain
+	// the decoder for short input, custom gas, tracing and older versions.
+	simple                        func(*vm.State) error
+	ref                           func(*vm.State, *cell.Cell, *cell.Trace) error
+	fixed                         func(*vm.State, uint64) error
+	mask                          uint16
+	bits                          uint8
+	pushInt, pushCont, storeConst bool
 }
 
 const opcodeDispatchIndexBits = 16
@@ -44,7 +54,21 @@ const opcodeDispatchIndexBits = 16
 type opcodeDispatch struct {
 	root         *trieNode
 	maxPrefixLen uint
-	index        [1 << opcodeDispatchIndexBits]opcodeDispatchPrefix
+	index        *[1 << opcodeDispatchIndexBits]uint16
+	prefixes     []opcodeDispatchPrefix
+
+	once           sync.Once
+	version        int
+	registry       []opcodeRegistration
+	builtin        bool
+	stackExtension bool
+}
+
+type opcodeRegistration struct {
+	data           []byte
+	bits           uint
+	minVersion     int
+	entry, invalid *dispatchEntry
 }
 
 type opcodeDispatchPrefix struct {
@@ -56,13 +80,16 @@ type matchedDeserializer interface {
 	DeserializeMatched(code *cell.Slice) error
 }
 
+type opcodeDispatches [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch
+
 type TVM struct {
-	dispatches [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch
+	ed25519Key *vm.PreparedEd25519Key
+	dispatches *opcodeDispatches
 }
 
 var (
 	sharedOpcodeDispatchesOnce sync.Once
-	sharedOpcodeDispatches     [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch
+	sharedOpcodeDispatches     *opcodeDispatches
 	frozenOpcodeRegistry       []vm.OPGetter
 	frozenArgRegistry          []vm.ArgOP
 )
@@ -82,19 +109,81 @@ func NewTVM() *TVM {
 	)
 }
 
-func getSharedOpcodeDispatches() [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch {
+// WithEd25519PublicKey returns a copy optimized for repeated checks of
+// the supplied public key. Other keys use normal verification. Preparing
+// a table uses about 160 KiB per key plus a shared generator table.
+// Neither messages nor signature verification results are retained.
+func (tvm *TVM) WithEd25519PublicKey(key []byte) (*TVM, error) {
+	prepared, err := vm.PrepareEd25519Key(key)
+	if err != nil {
+		return nil, err
+	}
+	machine := *tvm
+	machine.ed25519Key = prepared
+	return &machine, nil
+}
+
+func getSharedOpcodeDispatches() *opcodeDispatches {
 	sharedOpcodeDispatchesOnce.Do(buildSharedOpcodeDispatches)
 	return sharedOpcodeDispatches
 }
 
 func buildSharedOpcodeDispatches() {
 	sharedOpcodeDispatches = buildOpcodeDispatches(frozenOpcodeRegistry, frozenArgRegistry)
+	for _, d := range sharedOpcodeDispatches {
+		d.builtin = true
+	}
 }
 
-func buildOpcodeDispatches(registry []vm.OPGetter, argRegistry []vm.ArgOP) [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch {
-	var dispatches [vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch
-	for ver := 0; ver <= vm.MaxSupportedGlobalVersion; ver++ {
-		dispatches[ver] = newOpcodeDispatch()
+func buildOpcodeDispatches(registry []vm.OPGetter, argRegistry []vm.ArgOP) *opcodeDispatches {
+	dispatches := new(opcodeDispatches)
+	registrations := make([]opcodeRegistration, 0, 2*(len(registry)+len(argRegistry)))
+	var changes [vm.MaxSupportedGlobalVersion + 1]bool
+	changes[0] = true
+	// Capture prefixes now, including extensions registered by callers. Older
+	// dispatch tables must never call back into a mutable registry on first use.
+	register := func(op interface{ GetPrefixes() []*cell.Slice }, minVersion int, entry *dispatchEntry, invalid func() *dispatchEntry) {
+		if minVersion > 0 && minVersion <= vm.MaxSupportedGlobalVersion {
+			changes[minVersion] = true
+		}
+		var invalidEntry *dispatchEntry
+		add := func(data []byte, bits uint) {
+			r := opcodeRegistration{data: data, bits: bits, minVersion: minVersion, entry: entry}
+			// Quiet compounds were decoded and charged before rejection even
+			// in versions predating their implementation.
+			if minVersion > 0 && opcodeIsHistoricalQuietCompoundPrefix(data, bits) {
+				if invalidEntry == nil {
+					invalidEntry = invalid()
+				}
+				r.invalid = invalidEntry
+			}
+			registrations = append(registrations, r)
+		}
+
+		// The standard helpers already carry left-aligned bits. Building and
+		// hashing a temporary cell for each prefix serves no purpose here.
+		switch x := op.(type) {
+		case *helpers.SimpleOP:
+			if x.BaseGasPrice == 0 && x.BitPrefix.Bits <= opcodeDispatchIndexBits {
+				entry.simple = x.Action
+				entry.bits = uint8(x.BitPrefix.Bits)
+			}
+			add(bytes.Clone(x.BitPrefix.Data), x.BitPrefix.Bits)
+		case *helpers.ArgOP:
+			if x.Decode == nil && x.Bits == nil && x.BaseGasPrice == 0 && len(x.Prefixes) > 0 && x.ArgBits <= opcodeDispatchIndexBits && x.Prefixes[0].Bits <= opcodeDispatchIndexBits-x.ArgBits {
+				entry.fixed = x.Action
+				entry.bits = uint8(x.Prefixes[0].Bits + x.ArgBits)
+				entry.mask = uint16(1<<x.ArgBits - 1)
+			}
+			for _, p := range x.Prefixes {
+				add(bytes.Clone(p.Data), p.Bits)
+			}
+		default:
+			for _, s := range op.GetPrefixes() {
+				bits := s.BitsLeft()
+				add(s.MustPreloadSlice(bits), bits)
+			}
+		}
 	}
 
 	for _, opGetter := range registry {
@@ -105,17 +194,29 @@ func buildOpcodeDispatches(registry []vm.OPGetter, argRegistry []vm.ArgOP) [vm.M
 		// and a step allocates nothing. Everything else still gets a fresh
 		// instance per instruction.
 		entry := &dispatchEntry{get: opGetter}
+		switch x := op.(type) {
+		case interface {
+			SingleRefAction() func(*vm.State, *cell.Cell, *cell.Trace) error
+		}:
+			entry.ref = x.SingleRefAction()
+		case *cellslice.OpSTSLICECONST:
+			entry.storeConst = true
+		case *opstack.OpPUSHINT:
+			entry.pushInt = true
+		case *opstack.OpPUSHCONT:
+			entry.pushCont = true
+		}
 		invalid := func() *dispatchEntry {
 			return &dispatchEntry{get: historicalInvalidOpcodeGetter(op)}
 		}
 		if arg, ok := op.(vm.ArgOP); ok {
-			entry = &dispatchEntry{arg: arg}
+			*entry = dispatchEntry{arg: arg}
 			invalid = func() *dispatchEntry {
 				return &dispatchEntry{arg: historicalInvalidArgOP{ArgOP: arg}}
 			}
 		}
 
-		registerOpcodePrefixes(&dispatches, op.GetPrefixes(), opcodeMinVersion(op), entry, invalid)
+		register(op, opcodeMinVersion(op), entry, invalid)
 	}
 
 	for _, argOp := range argRegistry {
@@ -124,46 +225,45 @@ func buildOpcodeDispatches(registry []vm.OPGetter, argRegistry []vm.ArgOP) [vm.M
 		if versioned, ok := argOp.(vm.VersionedOp); ok {
 			minVersion = versioned.MinGlobalVersion()
 		}
-		registerOpcodePrefixes(&dispatches, argOp.GetPrefixes(), minVersion, entry, func() *dispatchEntry {
+		register(argOp, minVersion, entry, func() *dispatchEntry {
 			return &dispatchEntry{arg: historicalInvalidArgOP{ArgOP: argOp}}
 		})
 	}
 
-	for ver := 0; ver <= vm.MaxSupportedGlobalVersion; ver++ {
-		dispatches[ver].buildFastTable()
+	// Consecutive versions between two introductions have identical tables.
+	// Materialize the current one and defer historical tables until requested.
+	var current *opcodeDispatch
+	for v, changed := range changes {
+		if changed {
+			current = newOpcodeDispatch()
+			current.registry = registrations
+			current.version = v
+		}
+		dispatches[v] = current
 	}
+	current.once.Do(current.build)
 	return dispatches
 }
 
-// registerOpcodePrefixes installs an opcode for every global version it exists
-// in. Below its minimum version a handful of quiet compound prefixes are not
-// simply absent: they were dispatched and charged for, then rejected, so they
-// keep an entry that fails the same way rather than falling through to the
-// generic unknown-opcode path.
-func registerOpcodePrefixes(
-	dispatches *[vm.MaxSupportedGlobalVersion + 1]*opcodeDispatch,
-	prefixes []*cell.Slice,
-	minVersion int,
-	entry *dispatchEntry,
-	invalid func() *dispatchEntry,
-) {
-	if minVersion < 0 {
-		minVersion = 0
+func (d *opcodeDispatch) build() {
+	if d.registry == nil {
+		return
 	}
-	var invalidEntry *dispatchEntry
-	for _, s := range prefixes {
-		if minVersion > 0 && opcodeIsHistoricalQuietCompoundPrefix(s) {
-			if invalidEntry == nil {
-				invalidEntry = invalid()
-			}
-			for ver := 0; ver < minVersion && ver <= vm.MaxSupportedGlobalVersion; ver++ {
-				dispatches[ver].addPrefix(s, invalidEntry)
+	// Nodes are retained through the root. Estimate their number from
+	// the prefix count and allocate uncommon extensions individually.
+	nodes := make([]trieNode, 3*len(d.registry))
+	for _, r := range d.registry {
+		op := r.entry
+		if d.version < r.minVersion {
+			op = r.invalid
+			if op == nil {
+				continue
 			}
 		}
-		for ver := minVersion; ver <= vm.MaxSupportedGlobalVersion; ver++ {
-			dispatches[ver].addPrefix(s, entry)
-		}
+		nodes = d.addBits(r.data, r.bits, op, nodes)
 	}
+	d.registry = nil
+	d.buildFastTable()
 }
 
 // historicalInvalidArgOP decodes and charges exactly as the real opcode does,
@@ -240,16 +340,12 @@ func opcodeMinVersion(op vm.OP) int {
 	return 0
 }
 
-func opcodeIsHistoricalQuietCompoundPrefix(prefix *cell.Slice) bool {
-	if prefix == nil || prefix.BitsLeft() != 24 {
+func opcodeIsHistoricalQuietCompoundPrefix(data []byte, bits uint) bool {
+	if bits != 24 {
 		return false
 	}
 
-	value, err := prefix.PreloadUInt(24)
-	if err != nil {
-		return false
-	}
-
+	value := uint32(data[0])<<16 | uint32(data[1])<<8 | uint32(data[2])
 	args := uint8(value & 0x0f)
 	if args&3 == 3 || (args>>2)&3 != 0 {
 		return false
@@ -358,10 +454,8 @@ func newOpcodeDispatch() *opcodeDispatch {
 	return &opcodeDispatch{root: &trieNode{}}
 }
 
-func (dispatch *opcodeDispatch) addPrefix(prefix *cell.Slice, op *dispatchEntry) {
+func (dispatch *opcodeDispatch) addBits(raw []byte, bits uint, op *dispatchEntry, nodes []trieNode) []trieNode {
 	n := dispatch.root
-	bits := prefix.BitsLeft()
-	raw := prefix.MustPreloadSlice(bits)
 
 	if bits > dispatch.maxPrefixLen {
 		dispatch.maxPrefixLen = bits
@@ -370,34 +464,62 @@ func (dispatch *opcodeDispatch) addPrefix(prefix *cell.Slice, op *dispatchEntry)
 	for i := uint(0); i < bits; i++ {
 		b := bitAt(raw, i)
 		if n.next[b] == nil {
-			n.next[b] = &trieNode{}
+			if len(nodes) > 0 {
+				n.next[b] = &nodes[0]
+				nodes = nodes[1:]
+			} else {
+				n.next[b] = &trieNode{}
+			}
 		}
 		n = n.next[b]
 	}
 
+	// Extensions can register before tvm.init and enter the shared table.
+	// cp0 has byte entries for 00..0f, 10/11, 20/21 and 30/31. XCHG and
+	// XCHG0 also share prefix 0, which all sixteen byte entries override.
+	if bits >= 4 && raw[0] < 0x40 {
+		switch {
+		case bits == 4 && raw[0] < 0x10:
+		case bits == 4, bits == 8 && (raw[0] < 0x10 || raw[0]&15 < 2):
+			if n.op != nil {
+				dispatch.stackExtension = true
+			}
+		default:
+			dispatch.stackExtension = true
+		}
+	}
+
 	n.op = op
+	return nodes
 }
 
-func (dispatch *opcodeDispatch) buildFastTable() {
-	for raw := range dispatch.index {
-		n := dispatch.root
-		var matched *dispatchEntry
+// Walk each trie edge once. All extensions of a terminal prefix share
+// one descriptor. Even a full tree can have at most 2^16 disjoint ranges,
+// so every zero-based descriptor index fits in uint16.
+func (d *opcodeDispatch) buildFastTable() {
+	d.index = new([1 << opcodeDispatchIndexBits]uint16)
+	d.prefixes = make([]opcodeDispatchPrefix, 0, 1536)
+	d.fillIndex(d.root, nil, d.index[:])
+}
 
-		for bit := uint(0); bit < opcodeDispatchIndexBits; bit++ {
-			b := uint8((uint(raw) >> (opcodeDispatchIndexBits - 1 - bit)) & 1)
-			n = n.next[b]
-			if n == nil {
-				break
-			}
-			if n.op != nil {
-				matched = n.op
-			}
+func (d *opcodeDispatch) fillIndex(n *trieNode, matched *dispatchEntry, dst []uint16) {
+	if n != nil && n != d.root && n.op != nil {
+		matched = n.op
+	}
+	if n != nil && (n.next[0] != nil || n.next[1] != nil) {
+		if len(dst) > 1 {
+			mid := len(dst) / 2
+			d.fillIndex(n.next[0], matched, dst[:mid])
+			d.fillIndex(n.next[1], matched, dst[mid:])
+			return
 		}
-
-		dispatch.index[raw] = opcodeDispatchPrefix{
-			node:    n,
-			matched: matched,
-		}
+	} else {
+		n = nil
+	}
+	idx := uint16(len(d.prefixes))
+	d.prefixes = append(d.prefixes, opcodeDispatchPrefix{node: n, matched: matched})
+	for i := range dst {
+		dst[i] = idx
 	}
 }
 
@@ -431,39 +553,26 @@ func matchOpcode(dispatch *opcodeDispatch, code *cell.Slice) *dispatchEntry {
 
 func matchOpcodeFast(dispatch *opcodeDispatch, code *cell.Slice, available uint) *dispatchEntry {
 	maxPrefixLen := dispatch.maxPrefixLen
-	indexBits := uint(opcodeDispatchIndexBits)
-	preloadBits := indexBits
-	if available < preloadBits {
-		preloadBits = available
+	const indexBits = uint(opcodeDispatchIndexBits)
+	idx := code.PreloadUInt16Padded()
+	if available < indexBits {
+		idx &= uint16(0xffff) << (indexBits - available)
 	}
+
+	entry := dispatch.prefixes[dispatch.index[idx]]
+	if entry.node == nil {
+		return entry.matched
+	}
+	return matchOpcodeTail(entry, code, available, maxPrefixLen)
+}
+
+func matchOpcodeTail(entry opcodeDispatchPrefix, code *cell.Slice, available, maxPrefixLen uint) *dispatchEntry {
+	const indexBits = uint(opcodeDispatchIndexBits)
+	n, matched := entry.node, entry.matched
+	preloadBits := min(maxPrefixLen, available)
 	raw, err := code.PreloadUInt(preloadBits)
 	if err != nil {
 		return nil
-	}
-
-	var idx uint64
-	if preloadBits >= indexBits {
-		idx = raw & ((1 << opcodeDispatchIndexBits) - 1)
-	} else {
-		idx = raw << (indexBits - preloadBits)
-	}
-
-	entry := dispatch.index[idx]
-	n := entry.node
-	matched := entry.matched
-	if n == nil {
-		return matched
-	}
-
-	if available > preloadBits && maxPrefixLen > preloadBits {
-		preloadBits = maxPrefixLen
-		if available < preloadBits {
-			preloadBits = available
-		}
-		raw, err = code.PreloadUInt(preloadBits)
-		if err != nil {
-			return nil
-		}
 	}
 
 	for i := indexBits; i < maxPrefixLen; i++ {
@@ -635,6 +744,7 @@ func (tvm *TVM) executeState(state *vm.State, code, data *cell.Cell, options exe
 	state.OnCellLoad = options.onCellLoad
 	state.TraceHook = options.traceHook
 	state.SignatureCheckAlwaysSucceed = options.signatureCheckAlwaysSucceed
+	state.Ed25519Key = tvm.ed25519Key
 	state.SetChildRunner(tvm.runState)
 	state.SetMaxDataDepth(options.maxVMDataDepth)
 	if options.libraryLoadLimit != nil {
@@ -642,9 +752,10 @@ func (tvm *TVM) executeState(state *vm.State, code, data *cell.Cell, options exe
 	}
 	state.InitForExecution()
 	defer state.Cells.FinishExecution()
+	var exitCode int64
 	currentCode, err := tvm.convertExecutionCodeCell(state, code, !options.codeConversionWithoutLibraries)
 	if err != nil {
-		exitCode := vmerrCode(err)
+		exitCode = vmerrCode(err)
 		if _, ok := vmerr.AsVirtualization(err); ok {
 			// Since v9 a virtualized pruned code root aborts in the C++
 			// constructor, before run() starts. Keep the public Execute contract
@@ -652,43 +763,12 @@ func (tvm *TVM) executeState(state *vm.State, code, data *cell.Cell, options exe
 			// abort exactly like the reference boundary does.
 			exitCode = ^exitCode
 		}
-		res := executionResultFromState(exitCode, state, code, initialData, initialActions)
-		if proofErr := attachExecutionProof(res, state, options.proof); proofErr != nil {
-			return res, proofErr
-		}
-		return res, err
+	} else {
+		state.CurrentCode = currentCode
+		state.Reg.C[3] = vm.NewCodeContinuation(currentCode, state.CP)
+		exitCode, err = tvm.runState(state)
 	}
-	state.CurrentCode = currentCode
-	state.Reg.C[3] = &vm.OrdinaryContinuation{
-		Data: vm.ControlData{
-			CP:      state.CP,
-			NumArgs: vm.ControlDataAllArgs,
-		},
-		Code: currentCode.Copy(),
-	}
-
-	exitCode, err := tvm.runState(state)
-
-	dataRes := initialData
-	actionsRes := initialActions
-	if state.Committed.Committed {
-		dataRes = state.Committed.Data
-		actionsRes = state.Committed.Actions
-	}
-
-	res := &ExecutionResult{
-		ExitCode:       exitCode,
-		GasUsed:        state.Gas.Used(),
-		Steps:          state.Steps,
-		Gas:            state.Gas,
-		Stack:          state.Stack,
-		Code:           code,
-		Data:           dataRes,
-		Actions:        actionsRes,
-		Committed:      state.Committed.Committed,
-		MissingLibrary: state.MissingLibrary(),
-		loadedCells:    state.Cells.LoadedCells(),
-	}
+	res := executionResultFromState(exitCode, state, code, initialData, initialActions)
 	if proofErr := attachExecutionProof(res, state, options.proof); proofErr != nil {
 		return res, proofErr
 	}
@@ -822,8 +902,14 @@ func (tvm *TVM) runState(state *vm.State) (exitCode int64, err error) {
 func (tvm *TVM) execute(state *vm.State) error {
 	dispatch := tvm.dispatchForVersion(state.GlobalVersion)
 	uncheckedGas := state.GlobalVersion < 4
+	fast := dispatch.builtin && !dispatch.stackExtension && !uncheckedGas && dispatch.maxPrefixLen <= 64
 	for {
-		err := tvm.stepAnyWithDispatch(dispatch, state)
+		var err error
+		if fast && !state.TraceEnabled() {
+			err = tvm.executeCode(dispatch, state)
+		} else {
+			err = tvm.stepAnyWithDispatch(dispatch, state)
+		}
 		if uncheckedGas && (err == nil || vm.IsHandledException(err)) {
 			// Pre-v4 consumption is unchecked, so the gas check runs after
 			// every step that returned normally — including the terminating
@@ -883,7 +969,9 @@ func (tvm *TVM) handleStepError(state *vm.State, err error) (bool, error) {
 }
 
 func (tvm *TVM) dispatchForVersion(version int) *opcodeDispatch {
-	return tvm.dispatches[version]
+	d := tvm.dispatches[version]
+	d.once.Do(d.build)
+	return d
 }
 
 func (tvm *TVM) stepAnyWithDispatch(dispatch *opcodeDispatch, state *vm.State) error {
@@ -967,7 +1055,7 @@ func (tvm *TVM) step(state *vm.State) (err error) {
 	return tvm.stepWithDispatch(tvm.dispatchForVersion(state.GlobalVersion), state)
 }
 
-func (tvm *TVM) stepWithDispatch(dispatch *opcodeDispatch, state *vm.State) (err error) {
+func (tvm *TVM) stepWithDispatch(dispatch *opcodeDispatch, state *vm.State) error {
 	entry := matchOpcode(dispatch, state.CurrentCode)
 	if state.GlobalVersion == 0 && (state.Historical.NoPRNG || state.Historical.NoBLKDROP2) {
 		// These opcodes were absent from early tables. Reject before decoding
@@ -986,12 +1074,127 @@ func (tvm *TVM) stepWithDispatch(dispatch *opcodeDispatch, state *vm.State) (err
 		}
 	}
 	if entry == nil {
-		if err = state.ConsumeGas(vm.InstructionBaseGasPrice); err != nil {
+		if err := state.ConsumeGas(vm.InstructionBaseGasPrice); err != nil {
 			return err
 		}
 		return vmerr.Error(vmerr.CodeInvalidOpcode, fmt.Sprintf("opcode not found: %s", state.CurrentCode.String()))
 	}
 
+	return executeRegisteredOpcode(state, entry)
+}
+
+// executeCode runs ordinary v4+ code up to an implicit instruction or an
+// exception. The slow decoder remains authoritative for short operands,
+// tracing, custom registrations, and single-step execution.
+func (tvm *TVM) executeCode(dispatch *opcodeDispatch, state *vm.State) error {
+	for !state.TraceEnabled() {
+		code := state.CurrentCode
+		available := code.BitsLeft()
+		if available == 0 {
+			return tvm.stepAnyWithDispatch(dispatch, state)
+		}
+		state.Steps++
+		idx := code.PreloadUInt16Padded()
+		if idx < 0x4000 && available >= 8 {
+			if opcode := int(idx >> 8); opcode != 0 && opcode != 0x10 && opcode != 0x11 {
+				if err := executeShortStack(state, opcode); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		prefix := dispatch.prefixes[dispatch.index[idx]]
+		entry := prefix.matched
+		if prefix.node != nil {
+			entry = matchOpcodeTail(prefix, code, available, dispatch.maxPrefixLen)
+		}
+		if entry == nil {
+			return tvm.stepWithDispatch(dispatch, state)
+		}
+		bits := entry.bits
+		if bits == 0 || available < uint(bits) {
+			if err := executeVariable(state, entry, idx); err != nil {
+				return err
+			}
+			continue
+		}
+		// The whole fixed-width operand is already in the dispatch word.
+		_ = code.SkipFirst(uint(bits), 0)
+		if err := state.Gas.Consume(vm.InstructionBaseGasPrice + int64(bits)); err != nil {
+			return err
+		}
+		if err := state.Cells.PendingError(); err != nil {
+			return err
+		}
+		var err error
+		if entry.simple != nil {
+			err = entry.simple(state)
+		} else {
+			args := idx >> (opcodeDispatchIndexBits - bits) & entry.mask
+			err = entry.fixed(state, uint64(args))
+		}
+		if err != nil {
+			return opcodeActionError(state, err)
+		}
+		if err = state.CheckGas(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func executeVariable(state *vm.State, entry *dispatchEntry, word uint16) error {
+	code := state.CurrentCode
+	if entry.ref != nil && code.BitsLeft() >= 16 && code.RefsNum() != 0 {
+		// Decode before charging. A conditional branch pays for the
+		// referenced cell only if its action actually loads that cell.
+		ref, trace, peekErr := code.PeekRefCellAtWithTrace(0)
+		if peekErr == nil && ref != nil {
+			_ = code.SkipFirst(16, 1)
+			if err := state.Gas.Consume(vm.InstructionBaseGasPrice + 16); err != nil {
+				return err
+			}
+			if err := state.Cells.PendingError(); err != nil {
+				return err
+			}
+			if err := entry.ref(state, ref, trace); err != nil {
+				return opcodeActionError(state, err)
+			}
+			return state.CheckGas()
+		}
+	}
+	if entry.storeConst {
+		// A slice literal is used only while this instruction runs. Keep
+		// both its descriptor and its view on the Go stack.
+		var op cellslice.OpSTSLICECONST
+		cursor := *code
+		if op.Deserialize(&cursor) == nil {
+			*code = cursor
+			if err := state.Gas.Consume(vm.InstructionBaseGasPrice + op.InstructionBits()); err != nil {
+				return err
+			}
+			if err := state.Cells.PendingError(); err != nil {
+				return err
+			}
+			if err := op.Interpret(state); err != nil {
+				return opcodeActionError(state, err)
+			}
+			return state.CheckGas()
+		}
+	}
+	if entry.pushInt {
+		if handled, err := pushImmediate(state, word); handled {
+			return err
+		}
+	} else if entry.pushCont {
+		if handled, err := pushContinuation(state, word); handled {
+			return err
+		}
+	}
+	return executeRegisteredOpcode(state, entry)
+}
+
+func executeRegisteredOpcode(state *vm.State, entry *dispatchEntry) (err error) {
 	if entry.arg != nil {
 		return executeArgOpcode(state, entry.arg)
 	}
@@ -1074,24 +1277,27 @@ func interpretOpcode(state *vm.State, run func() error, trace func() string) err
 	}
 
 	if err := run(); err != nil {
-		// Cell load/create gas is charged by a trace callback. If it exhausted
-		// gas while the opcode later found a semantic error, the synchronous
-		// out-of-gas abort from the reference VM takes precedence.
-		if gasErr := state.Cells.PendingError(); gasErr != nil {
+		return opcodeActionError(state, err)
+	}
+	return state.CheckGas()
+}
+
+func opcodeActionError(state *vm.State, err error) error {
+	// Cell load/create gas is charged by a trace callback. If it exhausted
+	// gas while the opcode later found a semantic error, the synchronous
+	// out-of-gas abort from the reference VM takes precedence.
+	if gasErr := state.Cells.PendingError(); gasErr != nil {
+		return gasErr
+	}
+	if errors.Is(err, vm.ErrStopOnAccept) {
+		// ACCEPT can exhaust gas when clearing credit and clamping the
+		// limit to max. Its early-stop signal still needs the post-step
+		// gas check before the transaction precheck returns.
+		if gasErr := state.Gas.Check(); gasErr != nil {
 			return gasErr
 		}
-		if errors.Is(err, vm.ErrStopOnAccept) {
-			// ACCEPT can exhaust gas when clearing credit and clamping the
-			// limit to max. Its early-stop signal still needs the post-step
-			// gas check before the transaction precheck returns.
-			if gasErr := state.Gas.Check(); gasErr != nil {
-				return gasErr
-			}
-		}
-		return normalizeCellError(err)
 	}
-
-	return state.CheckGas()
+	return normalizeCellError(err)
 }
 
 func consumeInstructionGas(state *vm.State, op vm.OP) error {
