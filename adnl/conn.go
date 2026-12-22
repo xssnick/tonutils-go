@@ -41,12 +41,16 @@ func newWriter(peer *peerConn, close func()) *clientConn {
 }
 
 var ErrPeerConnClosed = errors.New("peer connection was closed")
+var ErrNetworkDisabled = errors.New("adnl: network disabled")
 
 func (c *clientConn) Write(b []byte, _ time.Time) (int, error) {
 	return c.writePacket(syncPacket{buf: b})
 }
 
 func (c *clientConn) writePacket(p syncPacket) (int, error) {
+	if !c.peer.server.NetworkEnabled() {
+		return 0, ErrNetworkDisabled
+	}
 	select {
 	case <-c.closer:
 		return 0, ErrPeerConnClosed
@@ -71,6 +75,9 @@ func (c *clientConn) writePacket(p syncPacket) (int, error) {
 func (c *clientConn) writePackets(ctx context.Context, packets []syncPacket) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !c.peer.server.NetworkEnabled() {
+		return ErrNetworkDisabled
 	}
 	select {
 	case <-c.closer:
@@ -168,6 +175,7 @@ func (p *syncPacket) release() {
 }
 
 type SyncConn struct {
+	disabled   atomic.Bool
 	conn       net.PacketConn
 	batch      packetBatchConn
 	chWrite    chan syncPacket
@@ -330,6 +338,12 @@ func (s *SyncConn) writer() {
 // releases the unconsumed tail with the rest of the queue.
 func (s *SyncConn) writeQueued(slots []syncPacket) bool {
 	for written := 0; written < len(slots); {
+		if s.disabled.Load() {
+			for i := written; i < len(slots); i++ {
+				slots[i].release()
+			}
+			return true
+		}
 		var sent int
 		var err error
 		if s.batch != nil {

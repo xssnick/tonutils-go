@@ -39,6 +39,18 @@ type Gateway interface {
 	SetConnectionHandler(handler func(client adnl.Peer) error)
 }
 
+type networkGateway interface {
+	NetworkEnabled() bool
+	WaitNetworkEnabled(context.Context) error
+}
+
+// A paused transport keeps its routing table. Skip local lookup dispatch and
+// maintenance as well, so isolation does not count as a failed peer probe.
+func (c *Client) networkEnabled() bool {
+	g, ok := c.gateway.(networkGateway)
+	return !ok || g.NetworkEnabled()
+}
+
 type Client struct {
 	buckets [256]*Bucket
 
@@ -408,6 +420,9 @@ func (c *Client) Store(
 	ttl time.Duration,
 	ownerKey ed25519.PrivateKey,
 ) (storedCount int, idKey []byte, err error) {
+	if !c.networkEnabled() {
+		return 0, nil, adnl.ErrNetworkDisabled
+	}
 	val, keyId, err := buildStoreValue(id, name, index, value, rule, ttl, ownerKey)
 	if err != nil {
 		return 0, nil, err
@@ -927,6 +942,9 @@ func signTL(obj tl.Serializable, key ed25519.PrivateKey) ([]byte, error) {
 func (c *Client) FindValue(ctx context.Context, key *Key, continuation ...*Continuation) (*Value, *Continuation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
+	}
+	if !c.networkEnabled() {
+		return nil, nil, adnl.ErrNetworkDisabled
 	}
 
 	id, err := tl.Hash(key)

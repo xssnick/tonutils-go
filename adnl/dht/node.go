@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xssnick/tonutils-go/adnl"
 	"github.com/xssnick/tonutils-go/adnl/overlay"
 	"github.com/xssnick/tonutils-go/tl"
 )
@@ -502,6 +503,9 @@ func (n *dhtNode) query(ctx context.Context, req, res tl.Serializable) (dhtNodeS
 		return dhtNodeSnapshot{}, err
 	}
 	target := n.snapshot()
+	if !n.client.networkEnabled() {
+		return target, adnl.ErrNetworkDisabled
+	}
 
 	atomic.AddInt32(&n.inFlyQueries, 1)
 
@@ -522,7 +526,7 @@ func (n *dhtNode) query(ctx context.Context, req, res tl.Serializable) (dhtNodeS
 	err = peer.Query(ctx, req, res)
 	if err != nil {
 		// Hedge / search cancel must not mark the peer bad — we aborted the query ourselves.
-		if !errors.Is(err, context.Canceled) && time.Now().After(reportLimit) {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, adnl.ErrNetworkDisabled) && n.client.networkEnabled() && time.Now().After(reportLimit) {
 			// to not report good nodes, because of our short deadline
 			n.updateStatus(false)
 		}

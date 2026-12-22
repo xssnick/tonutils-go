@@ -2,7 +2,6 @@ package quic
 
 import (
 	"context"
-	"crypto/ed25519"
 	"fmt"
 	"net"
 
@@ -18,7 +17,7 @@ type clientTransport struct {
 	maxObject int64
 }
 
-func newClientTransport(limits Limits) (*clientTransport, error) {
+func (g *Gateway) newClientTransport() (*clientTransport, error) {
 	pc, err := net.ListenPacket("udp", ":0")
 	if err != nil {
 		return nil, fmt.Errorf("quic: open client UDP socket: %w", err)
@@ -26,13 +25,13 @@ func newClientTransport(limits Limits) (*clientTransport, error) {
 
 	return &clientTransport{
 		pc:        pc,
-		tr:        &quicgo.Transport{Conn: pc},
-		quicConf:  defaultQUICConfig(limits),
-		maxObject: limits.MaxObjectSize,
+		tr:        &quicgo.Transport{Conn: g.filterPacketConn(pc)},
+		quicConf:  defaultQUICConfig(g.limits),
+		maxObject: g.limits.MaxObjectSize,
 	}, nil
 }
 
-func (t *clientTransport) dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer ed25519.PublicKey) (*Client, error) {
+func (t *clientTransport) dialIdentity(ctx context.Context, addr string, local Identity, expectedPeer adnlID) (*Client, error) {
 	return dialOn(ctx, t.tr, t.quicConf, addr, local, expectedPeer, t.maxObject)
 }
 

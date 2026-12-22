@@ -308,6 +308,9 @@ func (s *Server) FindAddresses(ctx context.Context, key []byte) (*address.List, 
 }
 
 func (s *Server) FindValue(ctx context.Context, key *Key, continuation ...*Continuation) (*Value, *Continuation, error) {
+	if !s.networkEnabled() {
+		return nil, nil, adnl.ErrNetworkDisabled
+	}
 	id, err := tl.Hash(key)
 	if err != nil {
 		return nil, nil, err
@@ -342,6 +345,9 @@ func (s *Server) Store(
 	ttl time.Duration,
 	ownerKey ed25519.PrivateKey,
 ) (storedCount int, idKey []byte, err error) {
+	if !s.networkEnabled() {
+		return 0, nil, adnl.ErrNetworkDisabled
+	}
 	val, idKey, err := buildStoreValue(id, name, index, value, rule, ttl, ownerKey)
 	if err != nil {
 		return 0, nil, err
@@ -452,6 +458,9 @@ func (s *Server) queryNode(ctx context.Context, node *dhtNode, req tl.Serializab
 }
 
 func (s *Server) handleQuery(peer adnl.Peer, msg *adnl.MessageQuery) (err error) {
+	if !s.networkEnabled() {
+		return adnl.ErrNetworkDisabled
+	}
 	sender, payload := unwrapPrefixedPayload(msg.Data)
 	method := queryMethod(payload)
 	defer func() {
@@ -871,6 +880,10 @@ func (s *Server) distance(keyID []byte, max int) int {
 func (s *Server) maintenanceLoop() {
 	defer close(s.done)
 
+	gateway, monitored := s.gateway.(networkGateway)
+	if monitored && gateway.WaitNetworkEnabled(s.globalCtx) != nil {
+		return
+	}
 	s.startupFillBuckets()
 
 	now := time.Now()
@@ -889,6 +902,9 @@ func (s *Server) maintenanceLoop() {
 		case <-s.globalCtx.Done():
 			return
 		case <-timer.C:
+		}
+		if monitored && gateway.WaitNetworkEnabled(s.globalCtx) != nil {
+			return
 		}
 
 		now = time.Now()
@@ -969,6 +985,10 @@ func (s *Server) refreshNodes() {
 				if err == nil && updated != nil {
 					node.markPingSuccess()
 					_, _ = s.addNodeWithStatus(updated, true)
+					continue
+				}
+				if errors.Is(err, adnl.ErrNetworkDisabled) || !s.networkEnabled() {
+					// A local pause says nothing about the node.
 					continue
 				}
 				node.markPingFailure()

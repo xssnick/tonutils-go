@@ -85,12 +85,18 @@ func (s *SingleNetManager) initWithRootPackets(gate *Gateway, addr string, roots
 		return err
 	}
 	s.conn = conn
+	if queue, ok := conn.(*SyncConn); ok && gate != nil {
+		queue.disabled.Store(!gate.NetworkEnabled())
+	}
 	queues := gatewayPacketQueues{packets: s.udpBuf, roots: roots}
 	if roots != nil {
 		queues.identity = gate.id
 	}
 
 	go readUDPPackets(s.globalCtx, conn, newPacketBatchConn(conn), &s.bufPool, func(packets []*UDPPacket) int {
+		if gate != nil && !gate.NetworkEnabled() {
+			return 0
+		}
 		dest := queues.destination(packets[0])
 		return (udpRoute{queue: dest, group: roots != nil && dest != roots}).publish(packets)
 	})

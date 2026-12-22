@@ -1344,6 +1344,11 @@ func (a *ADNL) sendPacket(p syncPacket) error {
 }
 
 func (a *ADNL) packetWriteError(err error) error {
+	if errors.Is(err, ErrNetworkDisabled) {
+		// A local policy change is not a peer failure. The same identity
+		// may still have a working QUIC path while UDP is paused.
+		return err
+	}
 	a.stats.noteOutboundError(time.Now())
 	// A missing UDP endpoint can later be learned for a QUIC-only identity.
 	// Similarly, a write timeout can be transient during network overload.
