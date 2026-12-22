@@ -5,8 +5,10 @@ import "sync/atomic"
 // proofBuildTable is the memo the proof builders keep, as an open-addressed
 // table instead of a Go map. The key is a cell hash plus a merkle depth: 40
 // bytes that the runtime map hashes in full on every probe, for a table whose
-// entries are visited two or three times each. Here a probe compares four bytes
-// of fingerprint first and touches the full hash only on a candidate hit.
+// entries are visited two or three times each. Here the keyed fingerprint of
+// the hash, mixed with the depth, only picks the slot a probe starts from: a
+// slot holds an entry index, and every entry the probe passes is compared by
+// its depth and its full hash.
 //
 // Entries live in one of two places. A table on its own appends them to its
 // private array, presized from the caller's hint. The tables of one parallel
@@ -74,7 +76,7 @@ func (t *proofBuildTable) init(hint int) {
 }
 
 func proofBuildFingerprint(hash Hash, merkleDepth int) uint32 {
-	return usageCellFingerprint(hash) ^ uint32(merkleDepth)*0x9e3779b1
+	return TableFingerprint(hash) ^ uint32(merkleDepth)*0x9e3779b1
 }
 
 // entryAt resolves a slot value to its entry.
@@ -155,14 +157,4 @@ func (t *proofBuildTable) grow() {
 			t.place(slot)
 		}
 	}
-}
-
-// usageCellFingerprint takes the four leading bytes of a hash as an open-address
-// table fingerprint. The storage stat and the proof build table both key by cell
-// hash, and a fingerprint keeps the full 32-byte compare off every probe.
-func usageCellFingerprint(hash Hash) uint32 {
-	return uint32(hash[0]) |
-		uint32(hash[1])<<8 |
-		uint32(hash[2])<<16 |
-		uint32(hash[3])<<24
 }

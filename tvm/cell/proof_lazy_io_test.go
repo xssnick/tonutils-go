@@ -123,6 +123,9 @@ func TestCombineMerkleProofFastCachedBodyStillValidatesLazyBoundary(t *testing.T
 }
 
 func TestProofParallelCacheUsesAllShards(t *testing.T) {
+	// The keys below differ in the byte the unkeyed fingerprint starts with.
+	useIdentityTableSeed(t)
+
 	var cache proofParallelCache
 	for depth := 0; depth <= _DataCellMaxLevel; depth++ {
 		seen := make(map[*proofParallelCacheShard]struct{})

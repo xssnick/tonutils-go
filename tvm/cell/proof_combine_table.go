@@ -23,7 +23,7 @@ type merkleProofCombineCellBucket struct {
 func (t *merkleProofCombineCellTable) lookup(hash Hash) (*merkleProofCombineInfo, bool) {
 	buckets := t.currentBuckets()
 	mask := len(buckets) - 1
-	pos := int(usageCellFingerprint(hash)) & mask
+	pos := int(wholeHashFingerprint(hash)) & mask
 	for {
 		bucket := &buckets[pos]
 		if !bucket.used {
@@ -37,20 +37,25 @@ func (t *merkleProofCombineCellTable) lookup(hash Hash) (*merkleProofCombineInfo
 }
 
 func (t *merkleProofCombineCellTable) getOrInsert(hash Hash) *merkleProofCombineInfo {
-	if info, ok := t.lookup(hash); ok {
-		return info
+	buckets := t.currentBuckets()
+	fingerprint := int(wholeHashFingerprint(hash))
+	mask := len(buckets) - 1
+	pos := fingerprint & mask
+	for buckets[pos].used {
+		if buckets[pos].hash == hash {
+			return &buckets[pos].info
+		}
+		pos = (pos + 1) & mask
 	}
 
-	buckets := t.currentBuckets()
 	if (t.count+1)*4 > len(buckets)*3 {
 		t.grow()
 		buckets = t.buckets
-	}
-
-	mask := len(buckets) - 1
-	pos := int(usageCellFingerprint(hash)) & mask
-	for buckets[pos].used {
-		pos = (pos + 1) & mask
+		mask = len(buckets) - 1
+		pos = fingerprint & mask
+		for buckets[pos].used {
+			pos = (pos + 1) & mask
+		}
 	}
 	bucket := &buckets[pos]
 	bucket.hash = hash
@@ -74,13 +79,19 @@ func (t *merkleProofCombineCellTable) grow() {
 		if !old[i].used {
 			continue
 		}
-		pos := int(usageCellFingerprint(old[i].hash)) & mask
+		pos := int(wholeHashFingerprint(old[i].hash)) & mask
 		for buckets[pos].used {
 			pos = (pos + 1) & mask
 		}
 		buckets[pos] = old[i]
 	}
 	t.buckets = buckets
+}
+
+// Combined proofs can come from a peer, who picks the hashes stored in their
+// pruned branches, so the whole hash has to select the slot.
+func proofCombineStateFingerprint(hash Hash, merkleDepth int) uint32 {
+	return wholeHashFingerprint(hash) ^ uint32(merkleDepth)*0x9e3779b1
 }
 
 // merkleProofCombineStateTable combines the visited and ready maps. The two
@@ -124,7 +135,7 @@ func (t *merkleProofCombineStateTable) storeReady(hash Hash, proofDepth int, rea
 func (t *merkleProofCombineStateTable) lookup(hash Hash, merkleDepth int) *merkleProofCombineStateBucket {
 	buckets := t.currentBuckets()
 	mask := len(buckets) - 1
-	pos := int(proofBuildFingerprint(hash, merkleDepth)) & mask
+	pos := int(proofCombineStateFingerprint(hash, merkleDepth)) & mask
 	for {
 		bucket := &buckets[pos]
 		if !bucket.used {
@@ -138,20 +149,25 @@ func (t *merkleProofCombineStateTable) lookup(hash Hash, merkleDepth int) *merkl
 }
 
 func (t *merkleProofCombineStateTable) getOrInsert(hash Hash, merkleDepth int) *merkleProofCombineStateBucket {
-	if bucket := t.lookup(hash, merkleDepth); bucket != nil {
-		return bucket
+	buckets := t.currentBuckets()
+	fingerprint := int(proofCombineStateFingerprint(hash, merkleDepth))
+	mask := len(buckets) - 1
+	pos := fingerprint & mask
+	for buckets[pos].used {
+		if buckets[pos].merkleDepth == int32(merkleDepth) && buckets[pos].hash == hash {
+			return &buckets[pos]
+		}
+		pos = (pos + 1) & mask
 	}
 
-	buckets := t.currentBuckets()
 	if (t.count+1)*4 > len(buckets)*3 {
 		t.grow()
 		buckets = t.buckets
-	}
-
-	mask := len(buckets) - 1
-	pos := int(proofBuildFingerprint(hash, merkleDepth)) & mask
-	for buckets[pos].used {
-		pos = (pos + 1) & mask
+		mask = len(buckets) - 1
+		pos = fingerprint & mask
+		for buckets[pos].used {
+			pos = (pos + 1) & mask
+		}
 	}
 	bucket := &buckets[pos]
 	bucket.hash = hash
@@ -180,7 +196,7 @@ func (t *merkleProofCombineStateTable) grow() {
 		if !old[i].used {
 			continue
 		}
-		pos := int(proofBuildFingerprint(old[i].hash, int(old[i].merkleDepth))) & mask
+		pos := int(proofCombineStateFingerprint(old[i].hash, int(old[i].merkleDepth))) & mask
 		for buckets[pos].used {
 			pos = (pos + 1) & mask
 		}

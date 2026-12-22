@@ -15,7 +15,7 @@ type StorageStat struct {
 
 // storageSeenSet is the dedup memo of CellStorageStat as an open-addressed
 // table instead of a map[Hash]struct{}: the key is already a cryptographic
-// hash, so a slot carries four of its bytes as a fingerprint and the full
+// hash, so a slot carries its four-byte TableFingerprint and the full
 // 32-byte compare happens only on a candidate hit, against the cached hash of
 // the stored cell. Entries hold the visited cell rather than a copy of its
 // hash — the cell outlives the set anyway, and eight bytes per entry keep the
@@ -42,7 +42,7 @@ const seenSetWideGrowFrom = 4096
 const storageSeenMaxPresizedCells = 1 << 20
 
 type storageSeenSet struct {
-	// slots hold usageCellFingerprint(hash)<<32 | entry index+1; zero is empty.
+	// slots hold TableFingerprint(hash)<<32 | entry index+1; zero is empty.
 	slots []uint64
 	cells []*Cell
 	// growAt is the entry count at which slots must grow, kept here rather
@@ -77,7 +77,7 @@ func (s *storageSeenSet) contains(hash Hash) bool {
 	if s.slots == nil {
 		return false
 	}
-	fingerprint := usageCellFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -101,7 +101,7 @@ func (s *storageSeenSet) addIfAbsent(c *Cell, hash Hash) bool {
 		s.cells = make([]*Cell, 0, 32)
 		s.growAt = 32
 	}
-	fingerprint := usageCellFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(s.slots) - 1
 	pos := int(fingerprint) & mask
 	for {

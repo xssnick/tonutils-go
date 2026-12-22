@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -172,8 +173,8 @@ type ReadSet struct {
 }
 
 // readSetShard is an open-addressed table rather than a map[Hash]*Cell: the key is
-// already a cryptographic hash, so a slot carries four of its bytes as a
-// fingerprint and the full 32-byte compare runs only on a candidate hit. Recording
+// already a cryptographic hash, so a slot carries its four-byte TableFingerprint
+// and the full 32-byte compare runs only on a candidate hit. Recording
 // is attempted on every cell parse of a whole collation — hundreds of thousands of
 // times per block, almost always for a cell already recorded — and a map spends
 // more on hashing a 32-byte key than the whole probe is worth.
@@ -1028,17 +1029,17 @@ func (rs *ReadSet) Cells() []*Cell {
 	return out
 }
 
+// shardOf reads the shard straight from the hash, unkeyed, unlike the slot
+// position inside the shard. Hashes and Cells enumerate shard by shard, so the
+// unkeyed split is what gives reads recorded one after another the same
+// enumeration under every seed. It is not an order to build on: a deferred
+// recording window folds its buffer into the shards in map order, and reads
+// recorded concurrently land as they race. Whoever picks the hashes can fill
+// one shard, which costs contention on that shard's lock and nothing else — its
+// probes stay short, because TableFingerprint mixes the shard's fixed bits away
+// with the rest of the word.
 func shardOf(hash Hash) int {
 	return int(hash[0]) & (readSetShards - 1)
-}
-
-func readSetFingerprint(hash Hash) uint32 {
-	// Bytes 1..4, because byte 0 already picked the shard and reusing it would
-	// leave every fingerprint in a shard sharing its low bits.
-	return uint32(hash[1]) |
-		uint32(hash[2])<<8 |
-		uint32(hash[3])<<16 |
-		uint32(hash[4])<<24
 }
 
 // insert records hash as billed or unbilled. It reports whether the caller's
@@ -1061,7 +1062,7 @@ func (s *readSetShard) insert(hash Hash, c *Cell, billed bool) (bill bool, added
 // shard. Both insert and recordCell probe before locking, so the locked lookup
 // below resolves a concurrent insert and an unbilled-to-billed promotion.
 func (s *readSetShard) insertLocked(hash Hash, c *Cell, billed bool, recorded *atomic.Int64) (bill bool, added bool) {
-	fingerprint := readSetFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	table := s.table.Load()
 	if table == nil {
 		table = newReadSetTable(readSetInitialSlots, readSetInitialSlots/2)
@@ -1135,7 +1136,7 @@ func (s *readSetShard) probe(raw []byte) readSetEntryStatus {
 		return readSetAbsent
 	}
 
-	fingerprint := uint32(raw[1]) | uint32(raw[2])<<8 | uint32(raw[3])<<16 | uint32(raw[4])<<24
+	fingerprint := uint32(tableHash(binary.LittleEndian.Uint64(raw)))
 	mask := len(table.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -1168,7 +1169,7 @@ func (s *readSetShard) lookup(hash Hash) (*Cell, bool) {
 		return nil, false
 	}
 
-	fingerprint := readSetFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(table.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
@@ -1197,7 +1198,7 @@ func (s *readSetShard) lookupPos(hash Hash) (*Cell, int32, bool) {
 		return nil, -1, false
 	}
 
-	fingerprint := readSetFingerprint(hash)
+	fingerprint := TableFingerprint(hash)
 	mask := len(table.slots) - 1
 	pos := int(fingerprint) & mask
 	for {
