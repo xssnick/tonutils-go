@@ -25,6 +25,16 @@ func (d *Dictionary) Iterator(rev bool, sgnd bool) (*DictIterator, error) {
 	return d.IteratorWithBudget(nil, rev, sgnd)
 }
 
+// IteratorInto starts a new traversal, reusing the iterator's stack and
+// invalidating its borrowed views. A nil dictionary releases the previous
+// tree and leaves the iterator empty.
+func (d *Dictionary) IteratorInto(it *DictIterator, rev, sgnd bool) error {
+	if d == nil {
+		return it.init(nil, 0, rev, sgnd, dictWalk{}, nil)
+	}
+	return it.init(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace}, nil)
+}
+
 // IteratorWithBudget charges each visited node to budget, including visits
 // after Reset. A nil budget selects an unrestricted lazy iterator.
 func (d *Dictionary) IteratorWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) (*DictIterator, error) {

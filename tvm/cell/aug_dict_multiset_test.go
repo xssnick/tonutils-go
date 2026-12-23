@@ -516,7 +516,7 @@ func TestAugmentedMultisetSortOrders(t *testing.T) {
 			case multisetRandomOrder:
 				rnd.Shuffle(len(got), func(i, j int) { got[i], got[j] = got[j], got[i] })
 			}
-			sortAugMultisetUpdates(got, keyBits)
+			sortMultisetUpdates(got, keyBits)
 			for i := range got {
 				if !bytes.Equal(got[i].Key, want[i].Key) {
 					t.Fatalf("%d bits %s: position %d holds %x, want %x", keyBits, order, i, got[i].Key, want[i].Key)

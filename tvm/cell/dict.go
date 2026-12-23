@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"math/bits"
 	"sort"
+	"sync"
 )
 
 type Dictionary struct {
@@ -121,7 +122,7 @@ func NewDictFromItems(keySz uint, items []DictBulkKV) (*Dictionary, error) {
 	items = unique
 
 	arena := newDictBuildArena(2*len(items)-1, dictBulkArenaDataBytes(items, keySz))
-	root, err := d.buildFromSorted(items, 0, arena)
+	root, err := d.buildFromSorted(items, 0, arena, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +132,7 @@ func NewDictFromItems(keySz uint, items []DictBulkKV) (*Dictionary, error) {
 
 // buildFromSorted builds the subtree over items whose keys all share the
 // first pos bits and returns its finalized node cell.
-func (d *Dictionary) buildFromSorted(items []DictBulkKV, pos uint, arena *dictBuildArena) (*Cell, error) {
+func (d *Dictionary) buildFromSorted(items []DictBulkKV, pos uint, arena *dictBuildArena, workers int) (*Cell, error) {
 	remaining := d.keySz - pos
 	// Only the endpoints of this sorted range are needed. The label is copied
 	// into the result, so these key views stay on this recursion frame.
@@ -155,17 +156,43 @@ func (d *Dictionary) buildFromSorted(items []DictBulkKV, pos uint, arena *dictBu
 		return items[i].Key[split/8]>>(7-split%8)&1 != 0
 	})
 
-	left, err := d.buildFromSorted(items[:mid], split+1, arena)
-	if err != nil {
-		return nil, err
+	var left, right *Cell
+	if workers > 1 && mid >= dictMultisetParallelMinKeys && len(items)-mid >= dictMultisetParallelMinKeys {
+		left, right, err = d.buildParallelFork(items, mid, split+1, arena, workers)
+	} else {
+		left, err = d.buildFromSorted(items[:mid], split+1, arena, workers)
+		if err != nil {
+			return nil, err
+		}
+		right, err = d.buildFromSorted(items[mid:], split+1, arena, workers)
 	}
-	right, err := d.buildFromSorted(items[mid:], split+1, arena)
 	if err != nil {
 		return nil, err
 	}
 
 	first.bitEnd = uint16(split)
 	return d.storeForkArena(arena, &first, left, right, remaining)
+}
+
+// Split the arena before the two branches start. Each owns its window
+// exclusively, and the parent retains the remaining space for its fork.
+func (d *Dictionary) buildParallelFork(items []DictBulkKV, mid int, pos uint, arena *dictBuildArena, workers int) (*Cell, *Cell, error) {
+	leftWorkers := max(1, min(workers*mid/len(items), workers-1))
+	var window dictBuildArena
+	arena.carveShareInto(&window, mid, len(items))
+
+	var left *Cell
+	var leftErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		left, leftErr = d.buildFromSorted(items[:mid], pos, &window, leftWorkers)
+	})
+	right, err := d.buildFromSorted(items[mid:], pos, arena, workers-leftWorkers)
+	wg.Wait()
+	if leftErr != nil {
+		return nil, nil, leftErr
+	}
+	return left, right, err
 }
 
 // compareDictBulkKeys compares the first keySz bits of two keys.

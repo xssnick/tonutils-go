@@ -2,6 +2,7 @@ package cell
 
 import (
 	"bytes"
+	"encoding/binary"
 	"math/rand"
 	"testing"
 )
@@ -155,12 +156,43 @@ func TestBulkBuildFallsBackWhenArenaIsSpent(t *testing.T) {
 		sorted := append([]DictBulkKV(nil), items...)
 		sortDictBulkItems(sorted, 256)
 		d := NewDict(256)
-		root, err := d.buildFromSorted(sorted, 0, arena)
+		root, err := d.buildFromSorted(sorted, 0, arena, 1)
 		if err != nil {
 			t.Fatalf("build with a spent arena: %v", err)
 		}
 		if !bytes.Equal(root.Hash(), reference.AsCell().Hash()) {
 			t.Fatalf("build with a spent arena produced %x, want %x", root.Hash(), reference.AsCell().Hash())
 		}
+	}
+}
+
+func TestBulkSequenceNumbersKeepLastDuplicate(t *testing.T) {
+	const start = 0x123456789abc0000
+	d := NewDict(64)
+	var batch []DictBulkKV
+	for i := 0; i < 4096; i++ {
+		key := start + uint64((i*13)%2048)
+		value := BeginCell().MustStoreUInt(uint64(i), 32)
+		batch = append(batch, DictBulkKV{Key: binary.BigEndian.AppendUint64(nil, key), Value: value})
+		if err := d.SetBuilderByUintKey(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := NewDictFromItems(64, batch)
+	if err != nil || !bytes.Equal(dictRootHash(got), dictRootHash(d)) {
+		t.Fatal("sequence sort changed the dictionary", err)
+	}
+}
+
+func BenchmarkBulkSequenceNumbers(b *testing.B) {
+	sequence := rand.New(rand.NewSource(42)).Perm(8192)
+	input := make([]DictBulkKV, len(sequence))
+	for i, n := range sequence {
+		input[i].Key = binary.BigEndian.AppendUint64(nil, 0x123456789abc0000+uint64(n))
+	}
+	batch := make([]DictBulkKV, len(input))
+	for b.Loop() {
+		copy(batch, input)
+		sortDictBulkItems(batch, 64)
 	}
 }

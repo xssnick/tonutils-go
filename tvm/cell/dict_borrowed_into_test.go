@@ -847,3 +847,38 @@ func TestBorrowedTraversalTraceLazyAndSpecialParity(t *testing.T) {
 		t.Fatalf("aug special-cell traversal returned %v", err)
 	}
 }
+
+func TestIteratorIntoReplacesPartialTraversal(t *testing.T) {
+	var it DictIterator
+	d := borrowedIntoBuildPlainDict(t)
+	if err := d.IteratorInto(&it, false, false); err != nil {
+		t.Fatal(err)
+	}
+	if !it.Next() || it.Key().MustBeginParse().MustLoadUInt(8) != 0 {
+		t.Fatal("missing first key")
+	}
+	if err := (*Dictionary)(nil).IteratorInto(&it, false, false); err != nil || it.Next() || it.Key() != nil || it.Err() != nil {
+		t.Fatal("previous item survived release", err)
+	}
+
+	other := NewDict(12)
+	for _, key := range []uint64{0xabc, 0x123} {
+		if err := other.Set(mustDictKey(t, key, 12), mustDictKey(t, key, 12)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := other.IteratorInto(&it, true, false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		for _, key := range []uint64{0xabc, 0x123} {
+			if !it.Next() || it.Key().MustBeginParse().MustLoadUInt(12) != key {
+				t.Fatal("wrong key after reuse", it.Err())
+			}
+		}
+		if it.Next() || it.Err() != nil {
+			t.Fatal("unexpected end", it.Err())
+		}
+		it.Reset()
+	}
+}

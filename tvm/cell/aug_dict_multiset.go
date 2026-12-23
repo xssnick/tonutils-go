@@ -1,9 +1,6 @@
 package cell
 
-import (
-	"fmt"
-	"slices"
-)
+import "fmt"
 
 // augMultisetParallelMinKeys is the smallest batch share worth a goroutine in
 // AugmentedDictionary.Multiset: the two sides of a fork run concurrently only
@@ -76,7 +73,7 @@ func (d *AugmentedDictionary) Multiset(updates []DictBulkKV, parallelism ...int)
 		}
 	}
 
-	sortAugMultisetUpdates(updates, d.keySz)
+	sortMultisetUpdates(updates, d.keySz)
 	for i := 1; i < len(updates); i++ {
 		if compareDictBulkKeys(updates[i-1].Key, updates[i].Key, d.keySz) == 0 {
 			return fmt.Errorf("duplicate key in bulk update")
@@ -99,31 +96,6 @@ func (d *AugmentedDictionary) Multiset(updates []DictBulkKV, parallelism ...int)
 		return err
 	}
 	return d.setRootWithExtra(root, rootExtraCell)
-}
-
-// sortAugMultisetUpdates orders a batch by key. Callers usually collect their
-// updates from an ordered source — a book side walked by price is ascending
-// for asks and descending for bids under complemented price keys — so one
-// linear scan settles both of those orders before falling back to the sort.
-// Equal keys may come out in either order: Multiset rejects them anyway.
-func sortAugMultisetUpdates(items []DictBulkKV, keySz uint) {
-	ascending, descending := true, true
-	for i := 1; i < len(items) && (ascending || descending); i++ {
-		switch compareDictBulkKeys(items[i-1].Key, items[i].Key, keySz) {
-		case 1:
-			ascending = false
-		case -1:
-			descending = false
-		}
-	}
-	if ascending {
-		return
-	}
-	if descending {
-		slices.Reverse(items)
-		return
-	}
-	sortDictBulkItems(items, keySz)
 }
 
 // multisetBranch applies a non-empty, sorted, distinct batch to branch, whose

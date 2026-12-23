@@ -1,6 +1,8 @@
 package cell
 
 import (
+	"encoding/binary"
+	"math/bits"
 	"slices"
 	"sync"
 )
@@ -20,6 +22,31 @@ type bulkSortScratch struct {
 }
 
 var bulkSortPool sync.Pool
+
+// sortMultisetUpdates orders a batch by key. Callers usually collect their
+// updates from an ordered source — a book side walked by price is ascending
+// for asks and descending for bids under complemented price keys — so one
+// linear scan settles both of those orders before falling back to the sort.
+// Equal keys may come out in either order: Multiset rejects them anyway.
+func sortMultisetUpdates(items []DictBulkKV, keySz uint) {
+	ascending, descending := true, true
+	for i := 1; i < len(items) && (ascending || descending); i++ {
+		switch compareDictBulkKeys(items[i-1].Key, items[i].Key, keySz) {
+		case 1:
+			ascending = false
+		case -1:
+			descending = false
+		}
+	}
+	if ascending {
+		return
+	}
+	if descending {
+		slices.Reverse(items)
+		return
+	}
+	sortDictBulkItems(items, keySz)
+}
 
 // sortDictBulkItems orders a bulk batch by key, stably: entries with equal
 // keys keep their input order, which is what lets the callers resolve a
@@ -45,9 +72,24 @@ func sortDictBulkItems(items []DictBulkKV, keySz uint) {
 		return
 	}
 
+	// Sequence numbers often share all but their low bytes. The first
+	// varying byte gives a valid radix partition even for those runs.
+	offset := 0
+	if keySz == 64 {
+		head := binary.BigEndian.Uint64(items[0].Key)
+		var varying uint64
+		for i := 1; i < len(items); i++ {
+			varying |= head ^ binary.BigEndian.Uint64(items[i].Key)
+		}
+		if varying == 0 {
+			return
+		}
+		offset = bits.LeadingZeros64(varying) / 8
+	}
+
 	var bounds [257]int
 	for i := range items {
-		bounds[int(items[i].Key[0])+1]++
+		bounds[int(items[i].Key[offset])+1]++
 	}
 	for i := 1; i < len(bounds); i++ {
 		bounds[i] += bounds[i-1]
@@ -58,7 +100,7 @@ func sortDictBulkItems(items []DictBulkKV, keySz uint) {
 	scratch, order := acquireBulkSortOrder(len(items))
 	cursor := bounds
 	for i := range items {
-		bucket := int(items[i].Key[0])
+		bucket := int(items[i].Key[offset])
 		order[cursor[bucket]] = i
 		cursor[bucket]++
 	}

@@ -82,7 +82,18 @@ const (
 type DictFilterFunc func(value *Slice, key *Cell) (DictFilterAction, error)
 
 func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget) (*DictIterator, error) {
-	it := &DictIterator{
+	it := new(DictIterator)
+	if err := it.init(root, keySz, rev, invertFirst, walk, budget); err != nil {
+		return nil, err
+	}
+	return it, nil
+}
+
+func (it *DictIterator) init(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget) error {
+	// Popped frames may still reference branches of the previous tree.
+	clear(it.stack[:cap(it.stack)])
+	*it = DictIterator{
+		stack:            it.stack[:0],
 		root:             root,
 		keySz:            keySz,
 		rev:              rev,
@@ -92,14 +103,12 @@ func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWal
 		budget:           budget,
 	}
 	if root == nil {
-		return it, nil
+		return nil
 	}
-
-	it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
-	if err := it.push(it.root, keySz, true, it.trace); err != nil {
-		return nil, err
+	if cap(it.stack) == 0 {
+		it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
 	}
-	return it, nil
+	return it.push(root, keySz, true, it.trace)
 }
 
 func (it *DictIterator) Next() bool {

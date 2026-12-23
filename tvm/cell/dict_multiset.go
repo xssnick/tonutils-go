@@ -57,7 +57,7 @@ func (d *Dictionary) Multiset(updates []DictBulkKV, parallelism ...int) error {
 		}
 	}
 
-	sortDictBulkItems(updates, d.keySz)
+	sortMultisetUpdates(updates, d.keySz)
 	for i := 0; i+1 < len(updates); i++ {
 		if compareDictBulkKeys(updates[i].Key, updates[i+1].Key, d.keySz) == 0 {
 			return fmt.Errorf("key %x appears twice in one dictionary update batch", updates[i].Key[:keyBytes])
@@ -85,7 +85,7 @@ func (d *Dictionary) Multiset(updates []DictBulkKV, parallelism ...int) error {
 func (d *Dictionary) multisetNode(branch *Cell, items []DictBulkKV, pos, skip uint, workers int) (*Cell, error) {
 	remaining := d.keySz - pos
 	if branch == nil {
-		return d.multisetBuild(items, pos)
+		return d.multisetBuild(items, pos, workers)
 	}
 	if len(items) == 0 {
 		// Carried over whole: not parsed, so not read.
@@ -186,7 +186,7 @@ func (d *Dictionary) multisetLabeled(branch *Cell, items []DictBulkKV, pos, skip
 		if err != nil {
 			return nil, err
 		}
-		newSide, err := d.multisetBuild(items, pos+matched+1)
+		newSide, err := d.multisetBuild(items, pos+matched+1, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +241,7 @@ func (d *Dictionary) multisetLabeled(branch *Cell, items []DictBulkKV, pos, skip
 		if err != nil {
 			return nil, err
 		}
-		built, err := d.multisetBuild(fresh, pos+matched+1)
+		built, err := d.multisetBuild(fresh, pos+matched+1, workers)
 		if err != nil {
 			return nil, err
 		}
@@ -414,7 +414,7 @@ func (d *Dictionary) parseMultisetNode(branch *Cell, remaining uint, loadedBranc
 // multisetBuild builds a subtree from batch entries that reach no existing
 // node. Every entry has to carry a value there: a deletion that arrives here
 // names a key the dictionary does not hold.
-func (d *Dictionary) multisetBuild(items []DictBulkKV, pos uint) (*Cell, error) {
+func (d *Dictionary) multisetBuild(items []DictBulkKV, pos uint, workers int) (*Cell, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
@@ -430,7 +430,7 @@ func (d *Dictionary) multisetBuild(items []DictBulkKV, pos uint) (*Cell, error) 
 	if pos == 0 && len(items) >= dictBulkMutationArenaMinItems {
 		arena = newDictBuildArena(2*len(items)-1, dictBulkArenaDataBytes(items, d.keySz))
 	}
-	return d.buildFromSorted(items, pos, arena)
+	return d.buildFromSorted(items, pos, arena, workers)
 }
 
 // splitBatchAt returns the index of the first entry whose key bit at is set,

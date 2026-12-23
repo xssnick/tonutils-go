@@ -385,3 +385,25 @@ func BenchmarkDictMultisetVsSequential(b *testing.B) {
 		}
 	})
 }
+
+func TestMultisetBuildsNewBranchesInParallel(t *testing.T) {
+	d, want := NewDict(16), NewDict(16)
+	for _, prefix := range []byte{0, 32, 128} {
+		var batch []DictBulkKV
+		for i := 255; i >= 0; i-- {
+			batch = append(batch, DictBulkKV{
+				Key:   []byte{prefix, byte(i)},
+				Value: BeginCell().MustStoreUInt(uint64(i), 8),
+			})
+		}
+		if err := applySequentially(t, want, batch); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Multiset(batch, 8); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(dictRootHash(d), dictRootHash(want)) {
+			t.Fatalf("root mismatch after inserting prefix %x", prefix)
+		}
+	}
+}
