@@ -1125,7 +1125,7 @@ func executeParse(buf []byte, base unsafe.Pointer, si *structInfo, context Parse
 
 			num := flag & 0x7FFFFFFF
 			if num > 0 && uint32(len(c)) != num {
-				return nil, fmt.Errorf("incorrect cells num %d in field %s, want %d", len(c), field.String(), field.meta.(int))
+				return nil, fmt.Errorf("incorrect cells num %d in field %s, want %d", len(c), field.String(), num)
 			}
 			*(*[]*cell.Cell)(ptr) = c
 		case _ExecuteTypeStruct:

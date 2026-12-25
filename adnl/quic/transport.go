@@ -9,6 +9,8 @@ package quic
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -332,7 +334,8 @@ func (s *Server) Serve(pc net.PacketConn) error {
 	s.mu.Unlock()
 
 	tr := &quicgo.Transport{
-		Conn: pc,
+		Conn:              pc,
+		StatelessResetKey: s.statelessResetKey(pc.LocalAddr()),
 		VerifySourceAddress: func(net.Addr) bool {
 			return true
 		},
@@ -373,6 +376,20 @@ func (s *Server) Serve(pc net.PacketConn) error {
 		}
 		go s.serveConn(conn)
 	}
+}
+
+// statelessResetKey is the same after a restart at the same address. A process that was killed
+// closed no connection, and what its peers still send into those is then answered with a
+// reset: they connect anew at once and not after the idle timeout.
+//
+// The address is a part of the key because several servers may have one identity. A server
+// that does not know a live connection of another one must not tell its token
+// (RFC 9000, section 21.11).
+func (s *Server) statelessResetKey(addr net.Addr) *quicgo.StatelessResetKey {
+	mac := hmac.New(sha256.New, s.defaultID.key.Seed())
+	mac.Write([]byte("ton quic stateless reset " + addr.String()))
+
+	return (*quicgo.StatelessResetKey)(mac.Sum(nil))
 }
 
 // WaitReady waits until the server listener is ready or startup fails.
