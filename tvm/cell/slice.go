@@ -1039,6 +1039,17 @@ func (c *Slice) MustLoadBinarySnake() []byte {
 }
 
 func (c *Slice) LoadStringSnake() (string, error) {
+	// Copy a byte-aligned, single-cell value directly into the string.
+	if c.RefsNum() == 0 && (c.bitStart|c.bitEnd)&7 == 0 {
+		if c.bitStart == c.bitEnd {
+			return "", nil
+		}
+
+		b := c.cell.data[c.bitStart/8 : c.bitEnd/8]
+		c.bitStart = c.bitEnd
+		return string(b), nil
+	}
+
 	a, err := c.LoadBinarySnake()
 	if err != nil {
 		return "", err

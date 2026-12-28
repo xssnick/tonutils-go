@@ -2,8 +2,55 @@ package nft
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"testing"
+
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
+
+func TestContentOnchainAttributes(t *testing.T) {
+	var on ContentOnchain
+	if on.GetAttribute("name") != "" || on.GetAttributeBinary("image_data") != nil {
+		t.Fatal("zero-value content should have no attributes")
+	}
+
+	key := sha256.Sum256([]byte("image_data"))
+	for _, size := range []int{0, 1, 126, 127, 253, 254, 1024} {
+		want := bytes.Repeat([]byte{0xff}, size)
+		if err := on.SetAttributeBinary("image_data", want); err != nil {
+			t.Fatal(err)
+		}
+		root, err := on.ContentCell()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Read the wire layout independently of the attribute getters.
+		s := root.MustBeginParse()
+		if s.MustLoadUInt(8) != 0 {
+			t.Fatal("expected onchain content")
+		}
+		value, err := s.MustLoadDict(256).LoadValue(cell.BeginCell().MustStoreSlice(key[:], 256).EndCell())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ref := value.MustLoadRef()
+		if ref.MustLoadUInt(8) != 0 || !bytes.Equal(ref.MustLoadBinarySnake(), want) {
+			t.Fatalf("incorrect wire data at size %d", size)
+		}
+
+		got := on.GetAttributeBinary("image_data")
+		if !bytes.Equal(got, want) || on.GetAttribute("image_data") != string(want) {
+			t.Fatalf("incorrect attribute at size %d", size)
+		}
+		if len(got) != 0 {
+			got[0] = 0
+			if !bytes.Equal(on.GetAttributeBinary("image_data"), want) {
+				t.Fatal("binary attribute aliases the stored value")
+			}
+		}
+	}
+}
 
 func TestContentFromCell(t *testing.T) {
 	on := ContentSemichain{

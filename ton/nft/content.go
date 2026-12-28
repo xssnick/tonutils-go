@@ -2,6 +2,7 @@ package nft
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -33,11 +34,11 @@ type ContentSemichain struct {
 }
 
 func ContentFromCell(c *cell.Cell) (ContentAny, error) {
-	s, err := c.BeginParse()
-	if err != nil {
+	var s cell.Slice
+	if err := c.BeginParseInto(&s); err != nil {
 		return nil, err
 	}
-	return ContentFromSlice(s)
+	return ContentFromSlice(&s)
 }
 
 func ContentFromSlice(s *cell.Slice) (ContentAny, error) {
@@ -61,12 +62,12 @@ func ContentFromSlice(s *cell.Slice) (ContentAny, error) {
 			return nil, fmt.Errorf("failed to load dict onchain data: %w", err)
 		}
 
-		uri := string(getOnchainVal(dict, "uri"))
+		uri := getOnchainString(dict, "uri")
 
 		on := ContentOnchain{
-			Name:        string(getOnchainVal(dict, "name")),
-			Description: string(getOnchainVal(dict, "description")),
-			Image:       string(getOnchainVal(dict, "image")),
+			Name:        getOnchainString(dict, "name"),
+			Description: getOnchainString(dict, "description"),
+			Image:       getOnchainString(dict, "image"),
 			ImageData:   getOnchainVal(dict, "image_data"),
 			attributes:  dict,
 		}
@@ -106,54 +107,61 @@ func ContentFromSlice(s *cell.Slice) (ContentAny, error) {
 	}
 }
 
-func getOnchainVal(dict *cell.Dictionary, key string) []byte {
-	h := sha256.New()
-	h.Write([]byte(key))
-
-	val := dict.Get(cell.BeginCell().MustStoreSlice(h.Sum(nil), 256).EndCell())
-	if val != nil {
-		loader, err := val.BeginParse()
-		if err != nil {
-			return nil
-		}
-		v, err := loader.LoadRef()
-		if err != nil {
-			return nil
-		}
-
-		typ, err := v.LoadUInt(8)
-		if err != nil {
-			return nil
-		}
-
-		switch typ {
-		case 0x01:
-			// TODO: add support for chunked
-			return nil
-		default:
-			data, _ := v.LoadBinarySnake()
-			return data
-		}
+func loadOnchainSnake(dict *cell.Dictionary, key string, data *cell.Slice) error {
+	if dict.IsEmpty() {
+		return cell.ErrNoSuchKeyInDict
 	}
 
+	h := sha256.Sum256([]byte(key))
+	var value cell.Slice
+	if err := dict.LoadValueByBytesKeyInto(h[:], &value); err != nil {
+		return err
+	}
+	if err := value.LoadRefInto(data); err != nil {
+		return err
+	}
+
+	typ, err := data.LoadUInt(8)
+	if err != nil {
+		return err
+	}
+	if typ == 0x01 { // chunked data
+		return errors.ErrUnsupported
+	}
 	return nil
 }
 
-func setOnchainVal(dict *cell.Dictionary, key string, val []byte) error {
-	h := sha256.New()
-	h.Write([]byte(key))
+func getOnchainVal(dict *cell.Dictionary, key string) []byte {
+	var data cell.Slice
+	if err := loadOnchainSnake(dict, key, &data); err != nil {
+		return nil
+	}
 
+	raw, _ := data.LoadBinarySnake()
+	return raw
+}
+
+func getOnchainString(dict *cell.Dictionary, key string) string {
+	var data cell.Slice
+	if err := loadOnchainSnake(dict, key, &data); err != nil {
+		return ""
+	}
+
+	s, _ := data.LoadStringSnake()
+	return s
+}
+
+func setOnchainVal(dict *cell.Dictionary, key string, val []byte) error {
 	v := cell.BeginCell().MustStoreUInt(0x00, 8)
 	if err := v.StoreBinarySnake(val); err != nil {
 		return err
 	}
+	return setOnchainCell(dict, key, v.EndCell())
+}
 
-	err := dict.Set(cell.BeginCell().MustStoreSlice(h.Sum(nil), 256).EndCell(), cell.BeginCell().MustStoreRef(v.EndCell()).EndCell())
-	if err != nil {
-		return err
-	}
-
-	return nil
+func setOnchainCell(dict *cell.Dictionary, key string, v *cell.Cell) error {
+	h := sha256.Sum256([]byte(key))
+	return dict.SetBuilderByBytesKey(h[:], cell.BeginCell().MustStoreRef(v))
 }
 
 func (c *ContentOffchain) ContentCell() (*cell.Cell, error) {
@@ -166,15 +174,7 @@ func (c *ContentSemichain) ContentCell() (*cell.Cell, error) {
 	}
 
 	if c.URI != "" && getOnchainVal(c.attributes, "uri") == nil {
-		ci := cell.BeginCell()
-
-		err := ci.StoreStringSnake(c.URI)
-		if err != nil {
-			return nil, err
-		}
-
-		err = setOnchainVal(c.attributes, "uri", []byte(c.URI))
-		if err != nil {
+		if err := setOnchainVal(c.attributes, "uri", []byte(c.URI)); err != nil {
 			return nil, err
 		}
 	}
@@ -203,19 +203,11 @@ func (c *ContentOnchain) SetAttributeCell(key string, cl *cell.Cell) error {
 		c.attributes = cell.NewDict(256)
 	}
 
-	h := sha256.New()
-	h.Write([]byte(key))
-
-	err := c.attributes.Set(cell.BeginCell().MustStoreSlice(h.Sum(nil), 256).EndCell(), cell.BeginCell().MustStoreRef(cl).EndCell())
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return setOnchainCell(c.attributes, key, cl)
 }
 
 func (c *ContentOnchain) GetAttribute(name string) string {
-	return string(c.GetAttributeBinary(name))
+	return getOnchainString(c.attributes, name)
 }
 
 func (c *ContentOnchain) GetAttributeBinary(name string) []byte {
