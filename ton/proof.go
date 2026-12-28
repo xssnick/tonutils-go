@@ -477,12 +477,12 @@ func GetMainValidators(block *BlockIDExt, catConfig tlb.CatchainConfig, validato
 		return nil, fmt.Errorf("unknown validator set type")
 	}
 
-	// Unsigned dictionary order is already validator index order. Only the
-	// first Main entries take part in the shuffle, but every weight counts.
-	validators := make([]*tlb.ValidatorAddr, 0)
+	// Main is supplied by the configuration, so bound the initial capacity.
+	validators := make([]*tlb.ValidatorAddr, 0, min(validatorsNum, 256))
+	keyBits := validatorsListDict.GetKeySize()
+	var input cell.Slice
 	var totalWeight uint64
 	var seen bool
-	var tail tlb.ValidatorAddr
 	var entryErr error
 	err := validatorsListDict.ForEachRaw(func(_ []byte, value cell.Slice) error {
 		// Finish the traversal so a broken branch still takes precedence.
@@ -490,24 +490,31 @@ func GetMainValidators(block *BlockIDExt, catConfig tlb.CatchainConfig, validato
 			return nil
 		}
 
-		val := &tail
+		// Unsigned dictionary order is validator index order. Only the
+		// first Main entries take part in the shuffle, but every weight counts.
+		input = value
+		var weight uint64
 		if len(validators) < validatorsNum {
-			val = new(tlb.ValidatorAddr)
+			val := new(tlb.ValidatorAddr)
+			entryErr = tlb.LoadFromCell(val, &input)
+			if entryErr == nil {
+				weight = val.Weight
+				validators = append(validators, val)
+			}
+		} else {
+			weight, entryErr = tlb.LoadValidatorAddrWeight(&input)
 		}
-		if err := tlb.LoadFromCell(val, &value); err != nil {
-			entryErr = fmt.Errorf("failed to parse validator addr: %w", err)
+		if entryErr != nil {
+			entryErr = fmt.Errorf("failed to parse validator addr: %w", entryErr)
 			return nil
 		}
-		if bits := validatorsListDict.GetKeySize(); bits < 16 {
-			entryErr = fmt.Errorf("failed to parse validator key: %w", cell.ErrNotEnoughData(int(bits), 16))
+		if keyBits < 16 {
+			entryErr = fmt.Errorf("failed to parse validator key: %w", cell.ErrNotEnoughData(int(keyBits), 16))
 			return nil
 		}
 
 		seen = true
-		totalWeight += val.Weight
-		if len(validators) < validatorsNum {
-			validators = append(validators, val)
-		}
+		totalWeight += weight
 		return nil
 	})
 	if err != nil {

@@ -95,3 +95,64 @@ func TestGetMainValidatorsInvalidKeys(t *testing.T) {
 		t.Fatalf("wrong traversal error: %v", err)
 	}
 }
+
+func TestGetMainValidatorsUnselectedTail(t *testing.T) {
+	block := &BlockIDExt{Workchain: -1}
+	cc := tlb.CatchainConfig{Config: tlb.CatchainConfigV1{}}
+	record, _, _ := makeSimplexValidator(t, 42, 37)
+	root, err := tlb.ToCell(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := root.BitsSize()
+	data := root.MustBeginParse().MustLoadSlice(size)
+
+	list := cell.NewDict(16)
+	if err = list.SetBuilderByUintKey(0, root.ToBuilder()); err != nil {
+		t.Fatal(err)
+	}
+	set := tlb.ValidatorSetExt{Main: 1, TotalWeight: 74, List: list}
+	read := func() ([]*tlb.ValidatorAddr, error) {
+		return GetMainValidators(block, cc, tlb.ValidatorSetAny{Validators: set}, 0)
+	}
+	put := func(bits uint, payload []byte) {
+		t.Helper()
+		if err := list.SetBuilderByUintKey(5, cell.BeginCell().MustStoreSlice(payload, bits)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []uint{0, 7, 8, 39, 40, 295, 296, 359, 360, size - 1} {
+		put(n, data)
+		if got, err := read(); got != nil || err == nil || !strings.Contains(err.Error(), "parse validator addr") {
+			t.Fatalf("truncated at %d: %v", n, err)
+		}
+	}
+	for i := range 5 {
+		bad := slices.Clone(data)
+		bad[i] ^= 1
+		put(size, bad)
+		if got, err := read(); got != nil || err == nil || !strings.Contains(err.Error(), "parse validator addr") {
+			t.Fatalf("bad tag at %d: %v", i, err)
+		}
+	}
+
+	put(size+3, append(slices.Clone(data), 0xe0))
+	for _, main := range []uint16{0, 1, 2, 65535} {
+		set.Main = main
+		got, err := read()
+		if err != nil || got == nil || len(got) != min(2, int(main)) {
+			t.Fatalf("main %d: got %d err %v", main, len(got), err)
+		}
+		if len(got) == 2 {
+			got[0].PublicKey.Key[0] ^= 0xff
+			if !slices.Equal(got[1].PublicKey.Key, record.PublicKey.Key) {
+				t.Fatal("keys alias")
+			}
+		}
+	}
+	set.Main = 0
+	set.TotalWeight++
+	if got, err := read(); got != nil || err == nil || !strings.Contains(err.Error(), "sum of weights") {
+		t.Fatalf("tail weight ignored: %v", err)
+	}
+}

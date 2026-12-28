@@ -3,22 +3,15 @@ package ton
 import (
 	"crypto/sha512"
 	"encoding/binary"
-	"math/big"
+	"math/bits"
 )
 
-type validatorSetDescription struct {
-	seed      [32]byte
-	shard     uint64
-	workchain int32
-	ccSeqno   uint32
-
-	hash []byte
-}
-
 type ValidatorSetPRNG struct {
-	desc  validatorSetDescription
+	// The first 32 bytes are a big-endian counter. The shard, workchain and
+	// catchain sequence number stay fixed for the entire stream.
+	input [48]byte
+	hash  [sha512.Size]byte
 	pos   int
-	limit int
 }
 
 func NewValidatorSetPRNG(shard int64, workchain int32, catchainSeqno uint32, seed []byte) *ValidatorSetPRNG {
@@ -26,58 +19,33 @@ func NewValidatorSetPRNG(shard int64, workchain int32, catchainSeqno uint32, see
 		panic("invalid seed len")
 	}
 
-	desc := validatorSetDescription{
-		shard:     uint64(shard),
-		workchain: workchain,
-		ccSeqno:   catchainSeqno,
-	}
-
-	if len(seed) != 0 {
-		copy(desc.seed[:], seed)
-	}
-
-	return &ValidatorSetPRNG{desc: desc}
+	r := new(ValidatorSetPRNG)
+	copy(r.input[:32], seed)
+	binary.BigEndian.PutUint64(r.input[32:], uint64(shard))
+	binary.BigEndian.PutUint32(r.input[40:], uint32(workchain))
+	binary.BigEndian.PutUint32(r.input[44:], catchainSeqno)
+	return r
 }
 
 func (r *ValidatorSetPRNG) NextUint64() uint64 {
-	if r.pos < r.limit {
-		pos := r.pos
-		r.pos += 1
-		return binary.BigEndian.Uint64(r.desc.hash[pos*8:])
+	if r.pos == 0 {
+		r.hash = sha512.Sum512(r.input[:])
+		for i := 31; i >= 0; i-- {
+			r.input[i]++
+			if r.input[i] != 0 {
+				break
+			}
+		}
 	}
-	r.desc.calcHash()
-	r.desc.incSeed()
-	r.pos = 1
-	r.limit = 8
-	return binary.BigEndian.Uint64(r.desc.hash[0:])
+
+	pos := r.pos
+	r.pos = (pos + 8) % len(r.hash)
+	return binary.BigEndian.Uint64(r.hash[pos:])
 }
 
 func (r *ValidatorSetPRNG) NextRanged(rg uint64) uint64 {
-	ff := r.NextUint64()
-	y := new(big.Int).SetUint64(ff)
-	x := new(big.Int).SetUint64(rg)
-	z := x.Mul(x, y)
-	return z.Rsh(z, 64).Uint64()
-}
-
-func (v *validatorSetDescription) calcHash() {
-	h := sha512.New()
-	h.Write(v.seed[:])
-
-	buf := make([]byte, 16)
-	binary.BigEndian.PutUint64(buf, v.shard)
-	binary.BigEndian.PutUint32(buf[8:], uint32(v.workchain))
-	binary.BigEndian.PutUint32(buf[12:], v.ccSeqno)
-
-	h.Write(buf)
-	v.hash = h.Sum(nil)
-}
-
-func (v *validatorSetDescription) incSeed() {
-	for i := 31; i >= 0; i-- {
-		v.seed[i]++
-		if v.seed[i] != 0 {
-			break
-		}
-	}
+	// The protocol uses the top 64 bits of the full product, including for
+	// an empty range, which still consumes one word.
+	hi, _ := bits.Mul64(r.NextUint64(), rg)
+	return hi
 }

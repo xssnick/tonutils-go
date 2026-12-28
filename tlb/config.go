@@ -51,6 +51,57 @@ type ValidatorAddr struct {
 	ADNLAddr  []byte           `tlb:"bits 256"`
 }
 
+// Check both the validator_addr and SigPubKeyED25519 tags before advancing
+// so the normal field decoder can report the exact error on invalid input.
+func hasCompleteValidatorAddr(sl *cell.Slice) bool {
+	const size = 8 + 32 + 256 + 64 + 256
+	return sl.BitsLeft() >= size && sl.MustPreloadUInt(40) == 0x738e81278a
+}
+
+// LoadValidatorAddrWeight consumes a ValidatorAddr without allocating its
+// public key or ADNL address. Both are unconstrained 256-bit strings.
+func LoadValidatorAddrWeight(sl *cell.Slice) (uint64, error) {
+	if !hasCompleteValidatorAddr(sl) {
+		var v ValidatorAddr
+		if err := LoadFromCell(&v, sl); err != nil {
+			return 0, err
+		}
+		return v.Weight, nil
+	}
+
+	_ = sl.SkipBits(40 + 256)
+	weight := sl.MustLoadUInt(64)
+	_ = sl.SkipBits(256)
+	return weight, nil
+}
+
+func (v *ValidatorAddr) loadComplete(sl *cell.Slice) bool {
+	if !hasCompleteValidatorAddr(sl) {
+		return false
+	}
+
+	_ = sl.SkipBits(40)
+	var keys [64]byte
+	_ = sl.LoadSliceInto(keys[:32], 256)
+	v.Weight = sl.MustLoadUInt(64)
+	_ = sl.LoadSliceInto(keys[32:], 256)
+	v.PublicKey.Key = keys[:32:32]
+	v.ADNLAddr = keys[32:]
+	return true
+}
+
+func (v *Validator) loadComplete(sl *cell.Slice) bool {
+	const size = 8 + 32 + 256 + 64
+	if sl.BitsLeft() < size || sl.MustPreloadUInt(40) != 0x538e81278a {
+		return false
+	}
+
+	_ = sl.SkipBits(40)
+	v.PublicKey.Key = sl.MustLoadSlice(256)
+	v.Weight = sl.MustLoadUInt(64)
+	return true
+}
+
 type SigPubKeyED25519 struct {
 	_   Magic  `tlb:"#8e81278a"`
 	Key []byte `tlb:"bits 256"`
