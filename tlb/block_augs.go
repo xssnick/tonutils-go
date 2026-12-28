@@ -1268,31 +1268,30 @@ func (AugOutMsgDescr) EmptyExtra(dst *cell.Builder) error {
 	return nil
 }
 
-func (a AugOutMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
-	var v, tagView cell.Slice
-	value.CopyInto(&v)
-	v.CopyInto(&tagView)
-
-	tag3, err := tagView.LoadUInt(3)
+func preloadOutMsgTag(value *cell.Slice) (uint64, error) {
+	tag, err := value.PreloadUInt(3)
 	if err != nil {
-		return fmt.Errorf("failed to load out msg tag: %w", err)
+		return 0, fmt.Errorf("failed to load out msg tag: %w", err)
 	}
-	tag := tag3
-	tagBits := uint(3)
-	switch tag3 {
+
+	switch tag {
 	case 0b110: // msg_export_deq$1100 / msg_export_deq_short$1101
-		tagBits = 4
-	case 0b101:
-		// Dispatch-queue variants msg_export_new_defer$10100 and
-		// msg_export_deferred_tr$10101 use five-bit tags.
-		tagBits = 5
+		tag, err = value.PreloadUInt(4)
+	case 0b101: // msg_export_new_defer$10100 / msg_export_deferred_tr$10101
+		tag, err = value.PreloadUInt(5)
 	}
-	if tagBits != 3 {
-		v.CopyInto(&tagView)
-		tag, err = tagView.LoadUInt(tagBits)
-		if err != nil {
-			return fmt.Errorf("failed to load out msg long tag: %w", err)
-		}
+	if err != nil {
+		return 0, fmt.Errorf("failed to load out msg long tag: %w", err)
+	}
+	return tag, nil
+}
+
+func (a AugOutMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
+	var v cell.Slice
+	value.CopyInto(&v)
+	tag, err := preloadOutMsgTag(&v)
+	if err != nil {
+		return err
 	}
 
 	zero := func(needBits uint, needRefs int) error {
@@ -1306,9 +1305,6 @@ func (a AugOutMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 	}
 
 	exported := func() error {
-		if _, err = v.LoadUInt(tagBits); err != nil {
-			return err
-		}
 		if v.RefsNum() < 2 {
 			return fmt.Errorf("out msg with tag %b must have 2 refs", tag)
 		}

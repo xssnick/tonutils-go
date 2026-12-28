@@ -87,14 +87,9 @@ type Block struct {
 	Extra       *BlockExtra `tlb:"^"`
 }
 
-// ListTransactions returns all transactions in the block using cell.DefaultDictWalkBudget.
-func (b *Block) ListTransactions() ([]*Transaction, error) {
-	budget := cell.DefaultDictWalkBudget
-	return b.ListTransactionsWithBudget(&budget)
-}
-
-// ListTransactionsWithBudget shares the visit budget across account blocks and their transaction dictionaries.
-func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Transaction, error) {
+// Read only the HashmapAugE root. Traversals skip leaf extras themselves
+// and don't need to materialize the block-wide fee total.
+func (b *Block) accountBlockDict() (*cell.Dictionary, error) {
 	if b == nil {
 		return nil, fmt.Errorf("block is nil")
 	}
@@ -102,8 +97,8 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 		return nil, fmt.Errorf("block has no shard account blocks")
 	}
 
-	accounts, err := b.Extra.ShardAccountBlocks.BeginParse()
-	if err != nil {
+	var accounts cell.Slice
+	if err := b.Extra.ShardAccountBlocks.BeginParseInto(&accounts); err != nil {
 		return nil, fmt.Errorf("failed to load shard account blocks: %w", err)
 	}
 
@@ -112,18 +107,33 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 		return nil, fmt.Errorf("failed to load shard account blocks root flag: %w", err)
 	}
 	if !hasAccounts {
-		return []*Transaction{}, nil
+		return cell.NewDict(256), nil
 	}
 
 	root, err := accounts.LoadRefCell()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load shard account blocks root: %w", err)
 	}
+	return root.AsDict(256), nil
+}
+
+// ListTransactions returns all transactions in the block using cell.DefaultDictWalkBudget.
+func (b *Block) ListTransactions() ([]*Transaction, error) {
+	budget := cell.DefaultDictWalkBudget
+	return b.ListTransactionsWithBudget(&budget)
+}
+
+// ListTransactionsWithBudget shares the visit budget across account blocks and their transaction dictionaries.
+func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Transaction, error) {
+	accounts, err := b.accountBlockDict()
+	if err != nil {
+		return nil, err
+	}
 
 	// Charge the entire account dictionary before any nested transaction
 	// walks. Keep just the value cursors, without building 256-bit key cells.
 	var accountValues []cell.Slice
-	err = root.AsDict(256).ForEachRawWithBudget(budget, false, func(_ []byte, value cell.Slice) error {
+	err = accounts.ForEachRawWithBudget(budget, false, func(_ []byte, value cell.Slice) error {
 		accountValues = append(accountValues, value)
 		return nil
 	})
@@ -131,11 +141,39 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 		return nil, fmt.Errorf("failed to load account blocks: %w", err)
 	}
 
-	txList := make([]*Transaction, 0)
+	// Every account block has at least one transaction.
+	txList := make([]*Transaction, 0, len(accountValues))
+	add := func(raw *cell.Cell) error {
+		tx := new(Transaction)
+		if err := Parse(tx, raw); err != nil {
+			return fmt.Errorf("failed to load tx from cell: %w", err)
+		}
+
+		// With pruned children only the level-0 hash is the original one.
+		tx.Hash = raw.Hash(0)
+		txList = append(txList, tx)
+		return nil
+	}
+
 	for i := range accountValues {
 		value := &accountValues[i]
 		if err = skipCurrencyCollectionBoundary(value); err != nil {
 			return nil, fmt.Errorf("failed to load account block fees: %w", err)
+		}
+
+		// Look past acc_trans#5 and the address. Anything but an inline leaf
+		// is left untouched for the full reader below.
+		body := *value
+		tag, tagErr := body.LoadUInt(4)
+		if tagErr == nil && tag == 5 && body.SkipBits(256) == nil && hasInlineTransaction(&body) {
+			_, raw, err := loadInlineTransaction(&body, budget)
+			if err != nil {
+				return nil, fmt.Errorf("failed to load account transactions: %w", err)
+			}
+			if err = add(raw); err != nil {
+				return nil, err
+			}
+			continue
 		}
 
 		var accountBlock AccountBlock
@@ -156,25 +194,13 @@ func (b *Block) ListTransactionsWithBudget(budget *cell.DictWalkBudget) ([]*Tran
 				return nil
 			}
 
-			if err := skipCurrencyCollectionBoundary(&value); err != nil {
-				txErr = fmt.Errorf("failed to load tx fees: %w", err)
-				return nil
-			}
-
-			txCell, err := value.LoadRefCell()
+			raw, err := loadBlockTransactionRef(&value)
 			if err != nil {
-				txErr = fmt.Errorf("failed to load tx ref: %w", err)
+				txErr = err
 				return nil
 			}
 
-			var tx Transaction
-			if err = Parse(&tx, txCell); err != nil {
-				txErr = fmt.Errorf("failed to load tx from cell: %w", err)
-				return nil
-			}
-
-			tx.Hash = txCell.Hash()
-			txList = append(txList, &tx)
+			txErr = add(raw)
 			return nil
 		})
 		if err != nil {
