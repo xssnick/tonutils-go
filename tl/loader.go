@@ -94,12 +94,13 @@ var _structInfoTableTLNames = map[string]*structInfo{}
 
 type unregisteredTL struct{}
 
-func finalizeStructInfoReference(si *structInfo) {
+func finalizeStructInfoReference(si *structInfo, refreshAll bool) {
 	si.finalized = true
 
 	if len(si.tlName) > 0 {
 		siCached := _structInfoTableTLNames[si.tlName]
 		if siCached != nil {
+			refreshAll = true
 			if siCached.finalized {
 				Logger("TL struct names conflict: " + si.tp.String() + " and " + siCached.tp.String() + " (" + si.tlName + ")")
 			}
@@ -115,6 +116,7 @@ func finalizeStructInfoReference(si *structInfo) {
 	if siType == nil {
 		_structInfoTable[si.tp.String()] = si
 	} else if siType != si {
+		refreshAll = true
 		*siType = *si
 	}
 
@@ -122,10 +124,15 @@ func finalizeStructInfoReference(si *structInfo) {
 	if siTypeByType == nil {
 		_structInfoTableByType[si.tp] = si
 	} else if siTypeByType != si {
+		refreshAll = true
 		*siTypeByType = *si
 	}
 
-	precomputeMinimumWireSizes()
+	if refreshAll {
+		precomputeMinimumWireSizes(nil)
+	} else {
+		precomputeMinimumWireSizes(si)
+	}
 }
 
 func getStructInfoReference(t reflect.Type) *structInfo {
@@ -181,6 +188,9 @@ func RegisterWithFabric(typ any, tl string, fab func() reflect.Value) uint32 {
 
 	t := reflect.TypeOf(typ)
 
+	// A pre-existing placeholder may already participate in the cached
+	// sizes of any number of registered parents.
+	refreshAll := _structInfoTableByType[t] != nil
 	si := getStructInfoReference(t)
 	if si.finalized {
 		panic(fmt.Errorf("tl object has already been registered with type %s", t.String()))
@@ -243,7 +253,7 @@ func RegisterWithFabric(typ any, tl string, fab func() reflect.Value) uint32 {
 		}
 	}
 
-	finalizeStructInfoReference(si)
+	finalizeStructInfoReference(si, refreshAll)
 
 	if len(tl) > 0 {
 		Logger("TL Registered:", hex.EncodeToString(si.id), tl)

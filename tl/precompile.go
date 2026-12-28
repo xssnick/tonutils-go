@@ -877,18 +877,23 @@ func collectStructInfos(si *structInfo, seen map[*structInfo]struct{}, infos *[]
 	}
 }
 
-func precomputeMinimumWireSizes() {
-	// A registration can resolve placeholders referenced by structs that were
-	// finalized earlier, so refresh the compiled graph while initMx is held.
-	known := len(_structInfoTableByType) + len(_structInfoTableTLNames)
-	seen := make(map[*structInfo]struct{}, known)
-	infos := make([]*structInfo, 0, known)
-
-	for _, si := range _structInfoTableByType {
-		collectStructInfos(si, seen, &infos)
-	}
-	for _, si := range _structInfoTableTLNames {
-		collectStructInfos(si, seen, &infos)
+// A new type without a previous type or name reference cannot change
+// existing sizes. When a registration resolves or replaces a reference,
+// refresh every root, including parents reached via vector elements.
+func precomputeMinimumWireSizes(root *structInfo) {
+	var infos []*structInfo
+	if root != nil {
+		collectStructInfos(root, map[*structInfo]struct{}{}, &infos)
+	} else {
+		known := len(_structInfoTableByType) + len(_structInfoTableTLNames)
+		seen := make(map[*structInfo]struct{}, known)
+		infos = make([]*structInfo, 0, known)
+		for _, si := range _structInfoTableByType {
+			collectStructInfos(si, seen, &infos)
+		}
+		for _, si := range _structInfoTableTLNames {
+			collectStructInfos(si, seen, &infos)
+		}
 	}
 
 	for _, si := range infos {

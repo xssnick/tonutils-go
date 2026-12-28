@@ -1,6 +1,7 @@
 package tl
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -10,8 +11,13 @@ type TwoCells struct {
 	Cells []*cell.Cell `tl:"cell 2"`
 }
 
+type OptionalTwoCells struct {
+	Cells []*cell.Cell `tl:"cell optional 2"`
+}
+
 func init() {
 	Register(TwoCells{}, "test.twoCells cells:bytes = test.TwoCells")
+	Register(OptionalTwoCells{}, "")
 }
 
 // The number of roots is what a peer sends, so another one than the schema names
@@ -25,12 +31,27 @@ func TestParseRefusesAnotherNumberOfCells(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		var parsed TwoCells
-		if _, err = Parse(&parsed, data, false); (err == nil) != (count == 2) {
-			t.Fatalf("%d cells for a field of two: %v", count, err)
+		for _, parse := range []func(Serializable, []byte, bool) ([]byte, error){Parse, ParseNoCopy} {
+			var required TwoCells
+			var optional OptionalTwoCells
+			for _, dst := range []Serializable{&required, &optional} {
+				rest, err := parse(dst, data, false)
+				if count == 2 {
+					if err != nil || len(rest) != 0 {
+						t.Fatalf("%T: two cells, rest %x, err %v", dst, rest, err)
+					}
+				} else if err == nil || !strings.HasSuffix(err.Error(), "want 2") {
+					t.Fatalf("%T: %d cells for a field of two: %v", dst, count, err)
+				}
+			}
+			if count == 2 && (len(required.Cells) != 2 || len(optional.Cells) != 2) {
+				t.Fatal("unexpected root count")
+			}
 		}
-		if err == nil && len(parsed.Cells) != 2 {
-			t.Fatalf("two cells were read as %d", len(parsed.Cells))
-		}
+	}
+
+	var opt OptionalTwoCells
+	if rest, err := Parse(&opt, []byte{0, 0, 0, 0}, false); err != nil || len(rest) != 0 || opt.Cells != nil {
+		t.Fatalf("omitted optional cells: %v", err)
 	}
 }
