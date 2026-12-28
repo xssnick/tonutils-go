@@ -5,12 +5,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"github.com/xssnick/tonutils-go/address"
-	"github.com/xssnick/tonutils-go/tvm/cell"
 	"math/big"
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 type V3 struct {
@@ -93,35 +94,9 @@ func (v *V3) RunGetMethod(ctx context.Context, addr *address.Address, method str
 		LastTransactionId *TransactionID   `json:"last_transaction_id"`
 	}
 
-	var stk = []stackElementV3{}
-	for _, a := range stack {
-		switch val := a.(type) {
-		case *cell.Cell:
-			stk = append(stk, stackElementV3{
-				Type:  "cell",
-				Value: json.RawMessage(strconv.Quote(base64.StdEncoding.EncodeToString(val.ToBOC()))),
-			})
-		case *cell.Slice:
-			stk = append(stk, stackElementV3{
-				Type:  "slice",
-				Value: json.RawMessage(strconv.Quote(base64.StdEncoding.EncodeToString(val.MustToCell().ToBOC()))),
-			})
-		case *address.Address:
-			stk = append(stk, stackElementV3{
-				Type:  "slice",
-				Value: json.RawMessage(strconv.Quote(base64.StdEncoding.EncodeToString(cell.BeginCell().MustStoreAddr(val).EndCell().ToBOC()))),
-			})
-		case *big.Int:
-			if val == nil {
-				return nil, fmt.Errorf("nil big.Int")
-			}
-			stk = append(stk, stackElementV3{
-				Type:  "num",
-				Value: json.RawMessage(strconv.Quote("0x" + val.Text(16))),
-			})
-		default:
-			return nil, fmt.Errorf("unsupported stack element type")
-		}
+	stk, err := encodeStackV3(stack)
+	if err != nil {
+		return nil, err
 	}
 
 	res, err := V3PostCall[runGetMethodResult](ctx, v, "runGetMethod", runGetMethodRequest{
@@ -146,6 +121,40 @@ func (v *V3) RunGetMethod(ctx context.Context, addr *address.Address, method str
 		BlockId:           res.BlockId,
 		LastTransactionId: res.LastTransactionId,
 	}, nil
+}
+
+func encodeStackV3(stack []any) ([]stackElementV3, error) {
+	stk := make([]stackElementV3, len(stack))
+	for i, item := range stack {
+		var c *cell.Cell
+		switch v := item.(type) {
+		case *cell.Cell:
+			stk[i].Type = "cell"
+			c = v
+		case *cell.Slice:
+			stk[i].Type = "slice"
+			c = v.MustToCell()
+		case *address.Address:
+			stk[i].Type = "slice"
+			c = cell.BeginCell().MustStoreAddr(v).EndCell()
+		case *big.Int:
+			if v == nil {
+				return nil, fmt.Errorf("nil big.Int")
+			}
+			stk[i].Type = "num"
+			stk[i].Value = strconv.AppendQuote(nil, "0x"+v.Text(16))
+			continue
+		default:
+			return nil, fmt.Errorf("unsupported stack element type")
+		}
+
+		raw, err := c.MarshalJSON()
+		if err != nil {
+			return nil, err
+		}
+		stk[i].Value = raw
+	}
+	return stk, nil
 }
 
 func parseStackV3(stack []stackElementV3) ([]any, error) {

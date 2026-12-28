@@ -605,7 +605,12 @@ func (c *Cell) UnmarshalJSON(bytes []byte) error {
 }
 
 func (c *Cell) MarshalJSON() ([]byte, error) {
-	return []byte(strconv.Quote(base64.StdEncoding.EncodeToString(c.ToBOC()))), nil
+	// Standard base64 contains no characters that need JSON escaping.
+	boc := c.ToBOC()
+	out := make([]byte, base64.StdEncoding.EncodedLen(len(boc))+2)
+	out[0], out[len(out)-1] = '"', '"'
+	base64.StdEncoding.Encode(out[1:], boc)
+	return out, nil
 }
 
 func (c *Cell) String() string {

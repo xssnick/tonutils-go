@@ -597,7 +597,7 @@ func (v *V2) RunGetMethod(ctx context.Context, addr *address.Address, method str
 		LastTransactionId *TransactionID `json:"last_transaction_id"`
 	}
 
-	var stk = [][]string{}
+	stk := make([][]string, 0, len(stack))
 	for _, a := range stack {
 		switch val := a.(type) {
 		case *cell.Cell:
