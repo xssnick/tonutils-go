@@ -127,7 +127,10 @@ func (a *Address) StringRaw() string {
 	case NoneAddress:
 		return "NONE"
 	case StdAddress:
-		return strconv.Itoa(int(a.workchain)) + ":" + hex.EncodeToString(a.data)
+		var buf [69]byte // "-128:" plus a 256-bit account ID in hex
+		dst := strconv.AppendInt(buf[:0], int64(a.workchain), 10)
+		dst = append(dst, ':')
+		return string(hex.AppendEncode(dst, a.data))
 	default:
 		return "NOT_SUPPORTED"
 	}
@@ -138,10 +141,9 @@ func (a *Address) String() string {
 	case NoneAddress:
 		return "NONE"
 	case StdAddress:
-		var address [36]byte
-		copy(address[0:34], a.prepareChecksumData())
-		binary.BigEndian.PutUint16(address[34:], crc16.ChecksumXMODEM(address[:34]))
-		return base64.RawURLEncoding.EncodeToString(address[:])
+		var encoded [48]byte
+		a.encodeStandard(encoded[:])
+		return string(encoded[:])
 	case ExtAddress:
 		address := make([]byte, 1+4+len(a.data))
 
@@ -164,8 +166,22 @@ func (a *Address) String() string {
 	}
 }
 
+func (a *Address) encodeStandard(dst []byte) {
+	var raw [36]byte
+	copy(raw[:34], a.prepareChecksumData())
+	binary.BigEndian.PutUint16(raw[34:], crc16.ChecksumXMODEM(raw[:34]))
+	base64.RawURLEncoding.Encode(dst, raw[:])
+}
+
 func (a *Address) MarshalJSON() ([]byte, error) {
-	return []byte(fmt.Sprintf("%q", a.String())), nil
+	// Standard addresses always encode to 48 URL-safe base64 characters.
+	if a.addrType == StdAddress {
+		out := make([]byte, 50)
+		out[0], out[49] = '"', '"'
+		a.encodeStandard(out[1:49])
+		return out, nil
+	}
+	return strconv.AppendQuote(nil, a.String()), nil
 }
 
 func (a *Address) UnmarshalJSON(data []byte) error {
@@ -297,25 +313,30 @@ func ParseAddr(addr string) (*Address, error) {
 }
 
 func ParseRawAddr(addr string) (*Address, error) {
-	addrParts := strings.SplitN(addr, ":", 2)
-	if len(addrParts) != 2 {
+	chain, account, ok := strings.Cut(addr, ":")
+	if !ok {
 		return nil, fmt.Errorf("invalid address format")
 	}
 
-	data, err := hex.DecodeString(addrParts[1])
-	if err != nil {
-		return nil, err
-	}
-
-	if len(data) != 32 {
+	if len(account) != 64 {
+		// Preserve the original precedence of malformed hex and length errors.
+		if _, err := hex.DecodeString(account); err != nil {
+			return nil, err
+		}
 		return nil, errors.New("incorrect address data length")
 	}
 
-	wc, err := strconv.ParseInt(addrParts[0], 10, 8)
+	a, data := NewStdAddressBuffer(0, 0)
+	if _, err := hex.Decode(data, []byte(account)); err != nil {
+		return nil, err
+	}
+
+	wc, err := strconv.ParseInt(chain, 10, 8)
 	if err != nil {
 		return nil, err
 	}
-	return NewAddress(0, byte(wc), data), nil
+	a.workchain = int32(wc)
+	return a, nil
 }
 
 func (a *Address) Checksum() uint16 {
