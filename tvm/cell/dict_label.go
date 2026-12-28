@@ -75,6 +75,45 @@ func dictDataWord(data []byte, bit uint) uint64 {
 	return word
 }
 
+// dictValueOffset skips a label when a walk needs only its length and
+// the payload position. Ordinary, untraced nodes have no load side effects.
+// A truncated or unsupported header must go to the usual parser, which
+// preserves the exact error and handles longer unary runs.
+func dictValueOffset(c *Cell, remaining uint) (length, end uint, ok bool) {
+	if c.flags&(cellFlagLazy|cellFlagSpecial) != 0 || c.bitsSz < 2 || remaining > maxDictKeyBits {
+		return 0, 0, false
+	}
+	if meta := c.meta; meta != nil && (meta.trace != nil || meta.viewLevel != 0) {
+		return 0, 0, false
+	}
+	if c.data[0]>>6 == 0 {
+		return 0, 2, true
+	}
+
+	// Long and repeated-bit headers take at most 13 bits.
+	word := uint16(c.data[0]) << 8
+	if len(c.data) >= 2 {
+		word |= uint16(c.data[1])
+	}
+	switch word >> 14 {
+	case 1: // hml_short
+		length = uint(bits.LeadingZeros16(^(word << 1)))
+		if length == 15 {
+			return 0, 0, false
+		}
+		end = 2 + 2*length
+	case 2: // hml_long
+		width := dictLabelSizeBits(remaining)
+		length = uint(word << 2 >> (16 - width))
+		end = 2 + width + length
+	default: // hml_same
+		width := dictLabelSizeBits(remaining)
+		length = uint(word << 3 >> (16 - width))
+		end = 3 + width
+	}
+	return length, end, length <= remaining && end <= uint(c.bitsSz)
+}
+
 // readLabelView has validated the label length against the remaining key.
 func dictLabelMatchesKey(label, key *Slice, size uint) bool {
 	if size > maxDictKeyBits {

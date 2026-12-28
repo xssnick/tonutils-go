@@ -204,12 +204,36 @@ func (d *AugmentedDictionary) ForEachValueExtra(fn func(value, extra *Slice) (bo
 		return nil
 	}
 	root := d.root.withTraceCombined(d.trace)
-	_, err := forEachDictLeafValue(root, d.keySz, func(leaf *Slice) (bool, error) {
-		value, extra, err := d.decomposeValueExtra(leaf)
+	_, err := forEachDictLeafValue(root, d.keySz, func(leaf Slice) (bool, error) {
+		value, extra, err := d.decomposeValueExtra(&leaf)
 		if err != nil {
 			return false, err
 		}
 		return fn(value, extra)
+	})
+	return err
+}
+
+// ForEachValueBorrowed visits leaf values in unsigned key order without
+// building keys or returning the augmentation. The callback may consume
+// its slice but must not retain it. Returning an error stops the walk.
+func (d *AugmentedDictionary) ForEachValueBorrowed(fn func(Slice) error) error {
+	if d == nil || d.root == nil || fn == nil {
+		return nil
+	}
+
+	root := d.root.withTraceCombined(d.trace)
+
+	// Reuse the cursor passed through the SkipExtra interface so it escapes only once per walk.
+	var value Slice
+	_, err := forEachDictLeafValue(root, d.keySz, func(leaf Slice) (bool, error) {
+		value = leaf
+		if err := d.skipExtra(&value); err != nil {
+			return false, err
+		}
+
+		err := fn(value)
+		return err == nil, err
 	})
 	return err
 }

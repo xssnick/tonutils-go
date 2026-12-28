@@ -91,19 +91,26 @@ func TestAugmentedDictionary_ForEachValueExtraMatchesIterator(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var gotValues []uint64
-	var gotExtras []uint64
+	// Retain both cursors until the walk ends. Advancing one cursor
+	// must not change its partner or any later callback's result.
+	var pairs [][2]*Slice
 	err = dict.ForEachValueExtra(func(value, extra *Slice) (bool, error) {
-		ref, err := value.LoadRefCell()
-		if err != nil {
-			return false, err
-		}
-		gotValues = append(gotValues, ref.MustBeginParse().MustLoadUInt(64))
-		gotExtras = append(gotExtras, extra.MustLoadUInt(8))
+		pairs = append(pairs, [2]*Slice{value, extra})
 		return true, nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var gotValues []uint64
+	var gotExtras []uint64
+	for _, pair := range pairs {
+		value, extra := pair[0], pair[1]
+		ref, err := value.LoadRefCell()
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotValues = append(gotValues, ref.MustBeginParse().MustLoadUInt(64))
+		gotExtras = append(gotExtras, extra.MustLoadUInt(8))
 	}
 
 	if !equalUint64Slices(gotValues, expectedValues) {

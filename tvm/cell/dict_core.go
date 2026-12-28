@@ -252,6 +252,32 @@ func (n *fixedDictNode) resolveSpecialNode(remaining uint, trace *Trace, resolve
 }
 
 func parseFixedDictNodeWithTrace(branch *Cell, remaining uint, trace *Trace) (fixedDictNode, error) {
+	// An ordinary untraced node needs neither a load nor a notification, so
+	// its header is enough to place the label and the payload.
+	if trace == nil {
+		if length, end, ok := dictValueOffset(branch, remaining); ok {
+			label := Slice{cell: branch, bitStart: uint16(end - length), bitEnd: uint16(end)}
+			if branch.data[0]>>6 == 3 { // hml_same stores one bit of the label
+				label = Slice{cell: dictSameZerosCell, bitEnd: uint16(length)}
+				if branch.data[0]&0x20 != 0 {
+					label.cell = dictSameOnesCell
+				}
+			}
+
+			refs := uint8(branch.refsCount())
+			return fixedDictNode{
+				cell:     branch,
+				refView:  cellRefView{cell: branch, refCnt: refs},
+				loader:   Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: refs},
+				label:    label,
+				labelLen: length,
+			}, nil
+		}
+	}
+	return parseFixedDictNodeGeneric(branch, remaining, trace)
+}
+
+func parseFixedDictNodeGeneric(branch *Cell, remaining uint, trace *Trace) (fixedDictNode, error) {
 	var loader Slice
 	if err := branch.BeginParseIntoWithTrace(&loader, trace); err != nil {
 		return fixedDictNode{}, err

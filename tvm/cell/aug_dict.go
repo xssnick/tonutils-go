@@ -1384,8 +1384,10 @@ func (d *AugmentedDictionary) decomposeValueExtra(valueExtra *Slice) (*Slice, *S
 	if valueExtra == nil {
 		return nil, nil, ErrNoSuchKeyInDict
 	}
-	value := new(Slice)
-	extra := new(Slice)
+	// Both cursors view the same original leaf, but callers may keep
+	// either one. Give the pair a fresh shared allocation for each leaf.
+	pair := new([2]Slice)
+	value, extra := &pair[0], &pair[1]
 	if err := d.decomposeValueExtraInto(valueExtra, value, extra); err != nil {
 		return nil, nil, err
 	}

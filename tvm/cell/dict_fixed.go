@@ -1079,20 +1079,27 @@ func (c *Slice) CountInlineDictLeaves(keySz uint) (int, error) {
 // forEachDictLeafValue walks the leaves in key order handing each raw leaf
 // value (extra included for augmented dicts) to fn, without building key
 // cells. fn returns false to stop the walk early.
-func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value *Slice) (bool, error)) (bool, error) {
-	node, err := parseFixedDictNode(branch, remaining)
-	if err != nil {
-		return false, err
+func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value Slice) (bool, error)) (bool, error) {
+	var view Slice
+	length, end, ok := dictValueOffset(branch, remaining)
+	if ok {
+		view = Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
+	} else {
+		node, err := parseFixedDictNode(branch, remaining)
+		if err != nil {
+			return false, err
+		}
+		if err = node.rejectSpecial("dict"); err != nil {
+			return false, err
+		}
+		length, view = node.labelLen, node.loader
 	}
-	if err = node.rejectSpecial("dict"); err != nil {
-		return false, err
-	}
-	if node.isLeaf(remaining) {
-		return fn(node.value())
+	if length == remaining {
+		return fn(view)
 	}
 
-	childRemaining := node.nextKeyBits(remaining)
-	left, err := node.ref(0)
+	childRemaining := remaining - length - 1
+	left, err := view.peekRefCellAt(0)
 	if err != nil {
 		return false, err
 	}
@@ -1100,7 +1107,7 @@ func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value *Slice) (b
 	if err != nil || !cont {
 		return cont, err
 	}
-	right, err := node.ref(1)
+	right, err := view.peekRefCellAt(1)
 	if err != nil {
 		return false, err
 	}
@@ -1108,6 +1115,27 @@ func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value *Slice) (b
 }
 
 func countFixedDictLeaves(root *Cell, remaining uint) (int, error) {
+	if length, _, ok := dictValueOffset(root, remaining); ok {
+		if length == remaining {
+			return 1, nil
+		}
+		if root.refsCount() >= 2 {
+			next := remaining - length - 1
+			left, err := countFixedDictLeaves(root.refs[0], next)
+			if err != nil {
+				return 0, err
+			}
+			right, err := countFixedDictLeaves(root.refs[1], next)
+			if err != nil {
+				return 0, err
+			}
+			return left + right, nil
+		}
+	}
+	return countFixedDictLeavesGeneric(root, remaining)
+}
+
+func countFixedDictLeavesGeneric(root *Cell, remaining uint) (int, error) {
 	node, err := parseFixedDictNode(root, remaining)
 	if err != nil {
 		return 0, err
@@ -1180,6 +1208,32 @@ func countFixedDictLeavesResolved(root *Cell, remaining uint, walk dictWalk) (in
 }
 
 func forEachPlainDictRefValue(branch *Cell, remaining uint, fn func(value *Cell) error, resolver DictSpecialResolver) (int, error) {
+	if length, end, ok := dictValueOffset(branch, remaining); ok && end == uint(branch.bitsSz) {
+		if length == remaining && branch.refsCount() == 1 {
+			if fn != nil {
+				if err := fn(branch.refs[0]); err != nil {
+					return 0, err
+				}
+			}
+			return 1, nil
+		}
+		if length < remaining && branch.refsCount() == 2 {
+			next := remaining - length - 1
+			left, err := forEachPlainDictRefValue(branch.refs[0], next, fn, resolver)
+			if err != nil {
+				return 0, err
+			}
+			right, err := forEachPlainDictRefValue(branch.refs[1], next, fn, resolver)
+			if err != nil {
+				return 0, err
+			}
+			return left + right, nil
+		}
+	}
+	return forEachPlainDictRefValueGeneric(branch, remaining, fn, resolver)
+}
+
+func forEachPlainDictRefValueGeneric(branch *Cell, remaining uint, fn func(value *Cell) error, resolver DictSpecialResolver) (int, error) {
 	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
 	if err != nil {
 		return 0, err

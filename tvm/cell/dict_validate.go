@@ -27,7 +27,25 @@ func validatePlainDictNode(c *Cell, keySz uint) error {
 	if c == nil {
 		return fmt.Errorf("dict branch is nil")
 	}
+	if length, end, ok := dictValueOffset(c, keySz); ok {
+		if length == keySz {
+			return nil
+		}
+		if end == uint(c.bitsSz) && c.refsCount() == 2 {
+			next := keySz - length - 1
+			if err := validatePlainDictNode(c.refs[0], next); err != nil {
+				return fmt.Errorf("invalid left branch: %w", err)
+			}
+			if err := validatePlainDictNode(c.refs[1], next); err != nil {
+				return fmt.Errorf("invalid right branch: %w", err)
+			}
+			return nil
+		}
+	}
+	return validatePlainDictNodeGeneric(c, keySz)
+}
 
+func validatePlainDictNodeGeneric(c *Cell, keySz uint) error {
 	node, err := parseFixedDictNode(c, keySz)
 	if err != nil {
 		return err

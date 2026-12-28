@@ -1383,6 +1383,40 @@ func walkDictEntries(leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned boo
 		return err
 	}
 
+	if length, end, ok := dictValueOffset(c, leftKeySz); ok && (length == leftKeySz || c.refsCount() >= 2) {
+		// Header and payload bounds were checked by dictValueOffset.
+		// A repeated label stores one bit, all others end in the key bits.
+		if length != 0 {
+			var err error
+			if c.data[0]>>6 == 3 {
+				err = keyPrefix.StoreSameBit(c.data[0]&0x20 != 0, length)
+			} else {
+				err = keyPrefix.storeBitRange(c.data, end-length, length)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if length == leftKeySz {
+			return visit(keyPrefix, Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())})
+		}
+		saved := keyPrefix.bitsSz
+		for i := 0; i < 2; i++ {
+			keyPrefix.MustStoreBoolBit(i != 0)
+			if err := walkDictEntries(leftKeySz-length-1, c.refs[i], keyPrefix, skipPruned, budget, visit); err != nil {
+				return err
+			}
+			keyPrefix.truncateBits(saved)
+		}
+		return nil
+	}
+
+	return walkDictEntriesGeneric(leftKeySz, c, keyPrefix, skipPruned, budget, visit)
+}
+
+// The caller already charged this node. Keep special resolution, traces and
+// partial callbacks on malformed forks in the original order.
+func walkDictEntriesGeneric(leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool, budget *DictWalkBudget, visit func(*Builder, Slice) error) error {
 	if c.IsSpecial() && (!c.IsLazy() || skipPruned) {
 		if skipPruned && c.GetType() == PrunedCellType {
 			// ignore pruned keys
