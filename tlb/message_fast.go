@@ -202,7 +202,8 @@ func storeMaybeStateInitEitherAs(builder *cell.Builder, state *StateInit, choice
 		if err = builder.StoreBoolBit(false); err != nil {
 			return err
 		}
-		return builder.StoreBuilder(stateCell.ToBuilder())
+		var stateBuilder cell.Builder
+		return builder.StoreBuilder(stateCell.ToBuilderInto(&stateBuilder))
 	}
 
 	if err = builder.StoreBoolBit(true); err != nil {
@@ -232,6 +233,9 @@ func loadMessageBody(loader *cell.Slice) (*cell.Cell, error) {
 
 func storeMessageBodyAs(builder *cell.Builder, body *cell.Cell, choice eitherChoice) error {
 	if body == nil {
+		if choice != eitherRef {
+			return builder.StoreBoolBit(false)
+		}
 		body = cell.BeginCell().EndCell()
 	}
 
@@ -243,7 +247,8 @@ func storeMessageBodyAs(builder *cell.Builder, body *cell.Cell, choice eitherCho
 		if err := builder.StoreBoolBit(false); err != nil {
 			return err
 		}
-		return builder.StoreBuilder(body.ToBuilder())
+		var bodyBuilder cell.Builder
+		return builder.StoreBuilder(body.ToBuilderInto(&bodyBuilder))
 	}
 
 	if err := builder.StoreBoolBit(true); err != nil {

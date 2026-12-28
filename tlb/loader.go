@@ -32,7 +32,14 @@ type Marshaller interface {
 	ToCell() (*cell.Cell, error)
 }
 
-var tagSettingsCache sync.Map
+// Cache immutable metadata per type so both codecs can iterate fields
+// with a single lookup, including nested structs.
+type codecField struct {
+	field    reflect.StructField
+	settings []string
+}
+
+var codecFields sync.Map // reflect.Type -> []codecField
 
 type magicInfo struct {
 	bits  uint
@@ -42,15 +49,20 @@ type magicInfo struct {
 var magicCache sync.Map
 var allowedTypesCache sync.Map
 
-func cachedTagSettings(tag reflect.StructTag) []string {
-	if cached, ok := tagSettingsCache.Load(tag); ok {
-		return cached.([]string)
+func fieldsFor(t reflect.Type) []codecField {
+	if fields, ok := codecFields.Load(t); ok {
+		return fields.([]codecField)
 	}
 
-	value := strings.TrimSpace(tag.Get("tlb"))
-	settings := strings.Split(value, " ")
-	cached, _ := tagSettingsCache.LoadOrStore(tag, settings)
-	return cached.([]string)
+	fields := make([]codecField, t.NumField())
+	for i := range fields {
+		f := t.Field(i)
+		tag := strings.TrimSpace(f.Tag.Get("tlb"))
+		fields[i] = codecField{f, strings.Split(tag, " ")}
+	}
+
+	actual, _ := codecFields.LoadOrStore(t, fields)
+	return actual.([]codecField)
 }
 
 func cachedAllowedTypes(settings []string, fieldName string) []string {
@@ -244,11 +256,12 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool, b
 		return nil
 	}
 
-	for i := 0; i < rv.NumField(); i++ {
+	fields := fieldsFor(rv.Type())
+	for i := range fields {
 		loader := slice
-		structField := rv.Type().Field(i)
+		structField := &fields[i].field
 		parseType := structField.Type
-		settings := cachedTagSettings(structField.Tag)
+		settings := fields[i].settings
 		if len(settings) == 1 && settings[0] == "-" {
 			continue
 		}
@@ -394,6 +407,16 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool, b
 		}
 
 		if len(settings) == 0 || settings[0] == "." {
+			if structField.Type == coinsType {
+				// Commit only a successful read. A malformed amount still
+				// goes through the tag codec for its exact cursor and error.
+				probe := *loader
+				if amount, err := loadCoins(&probe); err == nil {
+					*loader = probe
+					*rv.Field(i).Addr().Interface().(*Coins) = amount
+					continue
+				}
+			}
 			nVal, err := structLoad(typeToLoad, loader, false, skipProofBranches, budget)
 			if err != nil {
 				return fmt.Errorf("failed to load struct for %s, err: %w", structField.Name, err)
@@ -579,7 +602,7 @@ func loadFromCell(v any, slice *cell.Slice, skipProofBranches, skipMagic bool, b
 				continue
 			}
 
-			mv, err := prepareMap(settings, structField, dict, sz, skipProofBranches, budget)
+			mv, err := prepareMap(settings, *structField, dict, sz, skipProofBranches, budget)
 			if err != nil {
 				return fmt.Errorf("failed to prepare map for %s, err: %w", structField.Name, err)
 			}
@@ -644,12 +667,13 @@ func ToCell(v any) (*cell.Cell, error) {
 
 	root := cell.BeginCell()
 
+	fields := fieldsFor(rv.Type())
 next:
-	for i := 0; i < rv.NumField(); i++ {
-		structField := rv.Type().Field(i)
+	for i := range fields {
+		structField := &fields[i].field
 		parseType := structField.Type
 		fieldVal := rv.Field(i)
-		settings := cachedTagSettings(structField.Tag)
+		settings := fields[i].settings
 		if len(settings) == 1 && settings[0] == "-" {
 			continue
 		}
@@ -726,6 +750,22 @@ next:
 				}
 			}
 
+			// The common cell tail has no nested codec. Let its existing
+			// writer choose the layout, retaining the generic code for
+			// leave constraints, maximum depth and precise error paths.
+			if structField.Type == cellType && settings[0] == "." && settings[1] == "^" &&
+				leaveBits == 0 && leaveRefs == 0 && fieldVal.CanInterface() {
+				body := fieldVal.Interface().(*cell.Cell)
+				if body == nil || body.Depth() < maxInlineCellDepth {
+					var tmp cell.Builder
+					root.CopyInto(&tmp)
+					if err := storeMessageBodyAs(&tmp, body, eitherAuto); err == nil {
+						tmp.CopyInto(root)
+						continue
+					}
+				}
+			}
+
 			// we try first option, if it is overflows then we try second
 			for x := 0; x < 2; x++ {
 				builder := cell.BeginCell()
@@ -733,7 +773,8 @@ next:
 					return nil, fmt.Errorf("failed to serialize field %s to cell as either %d: %w", structField.Name, x, err)
 				}
 
-				candidate := root.Copy()
+				var tmp cell.Builder
+				candidate := root.CopyInto(&tmp)
 				if err := candidate.StoreUInt(uint64(x), 1); err != nil {
 					if x == 0 {
 						continue
@@ -748,13 +789,10 @@ next:
 				}
 
 				if int(candidate.BitsLeft()) < leaveBits || int(candidate.RefsLeft()) < leaveRefs {
-					if x == 0 {
-						continue
-					}
 					continue
 				}
 
-				root = candidate
+				candidate.CopyInto(root)
 				continue next
 			}
 
@@ -769,7 +807,7 @@ next:
 	return root.EndCell(), nil
 }
 
-func storeField(settings []string, root *cell.Builder, structField reflect.StructField, fieldVal reflect.Value, parseType reflect.Type) error {
+func storeField(settings []string, root *cell.Builder, structField *reflect.StructField, fieldVal reflect.Value, parseType reflect.Type) error {
 	builder := root
 
 	asRef := false
@@ -808,12 +846,24 @@ func storeField(settings []string, root *cell.Builder, structField reflect.Struc
 	}
 
 	if len(settings) == 0 || settings[0] == "." {
+		// An inline amount is a VarUInteger16. Avoid building, hashing
+		// and copying an intermediate cell for a value written in place.
+		if !asRef && structField.Type == coinsType {
+			amount := fieldVal.Interface().(Coins)
+			if v := amount.nanoValue(); v.Sign() >= 0 && !tooBigForVarUint16(v) {
+				if err := storeCoins(builder, amount); err != nil {
+					return fmt.Errorf("failed to store cell to builder for %s, err: %w", structField.Name, err)
+				}
+				return nil
+			}
+		}
 		c, err := structStore(fieldVal, structField.Type.Name())
 		if err != nil {
 			return err
 		}
 
-		err = builder.StoreBuilder(c.ToBuilder())
+		var inline cell.Builder
+		err = builder.StoreBuilder(c.ToBuilderInto(&inline))
 		if err != nil {
 			return fmt.Errorf("failed to store cell to builder for %s, err: %w", structField.Name, err)
 		}
@@ -912,7 +962,7 @@ func storeField(settings []string, root *cell.Builder, structField reflect.Struc
 			dict = fieldVal.Interface().(*cell.Dictionary)
 		} else {
 			var err error
-			dict, err = prepareDict(fieldVal, settings, structField)
+			dict, err = prepareDict(fieldVal, settings, *structField)
 			if err != nil {
 				return fmt.Errorf("failed to prepare dict for %s, err: %w", structField.Name, err)
 			}
@@ -973,6 +1023,7 @@ func storeField(settings []string, root *cell.Builder, structField reflect.Struc
 }
 
 var cellType = reflect.TypeOf(&cell.Cell{})
+var coinsType = reflect.TypeFor[Coins]()
 
 func checkStringTagType(typ reflect.Type) error {
 	if typ.Kind() == reflect.String {

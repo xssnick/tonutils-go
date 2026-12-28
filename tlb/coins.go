@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strconv"
 	"strings"
 
 	"github.com/xssnick/tonutils-go/internal/bigint"
@@ -24,6 +25,8 @@ type Coins struct {
 
 var ZeroCoins = MustFromTON("0")
 
+// zeroCoinsInt is shared by all zero amounts, so they are also equal for
+// reflect.DeepEqual. It must never be modified.
 var zeroCoinsInt = new(big.Int)
 
 // Deprecated: use String
@@ -32,44 +35,53 @@ func (g Coins) TON() string {
 }
 
 func (g Coins) String() string {
-	if g.val == nil {
+	if g.val == nil || g.val.Sign() == 0 {
 		return "0"
 	}
 
-	// add sign if negative
-	sign := ""
-	val := g.val
-	if val.Sign() < 0 {
-		sign = "-"
-		val = new(big.Int).Abs(val)
+	// VarUInteger 16 fits in 37 decimal digits, plus an optional sign.
+	var digits [38]byte
+	raw := appendAmount(digits[:0], g.val)
+	if g.decimals == 0 {
+		return string(raw)
 	}
 
-	a := val.String()
-	if a == "0" {
-		return "0"
+	var buf [40]byte
+	out := buf[:0]
+	if raw[0] == '-' {
+		out = append(out, '-')
+		raw = raw[1:]
 	}
 
-	splitter := len(a) - g.decimals
-	if splitter <= 0 {
-		a = "0." + strings.Repeat("0", g.decimals-len(a)) + a
+	cut := len(raw) - g.decimals
+	if cut > 0 {
+		out = append(out, raw[:cut]...)
+		raw = raw[cut:]
 	} else {
-		// set . between lo and hi
-		a = a[:splitter] + "." + a[splitter:]
+		out = append(out, '0')
 	}
 
-	// cut last zeroes
-	for i := len(a) - 1; i >= 0; i-- {
-		if a[i] == '.' {
-			a = a[:i]
-			break
-		}
-		if a[i] != '0' {
-			a = a[:i+1]
-			break
-		}
+	for len(raw) > 0 && raw[len(raw)-1] == '0' {
+		raw = raw[:len(raw)-1]
 	}
+	if len(raw) > 0 {
+		out = append(out, '.')
+		for range -cut {
+			out = append(out, '0')
+		}
+		out = append(out, raw...)
+	}
+	return string(out)
+}
 
-	return sign + a
+func appendAmount(dst []byte, v *big.Int) []byte {
+	if v.IsUint64() {
+		return strconv.AppendUint(dst, v.Uint64(), 10)
+	}
+	if v.IsInt64() {
+		return strconv.AppendInt(dst, v.Int64(), 10)
+	}
+	return v.Append(dst, 10)
 }
 
 // Deprecated: use Nano
@@ -169,13 +181,25 @@ func FromOwnedNanoTON(val *big.Int) Coins {
 }
 
 func FromNanoTONU(val uint64) Coins {
+	if val == 0 {
+		return Coins{decimals: 9, val: zeroCoinsInt}
+	}
+
 	return Coins{
 		decimals: 9,
-		val:      new(big.Int).SetUint64(val),
+		val:      bigint.FromUint64(val),
 	}
 }
 
 func FromNanoTONStr(val string) (Coins, error) {
+	// Keep arbitrary precision, explicit signs and all errors on the
+	// original decimal path. Most RPC amounts fit in one uint64.
+	if len(val) <= 20 {
+		if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+			return FromNanoTONU(n), nil
+		}
+	}
+
 	v, ok := new(big.Int).SetString(val, 10)
 	if !ok {
 		return Coins{}, errInvalid
@@ -196,65 +220,64 @@ func FromDecimal(val string, decimals int) (Coins, error) {
 		return Coins{}, fmt.Errorf("invalid decimals")
 	}
 
-	s := strings.SplitN(val, ".", 2)
-
-	if len(s) == 0 {
+	negative := strings.HasPrefix(val, "-")
+	if negative || strings.HasPrefix(val, "+") {
+		val = val[1:]
+	}
+	whole, frac, dot := strings.Cut(val, ".")
+	if whole == "" || dot && (frac == "" || decimals == 0) {
 		return Coins{}, errInvalid
 	}
 
-	hi, ok := new(big.Int).SetString(s[0], 10)
-	if !ok {
-		return Coins{}, errInvalid
-	}
-
-	hi = hi.Mul(hi, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimals)), nil))
-
-	if len(s) == 2 {
-		loStr := s[1]
-		// big.Int SetString accepts a sign, so check that the fraction is plain digits
-		for _, sym := range loStr {
-			if sym < '0' || sym > '9' {
+	// Validate discarded digits too. Truncation is towards zero.
+	for _, part := range [...]string{whole, frac} {
+		for i := range len(part) {
+			if part[i] < '0' || part[i] > '9' {
 				return Coins{}, errInvalid
 			}
 		}
-
-		// lo can have max {decimals} digits
-		if len(loStr) > decimals {
-			loStr = loStr[:decimals]
-		}
-
-		leadZeroes := 0
-		for _, sym := range loStr {
-			if sym != '0' {
-				break
-			}
-			leadZeroes++
-		}
-
-		lo, ok := new(big.Int).SetString(loStr, 10)
-		if !ok {
-			return Coins{}, errInvalid
-		}
-
-		digits := len(lo.String()) // =_=
-		lo = lo.Mul(lo, new(big.Int).Exp(big.NewInt(10), big.NewInt(int64((decimals-leadZeroes)-digits)), nil))
-
-		// Add lo for positive numbers and subtract for negative numbers.
-		if val[0] == '-' {
-			hi = hi.Sub(hi, lo)
-		} else {
-			hi = hi.Add(hi, lo)
-		}
 	}
 
-	if tooBigForVarUint16(hi) {
+	whole = strings.TrimLeft(whole, "0")
+	frac = frac[:min(len(frac), decimals)]
+	padding := decimals - len(frac)
+	if whole == "" {
+		frac = strings.TrimLeft(frac, "0")
+	}
+	if whole == "" && frac == "" {
+		return Coins{decimals: decimals, val: zeroCoinsInt}, nil
+	}
+
+	// VarUInteger 16 holds at most 120 bits (37 decimal digits).
+	var buf [37]byte
+	if len(whole)+len(frac)+padding > len(buf) {
 		return Coins{}, fmt.Errorf("too big number for coins")
 	}
+	digits := append(buf[:0], whole...)
+	digits = append(digits, frac...)
+	for range padding {
+		digits = append(digits, '0')
+	}
 
-	return Coins{
-		decimals: decimals,
-		val:      hi,
-	}, nil
+	var amount *big.Int
+	if len(digits) <= 19 {
+		var n uint64
+		for _, d := range digits {
+			n = n*10 + uint64(d-'0')
+		}
+		amount = bigint.FromUint64(n)
+	} else {
+		// Every byte has already been checked above.
+		amount, _ = bigint.New().SetString(string(digits), 10)
+		if tooBigForVarUint16(amount) {
+			return Coins{}, fmt.Errorf("too big number for coins")
+		}
+	}
+
+	if negative {
+		amount.Neg(amount)
+	}
+	return Coins{decimals: decimals, val: amount}, nil
 }
 
 func (g *Coins) LoadFromCell(loader *cell.Slice) error {
@@ -314,7 +337,10 @@ func storeCoins(builder *cell.Builder, coins Coins) error {
 }
 
 func (g Coins) MarshalJSON() ([]byte, error) {
-	return []byte(fmt.Sprintf("%q", g.nanoValue().String())), nil
+	out := make([]byte, 1, 22)
+	out[0] = '"'
+	out = appendAmount(out, g.nanoValue())
+	return append(out, '"'), nil
 }
 
 func (g *Coins) UnmarshalJSON(data []byte) error {
