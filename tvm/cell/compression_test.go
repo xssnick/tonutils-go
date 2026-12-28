@@ -77,6 +77,21 @@ func buildStateAwareCompressionFixture(tb testing.TB) (*Cell, *Cell, []byte) {
 	return root, left, root.ToBOCWithOptions(mode31Options())
 }
 
+// Build a compressed payload without its algorithm byte for low-level tests.
+func compressWithSizeHeader(data []byte) ([]byte, error) {
+	var s compressionScratch
+	packet, err := s.packet(data, CompressionImprovedStructureLZ4)
+	if err != nil {
+		return nil, err
+	}
+	return packet[1:], nil
+}
+
+func decompressWithSizeHeader(compressed []byte, maxSize int) ([]byte, error) {
+	var work decompressionScratch
+	return work.decompressWithSizeHeader(compressed, maxSize)
+}
+
 func TestDecompressWithSizeHeaderRequiresExactSize(t *testing.T) {
 	payload := bytes.Repeat([]byte{0xAB, 0xCD, 0xEF, 0x01}, 64)
 	compressed, err := compressWithSizeHeader(payload)

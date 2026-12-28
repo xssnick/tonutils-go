@@ -6,15 +6,17 @@ import (
 	"fmt"
 	"math/big"
 	"math/bits"
-	"sort"
+	"slices"
 
 	"github.com/pierrec/lz4/v4"
 )
 
 const (
-	kDecompressedSizeBytes    = 4
-	kMUCellOrderInRoot        = 2
-	maxImprovedStructureCells = 1 << 20
+	kDecompressedSizeBytes     = 4
+	kMUCellOrderInRoot         = 2
+	maxImprovedStructureCells  = 1 << 20
+	compressionDepthBalanceTag = 9
+	maxDepthBalanceBytes       = 17 // 12 + 15*8 bits
 )
 
 type CompressionAlgorithm byte
@@ -126,9 +128,25 @@ func (w *bitWriter) WriteUint(value uint64, bits int) {
 	if bits == 0 {
 		return
 	}
-	if w.bitLen%8 == 0 && bits%8 == 0 {
-		w.ensure(bits)
 
+	w.ensure(bits)
+	start := w.bitLen / 8
+	shift := uint(w.bitLen) & 7
+	if uint(bits)+shift <= 8 {
+		w.data[start] |= byte(value<<(8-uint(bits))) >> shift
+		w.bitLen += bits
+		return
+	}
+	// A reference delta and its alignment fit in one word. As with
+	// WriteBit the remaining output is initially zero.
+	if bits <= 25 && len(w.data)-start >= 4 {
+		word := binary.BigEndian.Uint32(w.data[start:])
+		word |= uint32(value) << (32 - uint(bits)) >> shift
+		binary.BigEndian.PutUint32(w.data[start:], word)
+		w.bitLen += bits
+		return
+	}
+	if shift == 0 && bits%8 == 0 {
 		byteLen := bits / 8
 		dst := w.data[w.bitLen/8 : w.bitLen/8+byteLen]
 		for i := byteLen - 1; i >= 0; i-- {
@@ -141,7 +159,6 @@ func (w *bitWriter) WriteUint(value uint64, bits int) {
 
 	var data [8]byte
 	binary.BigEndian.PutUint64(data[:], value)
-	w.ensure(bits)
 	appendBitRange(w.data, uint(w.bitLen), data[:], uint(64-bits), uint(bits))
 	w.bitLen += bits
 }
@@ -189,13 +206,6 @@ func (r *bitReader) ReadBit() (byte, error) {
 	return bit, nil
 }
 
-func (r *bitReader) PeekBit() (byte, error) {
-	if r.BitsLeft() < 1 {
-		return 0, fmt.Errorf("not enough bits to read")
-	}
-	return (r.data[r.pos/8] >> (7 - uint(r.pos%8))) & 1, nil
-}
-
 func (r *bitReader) ReadUint(bits int) (uint64, error) {
 	if bits < 0 || bits > 64 {
 		return 0, fmt.Errorf("unsupported uint width %d", bits)
@@ -206,11 +216,22 @@ func (r *bitReader) ReadUint(bits int) (uint64, error) {
 	if bits == 0 {
 		return 0, nil
 	}
-	if r.pos%8 == 0 && bits%8 == 0 {
-		byteLen := bits / 8
-		data := r.data[r.pos/8 : r.pos/8+byteLen]
+
+	data := r.data[r.pos/8:]
+	shift := uint(r.pos) & 7
+	if uint(bits)+shift <= 8 {
+		r.pos += bits
+		return uint64(data[0] << shift >> (8 - uint(bits))), nil
+	}
+	// The final bytes may lack the lookahead, in which case read only
+	// the bytes covered by the requested width.
+	if bits <= 25 && len(data) >= 4 {
+		r.pos += bits
+		return uint64(binary.BigEndian.Uint32(data) << shift >> (32 - uint(bits))), nil
+	}
+	if shift == 0 && bits%8 == 0 {
 		var v uint64
-		for _, b := range data {
+		for _, b := range data[:bits/8] {
 			v = (v << 8) | uint64(b)
 		}
 		r.pos += bits
@@ -224,19 +245,6 @@ func (r *bitReader) ReadUint(bits int) (uint64, error) {
 	}
 	r.pos += bits
 	return v, nil
-}
-
-func (r *bitReader) Span(bits int) (bitSpan, error) {
-	if bits < 0 || r.BitsLeft() < bits {
-		return bitSpan{}, fmt.Errorf("not enough bits to read")
-	}
-	span := bitSpan{
-		data:      r.data,
-		bitOffset: r.pos,
-		bitLen:    bits,
-	}
-	r.pos += bits
-	return span, nil
 }
 
 func NeedStateForDecompression(data []byte) (bool, error) {
@@ -265,26 +273,16 @@ func CompressBOCWithCellHint(roots []*Cell, algo CompressionAlgorithm, state *Ce
 		return nil, fmt.Errorf("cannot compress empty boc roots")
 	}
 
-	var payload []byte
-	var err error
 	switch algo {
 	case CompressionBaselineLZ4:
-		payload, err = compressBaselineLZ4(roots)
+		return compressBaselineLZ4(roots)
 	case CompressionImprovedStructureLZ4:
-		payload, err = compressImprovedStructureLZ4(roots, false, maxImprovedStructureCells, cellsHint)
+		return compressImprovedStructureLZ4(roots, false, maxImprovedStructureCells, cellsHint)
 	case CompressionImprovedStructureLZ4WithState:
-		payload, err = compressImprovedStructureLZ4(roots, true, 0, cellsHint)
+		return compressImprovedStructureLZ4(roots, true, 0, cellsHint)
 	default:
 		return nil, fmt.Errorf("unknown compression algorithm")
 	}
-	if err != nil {
-		return nil, err
-	}
-
-	out := make([]byte, 1+len(payload))
-	out[0] = byte(algo)
-	copy(out[1:], payload)
-	return out, nil
 }
 
 func DecompressBOC(data []byte, maxSize int, state *Cell) ([]*Cell, error) {
@@ -292,38 +290,31 @@ func DecompressBOC(data []byte, maxSize int, state *Cell) ([]*Cell, error) {
 		return nil, fmt.Errorf("can't decompress empty data")
 	}
 
-	switch CompressionAlgorithm(data[0]) {
-	case CompressionBaselineLZ4:
+	if CompressionAlgorithm(data[0]) == CompressionBaselineLZ4 {
 		return decompressBaselineLZ4(data[1:], maxSize)
-	case CompressionImprovedStructureLZ4:
-		return decompressImprovedStructureLZ4(data[1:], maxSize, false, nil)
-	case CompressionImprovedStructureLZ4WithState:
-		return decompressImprovedStructureLZ4(data[1:], maxSize, true, state)
-	default:
-		return nil, fmt.Errorf("unknown compression algorithm")
 	}
+
+	work := acquireDecompressionScratch()
+	defer work.release()
+
+	graph, err := work.decompressStructureGraph(data, maxSize, state)
+	if err != nil {
+		return nil, err
+	}
+	return graph.roots(), nil
 }
 
 func compressBaselineLZ4(roots []*Cell) ([]byte, error) {
-	boc := ToBOCWithOptions(roots, BOCSerializeOptions{WithCRC32C: true})
-	if len(boc) == 0 {
+	work := acquireCompressionScratch()
+	defer work.release()
+
+	boc, err := AppendBOCWithOptions(work.raw[:0], roots, BOCSerializeOptions{WithCRC32C: true})
+	if err != nil {
 		return nil, fmt.Errorf("failed to serialize boc")
 	}
 
-	dst := make([]byte, lz4.CompressBlockBound(len(boc)))
-	n, err := lz4.CompressBlock(boc, dst, nil)
-	if err != nil {
-		return nil, fmt.Errorf("lz4 compression failed: %w", err)
-	}
-	if n <= 0 {
-		return nil, fmt.Errorf("lz4 compression failed")
-	}
-	dst = dst[:n]
-
-	out := make([]byte, kDecompressedSizeBytes+len(dst))
-	binary.BigEndian.PutUint32(out, uint32(len(boc)))
-	copy(out[kDecompressedSizeBytes:], dst)
-	return out, nil
+	work.raw = boc
+	return work.packet(boc, CompressionBaselineLZ4)
 }
 
 func decompressBaselineLZ4(compressed []byte, maxSize int) ([]*Cell, error) {
@@ -456,18 +447,17 @@ func oneLevelMask(level int) byte {
 }
 
 func (s *balanceDiffScratch) extractBalance(c *Cell, dst *big.Int) bool {
-	if c.bitsSz < 12 || c.data[0]&0xFE != 0 {
+	// The empty label and zero depth take seven bits. The amount and the
+	// absent extra currencies account for all the rest, so almost any other
+	// cell, including a pruned branch, is rejected by its length.
+	if c.bitsSz < 12 || c.data[0]&0xFE != 0 ||
+		c.bitsSz != 12+8*(uint16(c.data[0]&1)<<3|uint16(c.data[1]>>5)) {
 		return false
 	}
 	if err := c.BeginParseInto(&s.slice); err != nil {
 		return false
 	}
-	label, err := s.slice.LoadUInt(2)
-	if err != nil || label != 0 {
-		return false
-	}
-	depth, err := s.slice.LoadUInt(5)
-	if err != nil || depth != 0 {
+	if err := s.slice.SkipBits(7); err != nil {
 		return false
 	}
 	if err := s.slice.loadBigCoinsInto(dst); err != nil {
@@ -490,6 +480,10 @@ type balanceDiffScratch struct {
 	left           big.Int
 	right          big.Int
 	diff           big.Int
+	// One running sum per active right-hand vertex, innermost last. A slot
+	// keeps its words for the next vertex at the same depth. Address it by
+	// index, since the stack can move while children are visited.
+	sums []big.Int
 }
 
 func (s *balanceDiffScratch) process(left, right *Cell) *big.Int {
@@ -502,39 +496,73 @@ func (s *balanceDiffScratch) process(left, right *Cell) *big.Int {
 	return s.diff.Sub(&s.right, &s.left)
 }
 
-// balanceDiffSum treats nil as zero. Most Merkle-update vertices carry no
-// balance delta, so this avoids allocating an empty big.Int at every recursive
-// node. The input is copied because balanceDiffScratch reuses its value.
-type balanceDiffSum struct {
-	value *big.Int
+// A compressed payload references the original cell data. Only its bit
+// length, type and pruned mask differ from the regular serializer's graph.
+type compressionPayload struct {
+	bits   uint16
+	typ    Type
+	pbMask byte
 }
 
-type compressionGraphNode struct {
-	refs    [4]int
-	data    bitSpan
-	balance balanceDiffSum
-	refsCnt int
-	typ     Type
-	pbMask  byte
-	small   bool
+// The stack pops ordinary cells first, then special cells. Within each
+// group the shortest payload comes first, with DFS index breaking ties.
+func (p compressionPayload) leafKey() uint16 {
+	if p.typ == OrdinaryCellType {
+		return p.bits
+	}
+	return 1024 + p.bits
 }
 
-func (s *balanceDiffSum) add(diff *big.Int) {
-	if diff == nil || diff.Sign() == 0 {
+func orderCompressionLeaves(stack, tmp []uint32, payloads []compressionPayload) {
+	if len(stack) < 128 {
+		slices.SortFunc(stack, func(i, j uint32) int {
+			if cmp := int(payloads[j].leafKey()) - int(payloads[i].leafKey()); cmp != 0 {
+				return cmp
+			}
+			return int(j) - int(i)
+		})
 		return
 	}
-	if s.value == nil {
-		s.value = new(big.Int).Set(diff)
-		return
+
+	// Cell payloads have at most 1023 bits. Each bucket is filled backwards
+	// from its end so the lowest index will be popped first.
+	var ends [2048]uint32
+	for _, id := range stack {
+		ends[payloads[id].leafKey()]++
 	}
-	s.value.Add(s.value, diff)
+	n := uint32(len(stack))
+	for i := range ends {
+		size := ends[i]
+		ends[i] = n
+		n -= size
+	}
+	for _, id := range stack {
+		key := payloads[id].leafKey()
+		ends[key]--
+		tmp[ends[key]] = id
+	}
+	copy(stack, tmp)
 }
 
-func (s *balanceDiffSum) equal(value *big.Int) bool {
-	if s.value == nil {
-		return value == nil || value.Sign() == 0
+func (s *balanceDiffScratch) push() int {
+	n := len(s.sums)
+	if n == cap(s.sums) {
+		s.sums = append(s.sums, big.Int{})
+	} else {
+		s.sums = s.sums[:n+1]
+		s.sums[n].SetUint64(0)
 	}
-	return value != nil && s.value.Cmp(value) == 0
+	return n
+}
+
+func (s *balanceDiffScratch) pop() {
+	s.sums = s.sums[:len(s.sums)-1]
+}
+
+func (s *balanceDiffScratch) add(sum int, diff *big.Int) {
+	if diff != nil && diff.Sign() != 0 {
+		s.sums[sum].Add(&s.sums[sum], diff)
+	}
 }
 
 func writeDepthBalanceGrams(builder *Builder, grams *big.Int) error {
@@ -568,24 +596,7 @@ func isMerkleUpdateNode(isSpecial bool, pbLevelMask byte, prefix, suffix bitSpan
 	return firstByte == byte(MerkleUpdateCellType)
 }
 
-func compressWithSizeHeader(data []byte) ([]byte, error) {
-	dst := make([]byte, lz4.CompressBlockBound(len(data)))
-	n, err := lz4.CompressBlock(data, dst, nil)
-	if err != nil {
-		return nil, fmt.Errorf("lz4 compression failed: %w", err)
-	}
-	if n <= 0 {
-		return nil, fmt.Errorf("lz4 compression failed")
-	}
-	dst = dst[:n]
-
-	out := make([]byte, kDecompressedSizeBytes+len(dst))
-	binary.BigEndian.PutUint32(out, uint32(len(data)))
-	copy(out[kDecompressedSizeBytes:], dst)
-	return out, nil
-}
-
-func decompressWithSizeHeader(compressed []byte, maxSize int) ([]byte, error) {
+func (work *decompressionScratch) decompressWithSizeHeader(compressed []byte, maxSize int) ([]byte, error) {
 	if len(compressed) < kDecompressedSizeBytes {
 		return nil, fmt.Errorf("boc decompression failed: input too small for header")
 	}
@@ -595,7 +606,7 @@ func decompressWithSizeHeader(compressed []byte, maxSize int) ([]byte, error) {
 		return nil, fmt.Errorf("boc decompression failed: invalid decompressed size")
 	}
 
-	dst := make([]byte, decompressedSize)
+	dst := compressionBuffer(&work.raw, decompressedSize)
 	n, err := lz4.UncompressBlock(compressed[kDecompressedSizeBytes:], dst)
 	if err != nil {
 		return nil, fmt.Errorf("lz4 decompression failed: %w", err)
@@ -622,10 +633,26 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 
 	// A graph entry and its hash index cost considerably more than the wire
 	// metadata. Cap the up-front reservation, then grow with actual cells.
-	cellsHint = min(max(cellsHint, 0), 1<<16)
-	cellHashes := make(map[Hash]int, cellsHint)
-	graph := make([]compressionGraphNode, 0, cellsHint)
-	rootIndexes := make([]int, len(roots))
+	cellsHint = min(max(cellsHint, 0), bocScratchMaxRetainedCells)
+
+	// Use the serializer's index and cell storage. The DFS order here is
+	// specific to the compression format. The index never defines that order.
+	work := acquireCompressionScratch()
+	payloads := compressionBuffer(&work.payloads, cellsHint)[:0]
+	scratch := acquireBOCScratch()
+	graph := scratch.serializer.cellList[:0]
+	if cap(graph) < cellsHint {
+		graph = make([]bocSerializeItem, 0, cellsHint)
+	}
+	defer func() {
+		scratch.serializer.cellList = graph
+		releaseBOCScratch(scratch)
+		work.payloads = payloads
+		work.release()
+	}()
+	index := &scratch.index
+	index.reset(cellsHint)
+	rootIndexes := compressionBuffer(&work.roots, len(roots))
 	var loaded cellLoadCache
 	load := func(c *Cell) (*Cell, error) {
 		if c.IsLazy() {
@@ -654,14 +681,15 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 				return 0, err
 			}
 		}
-		cellHash := cell.HashKey()
-		if idx, ok := cellHashes[cellHash]; ok {
+		hash := cell.getHash(_DataCellMaxLevel)
+		fp := bocHashFingerprint(hash)
+		if idx, ok := index.get(fp, hash, cell, graph); ok {
 			// Store the cell once, but account for each incoming edge with
 			// the left-hand cell paired to this particular occurrence.
 			if leftCell != nil && sumDiffOut >= 0 {
-				graph[sumDiffOut].balance.add(balanceScratch.process(leftCell, cell))
+				balanceScratch.add(sumDiffOut, balanceScratch.process(leftCell, cell))
 			}
-			return idx, nil
+			return int(idx), nil
 		}
 
 		currentCellID := len(graph)
@@ -671,7 +699,7 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 		if cell.IsVirtualized() {
 			return 0, ErrVirtualizedCell
 		}
-		cellHashes[cellHash] = currentCellID
+		index.set(fp, uint32(currentCellID))
 
 		typ := cell.GetType()
 		if cell.IsSpecial() && typ == UnknownCellType {
@@ -683,64 +711,63 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 		}
 
 		refCnt := cell.refsCount()
-		bitsView := cellBits(cell)
-		graph = append(graph, compressionGraphNode{refsCnt: refCnt, typ: typ})
-
 		if refCnt > 4 {
 			return 0, fmt.Errorf("invalid loaded cell data: too many refs")
 		}
 
+		payload := compressionPayload{bits: cell.bitsSz, typ: typ}
 		if typ == PrunedCellType {
-			if bitsView.Len() < 16 {
+			if payload.bits < 16 {
 				return 0, fmt.Errorf("invalid loaded cell data: pruned branch is shorter than header")
 			}
-			graph[currentCellID].data = bitsView.Subspan(16, bitsView.Len()-16)
-			graph[currentCellID].pbMask = cell.data[1]
-		} else {
-			graph[currentCellID].data = bitsView
+			payload.bits -= 16
+			payload.pbMask = cell.data[1]
 		}
-
 		if compressMerkleUpdate && underMULeft {
-			graph[currentCellID].data = bitSpan{}
+			payload.bits = 0
 		}
+		graph = append(graph, bocSerializeItem{cell: cell, refNum: uint8(refCnt)})
+		payloads = append(payloads, payload)
 
-		if muRemoveSubtreeSums && typ == MerkleUpdateCellType && hasMainMUCell && cellHash == mainMUHash {
+		if muRemoveSubtreeSums && typ == MerkleUpdateCellType && hasMainMUCell && cell.HashKey() == mainMUHash {
 			childLeftID, err := buildGraph(cell.ref(0), true, false, nil, -1)
 			if err != nil {
 				return 0, err
 			}
-			graph[currentCellID].refs[0] = childLeftID
+			graph[currentCellID].refIdx[0] = uint32(childLeftID)
 
 			childRightID, err := buildGraph(cell.ref(1), false, true, cell.ref(0), -1)
 			if err != nil {
 				return 0, err
 			}
-			graph[currentCellID].refs[1] = childRightID
+			graph[currentCellID].refIdx[1] = uint32(childRightID)
 			return currentCellID, nil
 		}
 
 		if underMURight && leftCell != nil {
+			balance := balanceScratch.push()
 			leftRefCnt := leftCell.refsCount()
 			for i := 0; i < refCnt; i++ {
 				var pairedLeftChild *Cell
 				if i < leftRefCnt {
 					pairedLeftChild = leftCell.ref(i)
 				}
-				childID, err := buildGraph(cell.ref(i), false, true, pairedLeftChild, currentCellID)
+				childID, err := buildGraph(cell.ref(i), false, true, pairedLeftChild, balance)
 				if err != nil {
 					return 0, err
 				}
-				graph[currentCellID].refs[i] = childID
+				graph[currentCellID].refIdx[i] = uint32(childID)
 			}
 
 			vertexDiff := balanceScratch.process(leftCell, cell)
-			if !cell.IsSpecial() && vertexDiff != nil && graph[currentCellID].balance.equal(vertexDiff) {
-				graph[currentCellID].data = bitSpan{}
-				graph[currentCellID].pbMask = 9
+			if !cell.IsSpecial() && vertexDiff != nil && balanceScratch.sums[balance].Cmp(vertexDiff) == 0 {
+				payloads[currentCellID].bits = 0
+				payloads[currentCellID].pbMask = compressionDepthBalanceTag
 			}
-			if sumDiffOut >= 0 && vertexDiff != nil {
-				graph[sumDiffOut].balance.add(vertexDiff)
+			if sumDiffOut >= 0 {
+				balanceScratch.add(sumDiffOut, vertexDiff)
 			}
+			balanceScratch.pop()
 			return currentCellID, nil
 		}
 
@@ -749,7 +776,7 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 			if err != nil {
 				return 0, err
 			}
-			graph[currentCellID].refs[i] = childID
+			graph[currentCellID].refIdx[i] = uint32(childID)
 		}
 		return currentCellID, nil
 	}
@@ -773,94 +800,61 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 	}
 
 	nodeCount := len(graph)
-	reverseStarts := make([]int, nodeCount+1)
+	reverseStarts := compressionBuffer(&work.starts, nodeCount+2)
+	clear(reverseStarts)
 	for i := 0; i < nodeCount; i++ {
-		for childIdx := 0; childIdx < graph[i].refsCnt; childIdx++ {
-			child := graph[i].refs[childIdx]
+		for childIdx := 0; childIdx < int(graph[i].refNum); childIdx++ {
+			child := graph[i].refIdx[childIdx]
 			reverseStarts[child+1]++
 		}
 	}
 	for i := 1; i < len(reverseStarts); i++ {
 		reverseStarts[i] += reverseStarts[i-1]
 	}
-	reverseParents := make([]int, reverseStarts[nodeCount])
+	reverseParents := compressionBuffer(&work.parents, reverseStarts[nodeCount])
 	// Fill backwards so parents keep the same ascending order as the old
 	// per-node append slices, while the cumulative ends turn into starts.
 	for i := nodeCount - 1; i >= 0; i-- {
-		for childIdx := graph[i].refsCnt - 1; childIdx >= 0; childIdx-- {
-			child := graph[i].refs[childIdx]
+		for childIdx := int(graph[i].refNum) - 1; childIdx >= 0; childIdx-- {
+			child := graph[i].refIdx[childIdx]
 			reverseStarts[child+1]--
-			reverseParents[reverseStarts[child+1]] = i
+			reverseParents[reverseStarts[child+1]] = uint32(i)
 		}
 	}
 
-	for i := 0; i < nodeCount; i++ {
-		if graph[i].typ != PrunedCellType {
-			graph[i].small = graph[i].data.Len() < 128
-		}
-	}
-
-	type topoItem struct {
-		a int
-		b int
-		c int
-	}
-
-	topoOrder := make([]int, 0, nodeCount)
-	rank := make([]int, nodeCount)
-	inDegree := make([]int, nodeCount)
-	queue := make([]topoItem, 0, nodeCount)
-
-	for i := 0; i < nodeCount; i++ {
-		inDegree[i] = graph[i].refsCnt
+	// Every node is pushed at most once. The active stack at the front
+	// and the emitted nodes at the back cannot overlap.
+	topoOrder := compressionBuffer(&work.order, nodeCount)
+	rank := compressionBuffer(&work.rank, nodeCount)
+	inDegree := compressionBuffer(&work.degree, nodeCount)
+	stack := topoOrder[:0]
+	for i := range graph {
+		inDegree[i] = graph[i].refNum
 		if inDegree[i] == 0 {
-			ordinary := 0
-			if graph[i].typ == OrdinaryCellType {
-				ordinary = 1
-			}
-			queue = append(queue, topoItem{a: ordinary, b: -graph[i].data.Len(), c: -i})
+			stack = append(stack, uint32(i))
 		}
 	}
-	if len(queue) == 0 {
+	if len(stack) == 0 {
 		return nil, fmt.Errorf("cycle detected in cell references")
 	}
+	orderCompressionLeaves(stack, rank[:len(stack)], payloads)
 
-	sort.Slice(queue, func(i, j int) bool {
-		if queue[i].a != queue[j].a {
-			return queue[i].a < queue[j].a
-		}
-		if queue[i].b != queue[j].b {
-			return queue[i].b < queue[j].b
-		}
-		return queue[i].c < queue[j].c
-	})
-
-	for len(queue) > 0 {
-		node := -queue[len(queue)-1].c
-		queue = queue[:len(queue)-1]
-		topoOrder = append(topoOrder, node)
-
-		parentsEnd := len(reverseParents)
-		if node+2 < len(reverseStarts) {
-			parentsEnd = reverseStarts[node+2]
-		}
-		for _, parent := range reverseParents[reverseStarts[node+1]:parentsEnd] {
+	next := nodeCount
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		next--
+		topoOrder[next] = node
+		rank[node] = uint32(next)
+		for _, parent := range reverseParents[reverseStarts[node+1]:reverseStarts[node+2]] {
 			inDegree[parent]--
 			if inDegree[parent] == 0 {
-				queue = append(queue, topoItem{c: -parent})
+				stack = append(stack, parent)
 			}
 		}
 	}
-
-	if len(topoOrder) != nodeCount {
+	if next != 0 {
 		return nil, fmt.Errorf("invalid graph structure")
-	}
-
-	for i, j := 0, len(topoOrder)-1; i < j; i, j = i+1, j-1 {
-		topoOrder[i], topoOrder[j] = topoOrder[j], topoOrder[i]
-	}
-	for i, node := range topoOrder {
-		rank[node] = i
 	}
 
 	estimatedBits := 64 + len(rootIndexes)*32 + 14 // fixed headers and byte alignment
@@ -868,64 +862,67 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 	for node := 0; node < nodeCount; node++ {
 		// Metadata is at most 16 bits. Payload needs at most one marker byte,
 		// and each edge carries its direct flag plus a bounded delta encoding.
-		estimatedBits += 16 + graph[node].data.Len() + 8 + graph[node].refsCnt*(3+maxDeltaBits)
+		estimatedBits += 16 + int(payloads[node].bits) + 8 + int(graph[node].refNum)*(3+maxDeltaBits)
 	}
-	result := bitWriter{data: make([]byte, (estimatedBits+7)/8)}
+	result := bitWriter{data: compressionBuffer(&work.raw, (estimatedBits+7)/8)}
+	clear(result.data)
 	result.WriteUint(uint64(len(rootIndexes)), 32)
 	for _, rootIdx := range rootIndexes {
 		result.WriteUint(uint64(rank[rootIdx]), 32)
 	}
 
 	result.WriteUint(uint64(nodeCount), 32)
-	for i := 0; i < nodeCount; i++ {
-		node := topoOrder[i]
-		currentCellType := 0
-		if graph[node].typ != OrdinaryCellType {
-			currentCellType = 1
-		}
-		currentCellType += int(graph[node].pbMask)
-		result.WriteUint(uint64(currentCellType), 4)
 
-		currentRefsCnt := graph[node].refsCnt
-		if graph[node].typ == PrunedCellType && graph[node].data.Len() == 0 {
-			if currentRefsCnt != 0 {
+	// Cell descriptors are byte-aligned. Each cell reserves two bytes
+	// in the upper bound above, even if its length is implicit.
+	pos := result.Len() / 8
+	for _, node := range topoOrder {
+		p := payloads[node]
+		kind := p.pbMask
+		if p.typ != OrdinaryCellType {
+			kind++
+		}
+		refs := graph[node].refNum
+		if p.typ == PrunedCellType && p.bits == 0 {
+			if refs != 0 {
 				return nil, fmt.Errorf("invalid graph structure")
 			}
-			currentRefsCnt = 1
+			refs = 1
 		}
-		result.WriteUint(uint64(currentRefsCnt), 4)
-
-		if graph[node].typ != PrunedCellType && currentCellType != 9 {
-			if graph[node].small {
-				result.WriteUint(1, 1)
-				result.WriteUint(uint64(graph[node].data.Len()), 7)
+		result.data[pos] = kind<<4 | refs
+		pos++
+		if p.typ != PrunedCellType && kind != compressionDepthBalanceTag {
+			if p.bits < 128 {
+				result.data[pos] = 0x80 | byte(p.bits)
 			} else {
-				result.WriteUint(0, 1)
-				result.WriteUint(uint64(1+graph[node].data.Len()/8), 7)
+				// Byte length 128 is represented by seven zero bits.
+				result.data[pos] = byte(1+p.bits/8) & 0x7f
 			}
+			pos++
 		}
 	}
+	result.bitLen = pos * 8
 
 	for i := 0; i < nodeCount; i++ {
 		node := topoOrder[i]
-		for childIdx := 0; childIdx < graph[node].refsCnt; childIdx++ {
-			child := graph[node].refs[childIdx]
-			direct := 0
-			if rank[child] == i+1 {
-				direct = 1
+		for childIdx := 0; childIdx < int(graph[node].refNum); childIdx++ {
+			child := graph[node].refIdx[childIdx]
+			if rank[child] == uint32(i+1) {
+				result.WriteBit(1)
+			} else {
+				result.WriteBit(0)
 			}
-			result.WriteUint(uint64(direct), 1)
 		}
 	}
 
+	// Only small cells split their payload across the edge table. Pruned
+	// branches have whole bytes, and balance markers have no payload.
 	for _, node := range topoOrder {
-		if graph[node].pbMask == 9 {
-			continue
+		n := payloads[node].bits
+		if n < 128 && n&7 != 0 {
+			width := int(n & 7)
+			result.WriteUint(uint64(graph[node].cell.data[0]>>(8-width)), width)
 		}
-		if graph[node].typ != PrunedCellType && !graph[node].small {
-			continue
-		}
-		result.AppendSpan(graph[node].data.Subspan(0, graph[node].data.Len()%8))
 	}
 
 	for i := 0; i < nodeCount; i++ {
@@ -933,8 +930,8 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 		if nodeCount <= i+3 {
 			continue
 		}
-		for j := 0; j < graph[node].refsCnt; j++ {
-			childRank := rank[graph[node].refs[j]]
+		for j := 0; j < int(graph[node].refNum); j++ {
+			childRank := int(rank[graph[node].refIdx[j]])
 			if childRank <= i+1 {
 				continue
 			}
@@ -956,38 +953,56 @@ func compressImprovedStructureLZ4(roots []*Cell, compressMerkleUpdate bool, maxC
 
 	result.AlignByteZero()
 
+	// A long cell starts with zero padding, one marker and the leading
+	// fractional byte. The rest always occupies a whole number of bytes,
+	// just like the suffix of a small cell.
 	for _, node := range topoOrder {
-		if graph[node].pbMask == 9 {
+		p := payloads[node]
+		if p.bits == 0 {
 			continue
 		}
-		if graph[node].typ == PrunedCellType || graph[node].small {
-			prefixSize := graph[node].data.Len() % 8
-			result.AppendSpan(graph[node].data.Subspan(prefixSize, graph[node].data.Len()-prefixSize))
-			continue
+		src := graph[node].cell.data
+		prefix := int(p.bits & 7)
+		if p.typ == PrunedCellType {
+			src = src[2:]
+		} else if p.bits >= 128 {
+			result.data[result.bitLen/8] = 1<<prefix | src[0]>>(8-prefix)
+			result.bitLen += 8
 		}
-
-		dataSize := graph[node].data.Len() + 1
-		padding := (8 - dataSize%8) % 8
-		for i := 0; i < padding; i++ {
-			result.WriteBit(0)
-		}
-		result.WriteBit(1)
-		result.AppendSpan(graph[node].data)
+		span := bitSpan{data: src, bitLen: int(p.bits)}
+		result.AppendSpan(span.Subspan(prefix, int(p.bits)-prefix))
 	}
 
-	result.AlignByteZero()
-	return compressWithSizeHeader(result.Bytes())
-}
-
-func decompressImprovedStructureLZ4(compressed []byte, maxSize int, decompressMerkleUpdate bool, state *Cell) ([]*Cell, error) {
-	graph, err := decompressImprovedStructureLZ4Graph(compressed, maxSize, decompressMerkleUpdate, state)
-	if err != nil {
-		return nil, err
+	algo := CompressionImprovedStructureLZ4
+	if compressMerkleUpdate {
+		algo = CompressionImprovedStructureLZ4WithState
 	}
-	return graph.roots(), nil
+	return work.packet(result.Bytes(), algo)
 }
 
-func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompressMerkleUpdate bool, state *Cell) (*decompressedBOCGraph, error) {
+// V2 stores a short prefix separately from the byte-aligned fragment.
+// Keep offsets into the one decode buffer instead of two slice headers per
+// node. The reconstructed cells never alias that buffer.
+type decompressionPayload struct {
+	prefixOffset int
+	suffixOffset int
+	suffixBits   uint16
+	prefixBits   byte
+	pbMask       byte
+	small        bool
+	special      bool
+	depthBalance bool
+}
+
+func (p decompressionPayload) prefix(data []byte) bitSpan {
+	return bitSpan{data: data, bitOffset: p.prefixOffset, bitLen: int(p.prefixBits)}
+}
+
+func (p decompressionPayload) suffix(data []byte) bitSpan {
+	return bitSpan{data: data, bitOffset: p.suffixOffset, bitLen: int(p.suffixBits)}
+}
+
+func (work *decompressionScratch) decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompressMerkleUpdate bool, state *Cell) (*decompressedBOCGraph, error) {
 	const (
 		maxCellDataLengthBits = 1024
 		noNode                = -1
@@ -997,13 +1012,12 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		return nil, fmt.Errorf("boc decompression failed: state is required for MU decompressing")
 	}
 
-	serialized, err := decompressWithSizeHeader(compressed, maxSize)
+	serialized, err := work.decompressWithSizeHeader(compressed, maxSize)
 	if err != nil {
 		return nil, err
 	}
 
 	reader := newBitReader(serialized)
-	origSize := reader.size
 
 	rootCount64, err := reader.ReadUint(32)
 	if err != nil {
@@ -1020,7 +1034,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		return nil, fmt.Errorf("boc decompression failed: invalid root count")
 	}
 
-	rootIndexes := make([]int, rootCount)
+	rootIndexes := compressionBuffer(&work.roots, rootCount)
 	for i := 0; i < rootCount; i++ {
 		val, err := reader.ReadUint(32)
 		if err != nil {
@@ -1053,50 +1067,44 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		}
 	}
 
-	cellDataLength := make([]int, nodeCount)
-	isDataSmall := make([]bool, nodeCount)
-	isSpecial := make([]bool, nodeCount)
-	cellRefsCnt := make([]int, nodeCount)
-	isDepthBalance := make([]bool, nodeCount)
+	payloads := compressionBuffer(&work.payloads, nodeCount)
+	cellRefsCnt := compressionBuffer(&work.refsCnt, nodeCount)
 	hasDepthBalance := false
-	pbLevelMask := make([]byte, nodeCount)
-	cellDataPrefix := make([]bitSpan, nodeCount)
-	cellDataSuffix := make([]bitSpan, nodeCount)
-	bocGraph := make([][4]int, nodeCount)
+	bocGraph := compressionBuffer(&work.graph, nodeCount)
+	clear(bocGraph)
 
 	for i := 0; i < nodeCount; i++ {
 		if reader.BitsLeft() < 8 {
 			return nil, fmt.Errorf("boc decompression failed: not enough bits for cell metadata")
 		}
 
-		cellType, err := reader.ReadUint(4)
-		if err != nil {
-			return nil, fmt.Errorf("boc decompression failed: %w", err)
-		}
-		isSpecial[i] = cellType != 0 && cellType != 9
-		isDepthBalance[i] = cellType == 9
-		hasDepthBalance = hasDepthBalance || isDepthBalance[i]
-		if isSpecial[i] {
-			pbLevelMask[i] = byte(cellType - 1)
+		// Metadata starts at a byte boundary. Each entry occupies one or
+		// two whole bytes, including the optional length.
+		meta := reader.data[reader.pos/8]
+		reader.pos += 8
+		p := &payloads[i]
+		*p = decompressionPayload{}
+		cellType := meta >> 4
+		p.depthBalance = cellType == compressionDepthBalanceTag
+		p.special = cellType != 0 && !p.depthBalance
+		hasDepthBalance = hasDepthBalance || p.depthBalance
+		if p.special {
+			p.pbMask = byte(cellType - 1)
 		}
 
-		refsCnt, err := reader.ReadUint(4)
-		if err != nil {
-			return nil, fmt.Errorf("boc decompression failed: %w", err)
-		}
-		cellRefsCnt[i] = int(refsCnt)
+		cellRefsCnt[i] = int(meta & 15)
 		if cellRefsCnt[i] > 4 {
 			return nil, fmt.Errorf("boc decompression failed: invalid cell refs count")
 		}
 
 		switch {
-		case isDepthBalance[i]:
-			cellDataLength[i] = 0
-		case pbLevelMask[i] != 0:
-			cellDataLength[i] = (hashSize + depthSize) * 8 * bits.OnesCount8(pbLevelMask[i])
+		case p.depthBalance:
+			p.suffixBits = 0
+		case p.pbMask != 0:
+			p.suffixBits = (hashSize + depthSize) * 8 * uint16(bits.OnesCount8(p.pbMask))
 			if cellRefsCnt[i] == 1 {
 				cellRefsCnt[i] = 0
-				cellDataLength[i] = 0
+				p.suffixBits = 0
 			} else if cellRefsCnt[i] > 1 {
 				return nil, fmt.Errorf("boc decompression failed: pruned branch cannot have references")
 			}
@@ -1105,33 +1113,26 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 				return nil, fmt.Errorf("boc decompression failed: not enough bits for data length")
 			}
 
-			small, err := reader.ReadUint(1)
-			if err != nil {
-				return nil, fmt.Errorf("boc decompression failed: %w", err)
-			}
-			isDataSmall[i] = small != 0
-
-			length, err := reader.ReadUint(7)
-			if err != nil {
-				return nil, fmt.Errorf("boc decompression failed: %w", err)
-			}
-			cellDataLength[i] = int(length)
-			if !isDataSmall[i] {
-				cellDataLength[i] *= 8
-				if cellDataLength[i] == 0 {
-					cellDataLength[i] += 1024
+			length := reader.data[reader.pos/8]
+			reader.pos += 8
+			p.small = length&0x80 != 0
+			p.suffixBits = uint16(length & 0x7f)
+			if !p.small {
+				p.suffixBits *= 8
+				if p.suffixBits == 0 {
+					p.suffixBits += 1024
 				}
 			}
 		}
 
-		if cellDataLength[i] > maxCellDataLengthBits {
+		if p.suffixBits > maxCellDataLengthBits {
 			return nil, fmt.Errorf("boc decompression failed: invalid cell data length")
 		}
 	}
 
 	for i := 0; i < nodeCount; i++ {
 		for j := 0; j < cellRefsCnt[i]; j++ {
-			edge, err := reader.ReadUint(1)
+			edge, err := reader.ReadBit()
 			if err != nil {
 				return nil, fmt.Errorf("boc decompression failed: %w", err)
 			}
@@ -1141,19 +1142,15 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		}
 	}
 
-	for i := 0; i < nodeCount; i++ {
-		if isDepthBalance[i] {
-			continue
-		}
-		remainderBits := cellDataLength[i] % 8
-		if reader.BitsLeft() < remainderBits {
+	for i := range payloads {
+		p := &payloads[i]
+		n := p.suffixBits % 8
+		if reader.BitsLeft() < int(n) {
 			return nil, fmt.Errorf("boc decompression failed: not enough bits for initial cell data")
 		}
-		cellDataPrefix[i], err = reader.Span(remainderBits)
-		if err != nil {
-			return nil, fmt.Errorf("boc decompression failed: %w", err)
-		}
-		cellDataLength[i] -= remainderBits
+		p.prefixOffset, p.prefixBits = reader.pos, byte(n)
+		p.suffixBits -= n
+		reader.pos += int(n)
 	}
 
 	for i := 0; i < nodeCount; i++ {
@@ -1171,36 +1168,22 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 				continue
 			}
 
-			prefSize := origSize - reader.BitsLeft()
-			requiredBits := bits.Len32(uint32(nodeCount - i - 3))
-			if requiredBits < 8-((prefSize+1)%8)+1 {
-				val, err := reader.ReadUint(requiredBits)
+			width := bits.Len32(uint32(nodeCount - i - 3))
+			if available := 8 - (reader.pos+1)%8; width > available {
+				short, err := reader.ReadBit()
 				if err != nil {
 					return nil, fmt.Errorf("boc decompression failed: %w", err)
 				}
-				bocGraph[i][j] = int(val) + i + 2
-				continue
+				if short != 0 {
+					width = available
+				}
 			}
 
-			edgeConnection, err := reader.ReadUint(1)
+			val, err := reader.ReadUint(width)
 			if err != nil {
 				return nil, fmt.Errorf("boc decompression failed: %w", err)
 			}
-			if edgeConnection != 0 {
-				prefSize = origSize - reader.BitsLeft()
-				availableBits := 8 - (prefSize % 8)
-				val, err := reader.ReadUint(availableBits)
-				if err != nil {
-					return nil, fmt.Errorf("boc decompression failed: %w", err)
-				}
-				bocGraph[i][j] = int(val) + i + 2
-			} else {
-				val, err := reader.ReadUint(requiredBits)
-				if err != nil {
-					return nil, fmt.Errorf("boc decompression failed: %w", err)
-				}
-				bocGraph[i][j] = int(val) + i + 2
-			}
+			bocGraph[i][j] = int(val) + i + 2
 		}
 	}
 
@@ -1216,8 +1199,8 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		}
 	}
 
-	for (origSize-reader.BitsLeft())%8 != 0 {
-		bit, err := reader.ReadUint(1)
+	for reader.pos%8 != 0 {
+		bit, err := reader.ReadBit()
 		if err != nil {
 			return nil, fmt.Errorf("boc decompression failed: %w", err)
 		}
@@ -1226,81 +1209,67 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		}
 	}
 
-	for i := 0; i < nodeCount; i++ {
-		if isDepthBalance[i] {
+	// Every remaining fragment covers a whole number of bytes, including
+	// the leading zeroes and marker bit for large payloads.
+	for i := range payloads {
+		p := &payloads[i]
+		if p.depthBalance {
 			continue
 		}
-
-		paddingBits := 0
-		if pbLevelMask[i] == 0 && !isDataSmall[i] {
-			for reader.BitsLeft() > 0 {
-				bit, err := reader.PeekBit()
-				if err != nil {
-					return nil, fmt.Errorf("boc decompression failed: %w", err)
-				}
-				if bit != 0 {
-					break
-				}
-				reader.pos++
-				paddingBits++
+		padding := 0
+		if p.pbMask == 0 && !p.small {
+			at := reader.pos / 8
+			for at < len(serialized) && serialized[at] == 0 {
+				at++
 			}
-
-			if _, err = reader.ReadUint(1); err != nil {
-				return nil, fmt.Errorf("boc decompression failed: %w", err)
+			if at == len(serialized) {
+				return nil, fmt.Errorf("boc decompression failed: not enough bits to read")
 			}
-			paddingBits++
+			padding = at*8 - reader.pos + bits.LeadingZeros8(serialized[at]) + 1
+			if padding > int(p.suffixBits) {
+				return nil, fmt.Errorf("boc decompression failed: invalid cell data length")
+			}
 		}
-
-		if cellDataLength[i] < paddingBits {
-			return nil, fmt.Errorf("boc decompression failed: invalid cell data length")
-		}
-		remainingDataBits := cellDataLength[i] - paddingBits
-		if reader.BitsLeft() < remainingDataBits {
+		if reader.BitsLeft() < int(p.suffixBits) {
 			return nil, fmt.Errorf("boc decompression failed: not enough bits for remaining cell data")
 		}
-		cellDataSuffix[i], err = reader.Span(remainingDataBits)
-		if err != nil {
-			return nil, fmt.Errorf("boc decompression failed: %w", err)
-		}
+		p.suffixOffset = reader.pos + padding
+		reader.pos += int(p.suffixBits)
+		p.suffixBits -= uint16(padding)
 	}
 
-	if reader.BitsLeft() > 7 {
+	if reader.BitsLeft() != 0 {
 		return nil, fmt.Errorf("boc decompression failed: trailing unused data")
 	}
-	for reader.BitsLeft() > 0 {
-		bit, err := reader.ReadUint(1)
-		if err != nil {
-			return nil, fmt.Errorf("boc decompression failed: %w", err)
-		}
-		if bit != 0 {
-			return nil, fmt.Errorf("boc decompression failed: trailing unused data")
-		}
-	}
 
-	nodeDepth := make([]uint16, nodeCount)
+	nodeDepth := compressionBuffer(&work.depth, nodeCount)
 	for node := nodeCount - 1; node >= 0; node-- {
-		var maxChildDepth uint16
-		for j := 0; j < cellRefsCnt[node]; j++ {
-			if nodeDepth[bocGraph[node][j]] > maxChildDepth {
-				maxChildDepth = nodeDepth[bocGraph[node][j]]
-			}
+		var depth uint16
+		for _, child := range bocGraph[node][:cellRefsCnt[node]] {
+			depth = max(depth, nodeDepth[child]+1)
 		}
-		if cellRefsCnt[node] != 0 {
-			if maxChildDepth >= maxDepth {
-				return nil, fmt.Errorf("boc decompression failed: cell depth too large")
-			}
-			nodeDepth[node] = maxChildDepth + 1
+		if depth > maxDepth {
+			return nil, fmt.Errorf("boc decompression failed: cell depth too large")
+		}
+		nodeDepth[node] = depth
+	}
+
+	payloadBytes := 0
+	for _, p := range payloads {
+		payloadBytes += (int(p.prefixBits) + int(p.suffixBits) + 7) / 8
+		if p.pbMask != 0 {
+			payloadBytes += 2
+		} else if p.depthBalance {
+			payloadBytes += maxDepthBalanceBytes
 		}
 	}
 
-	nodes := make([]*Cell, nodeCount)
-	var balanceSums []balanceDiffSum
-	if hasDepthBalance {
-		balanceSums = make([]balanceDiffSum, nodeCount)
+	nodes := compressionBuffer(&work.nodes, nodeCount)
+	hasher := decompressDeferredHasher{
+		cells:       compressionBuffer(&work.pending, nodeCount)[:0],
+		presetLevel: compressionBuffer(&work.preset, nodeCount)[:0],
+		arena:       decompressedCellArena{left: nodeCount, payload: newBOCPayloadArena(payloadBytes)},
 	}
-	var hasher decompressDeferredHasher
-	hasher.cells = make([]*Cell, 0, nodeCount)
-	hasher.presetLevel = make([]bool, 0, nodeCount)
 
 	finalizeNodeFromBuilder := func(idx int, builder *Builder) error {
 		for j := 0; j < cellRefsCnt[idx]; j++ {
@@ -1308,7 +1277,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 				return fmt.Errorf("boc decompression failed: failed to finalize node: %w", err)
 			}
 		}
-		node, err := hasher.finalizeFromBuilder(builder, isSpecial[idx])
+		node, err := hasher.finalizeFromBuilder(builder, payloads[idx].special)
 		if err != nil {
 			return fmt.Errorf("boc decompression failed: failed to finalize node: %w", err)
 		}
@@ -1316,28 +1285,27 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		return nil
 	}
 
-	var finalizeNode func(idx int) error
-	finalizeNode = func(idx int) error {
-		if isDepthBalance[idx] {
+	finalizeNode := func(idx int) error {
+		if payloads[idx].depthBalance {
 			return fmt.Errorf("boc decompression failed: depth-balance node must be reconstructed under MerkleUpdate")
 		}
 
 		builder := BeginCell()
-		if pbLevelMask[idx] != 0 {
+		if payloads[idx].pbMask != 0 {
 			builder.MustStoreUInt(uint64(PrunedCellType), 8)
-			builder.MustStoreUInt(uint64(pbLevelMask[idx]), 8)
+			builder.MustStoreUInt(uint64(payloads[idx].pbMask), 8)
 		}
-		if err := storeBitSpan(builder, cellDataPrefix[idx]); err != nil {
+		if err := storeBitSpan(builder, payloads[idx].prefix(serialized)); err != nil {
 			return fmt.Errorf("boc decompression failed: %w", err)
 		}
-		if err := storeBitSpan(builder, cellDataSuffix[idx]); err != nil {
+		if err := storeBitSpan(builder, payloads[idx].suffix(serialized)); err != nil {
 			return fmt.Errorf("boc decompression failed: %w", err)
 		}
 		return finalizeNodeFromBuilder(idx, builder)
 	}
 
 	buildPrunedBranchFromState := func(idx int, sourceCell *Cell) error {
-		levelMask := LevelMask{pbLevelMask[idx]}
+		levelMask := LevelMask{payloads[idx].pbMask}
 		pbLevel := levelMask.GetLevel()
 		if pbLevel == 0 || pbLevel > _DataCellMaxLevel {
 			return fmt.Errorf("boc decompression failed: invalid level for prunned branch under MerkleUpdate")
@@ -1365,7 +1333,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 			return nil
 		}
 
-		if pbLevelMask[leftIdx] != 0 {
+		if payloads[leftIdx].pbMask != 0 {
 			// pruned boundaries only need hashes/depths, which lazy state
 			// cells carry without loading the payload
 			return buildPrunedBranchFromState(leftIdx, stateCell)
@@ -1379,7 +1347,7 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 		if stateCell.refsCount() != cellRefsCnt[leftIdx] {
 			return fmt.Errorf("boc decompression failed: state subtree refs mismatch while restoring MerkleUpdate left subtree")
 		}
-		if isSpecial[leftIdx] != stateCell.IsSpecial() {
+		if payloads[leftIdx].special != stateCell.IsSpecial() {
 			return fmt.Errorf("boc decompression failed: state subtree special flag mismatch while restoring MerkleUpdate left subtree")
 		}
 
@@ -1417,26 +1385,26 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 			return fmt.Errorf("boc decompression failed: missing reconstructed left node under MerkleUpdate")
 		}
 		if nodes[rightIdx] != nil {
-			if leftIdx != noNode && sumDiffOut >= 0 && balanceSums != nil {
+			if leftIdx != noNode && sumDiffOut >= 0 && hasDepthBalance {
 				vertexDiff := balanceScratch.process(nodes[leftIdx], nodes[rightIdx])
-				balanceSums[sumDiffOut].add(vertexDiff)
+				balanceScratch.add(sumDiffOut, vertexDiff)
 			}
 			return nil
 		}
 
-		var curRightLeftDiff *big.Int
+		balance := balanceScratch.push()
 		for j := 0; j < cellRefsCnt[rightIdx]; j++ {
 			rightChild := bocGraph[rightIdx][j]
 			leftChild := noNode
 			if leftIdx != noNode && j < cellRefsCnt[leftIdx] {
 				leftChild = bocGraph[leftIdx][j]
 			}
-			if err := buildRightUnderMU(rightChild, leftChild, rightIdx); err != nil {
+			if err := buildRightUnderMU(rightChild, leftChild, balance); err != nil {
 				return err
 			}
 		}
 
-		if isDepthBalance[rightIdx] {
+		if payloads[rightIdx].depthBalance {
 			if leftIdx == noNode {
 				return fmt.Errorf("boc decompression failed: depth-balance left vertex has no grams")
 			}
@@ -1444,15 +1412,12 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 				return fmt.Errorf("boc decompression failed: depth-balance left vertex has no grams")
 			}
 
-			expectedRightGrams := new(big.Int).Set(&balanceScratch.left)
-			if balanceSums[rightIdx].value != nil {
-				expectedRightGrams.Add(expectedRightGrams, balanceSums[rightIdx].value)
-			}
+			expectedRightGrams := &balanceScratch.left
+			expectedRightGrams.Add(expectedRightGrams, &balanceScratch.sums[balance])
 			builder := BeginCell()
 			if err := writeDepthBalanceGrams(builder, expectedRightGrams); err != nil {
 				return fmt.Errorf("boc decompression failed: failed to write depth-balance grams: %w", err)
 			}
-			curRightLeftDiff = balanceSums[rightIdx].value
 			if err := finalizeNodeFromBuilder(rightIdx, builder); err != nil {
 				return err
 			}
@@ -1462,12 +1427,14 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 			}
 		}
 
-		if curRightLeftDiff == nil && leftIdx != noNode {
-			curRightLeftDiff = balanceScratch.process(nodes[leftIdx], nodes[rightIdx])
+		if sumDiffOut >= 0 && hasDepthBalance {
+			if payloads[rightIdx].depthBalance {
+				balanceScratch.add(sumDiffOut, &balanceScratch.sums[balance])
+			} else if leftIdx != noNode {
+				balanceScratch.add(sumDiffOut, balanceScratch.process(nodes[leftIdx], nodes[rightIdx]))
+			}
 		}
-		if sumDiffOut >= 0 && curRightLeftDiff != nil && balanceSums != nil {
-			balanceSums[sumDiffOut].add(curRightLeftDiff)
-		}
+		balanceScratch.pop()
 		return nil
 	}
 
@@ -1477,8 +1444,8 @@ func decompressImprovedStructureLZ4Graph(compressed []byte, maxSize int, decompr
 			return nil
 		}
 
-		isMUNode := idx == mainMUCellIdx && isMerkleUpdateNode(isSpecial[idx], pbLevelMask[idx], cellDataPrefix[idx], cellDataSuffix[idx])
-		if isMUNode {
+		p := &payloads[idx]
+		if idx == mainMUCellIdx && isMerkleUpdateNode(p.special, p.pbMask, p.prefix(serialized), p.suffix(serialized)) {
 			if cellRefsCnt[idx] != 2 {
 				return fmt.Errorf("boc decompression failed: MerkleUpdate node expected to have 2 references")
 			}

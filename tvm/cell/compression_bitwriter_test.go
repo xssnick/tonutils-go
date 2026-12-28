@@ -55,3 +55,39 @@ func TestBitWriterBulkParity(t *testing.T) {
 		}
 	}
 }
+
+func TestCompressionIntegerFields(t *testing.T) {
+	for skip := 0; skip < 8; skip++ {
+		for width := 0; width <= 64; width++ {
+			for _, extra := range []int{0, 8} {
+				size := (skip + width + 7) / 8
+				for _, v := range []uint64{0, 1, 0x1122334455667788, ^uint64(0)} {
+					w := bitWriter{data: make([]byte, size+extra)}
+					for i := range skip {
+						w.WriteBit(byte(i & 1))
+					}
+					w.WriteUint(v, width)
+					r := newBitReader(w.data)
+					r.pos = skip
+					got, err := r.ReadUint(width)
+					want := v & ((uint64(1) << width) - 1)
+					if err != nil || got != want || r.pos != skip+width {
+						t.Fatalf("offset %d width %d extra %d: %x want %x, err %v", skip, width, extra, got, want, err)
+					}
+					for i := skip + width; i < len(w.data)*8; i++ {
+						if w.data[i/8]&(1<<(7-i%8)) != 0 {
+							t.Fatal("writer touched the following field")
+						}
+					}
+					if width > 0 {
+						r.pos = skip
+						r.size = skip + width - 1
+						if _, err := r.ReadUint(width); err == nil || r.pos != skip {
+							t.Fatal("read beyond declared end")
+						}
+					}
+				}
+			}
+		}
+	}
+}

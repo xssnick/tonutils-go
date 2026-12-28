@@ -92,25 +92,7 @@ func (s *BOCScratch) prepare(roots []*Cell, cellsCountHint int) (*bocSerializer,
 		return nil, nil
 	}
 
-	bag := &s.serializer
-	s.clearCells()
-	bag.cellCount = 0
-	bag.intRefs = 0
-	bag.intHashes = 0
-	bag.topHashes = 0
-	bag.maxDepth = maxDepth
-	bag.dataBytes = 0
-
-	if cap(bag.roots) < len(roots) {
-		bag.roots = make([]bocRoot, len(roots))
-	} else {
-		bag.roots = bag.roots[:len(roots)]
-	}
-	if cellsCountHint > cap(bag.cellList) {
-		bag.cellList = make([]bocSerializeItem, 0, cellsCountHint)
-	} else {
-		bag.cellList = bag.cellList[:0]
-	}
+	bag := s.resetSerializer(len(roots), cellsCountHint)
 	s.index.reset(cellsCountHint)
 	bag.cellIndex = &s.index
 
@@ -121,6 +103,31 @@ func (s *BOCScratch) prepare(roots []*Cell, cellsCountHint int) (*bocSerializer,
 		return nil, err
 	}
 	return bag, nil
+}
+
+// A known reference graph can fill the serializer directly, without
+// touching the hash index used by the generic import path.
+func (s *BOCScratch) resetSerializer(rootCount, cellsCountHint int) *bocSerializer {
+	bag := &s.serializer
+	s.clearCells()
+	bag.cellCount = 0
+	bag.intRefs = 0
+	bag.intHashes = 0
+	bag.topHashes = 0
+	bag.maxDepth = maxDepth
+	bag.dataBytes = 0
+
+	if cap(bag.roots) < rootCount {
+		bag.roots = make([]bocRoot, rootCount)
+	} else {
+		bag.roots = bag.roots[:rootCount]
+	}
+	if cellsCountHint > cap(bag.cellList) {
+		bag.cellList = make([]bocSerializeItem, 0, cellsCountHint)
+	} else {
+		bag.cellList = bag.cellList[:0]
+	}
+	return bag
 }
 
 // clearCells is the ownership boundary between calls. The scratch may keep
