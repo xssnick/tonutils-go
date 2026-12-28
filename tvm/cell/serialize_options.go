@@ -76,6 +76,12 @@ func ToBOCWithOptions(roots []*Cell, opts BOCSerializeOptions) []byte {
 }
 
 func ToBOCWithOptionsErr(roots []*Cell, opts BOCSerializeOptions) ([]byte, error) {
+	if len(roots) == 1 {
+		if data := appendSmallBOC(nil, roots[0], opts); data != nil {
+			return data, nil
+		}
+	}
+
 	scratch := acquireBOCScratch()
 	defer releaseBOCScratch(scratch)
 
@@ -84,6 +90,12 @@ func ToBOCWithOptionsErr(roots []*Cell, opts BOCSerializeOptions) ([]byte, error
 
 // AppendBOCWithOptions serializes roots into BoC and appends the result to dst.
 func AppendBOCWithOptions(dst []byte, roots []*Cell, opts BOCSerializeOptions) ([]byte, error) {
+	if len(roots) == 1 {
+		if data := appendSmallBOC(dst, roots[0], opts); data != nil {
+			return data, nil
+		}
+	}
+
 	scratch := acquireBOCScratch()
 	defer releaseBOCScratch(scratch)
 
@@ -227,7 +239,6 @@ func (s *bocSerializer) importCell(cell *Cell, depth int) (uint32, error) {
 		return 0, ErrVirtualizedCell
 	}
 
-	refView := newCellRefView(cell)
 	refs := [4]uint32{
 		bocInvalidCellIndex,
 		bocInvalidCellIndex,
@@ -236,23 +247,21 @@ func (s *bocSerializer) importCell(cell *Cell, depth int) (uint32, error) {
 	}
 	sumChildWeight := 1
 	for i := 0; i < refCnt; i++ {
-		boundaryRef, err := refView.boundaryRef(i)
-		if err != nil {
-			return 0, fmt.Errorf("failed to load ref %d: %w", i, err)
-		}
-		if boundaryRef != nil && boundaryRef.IsLazy() {
-			refIdx, found := s.findImportedCell(boundaryRef)
-			if found {
+		// Virtual parents were rejected above, so a boundary reference is
+		// exactly the stored pointer. Only a lazy child needs resolution.
+		ref := cell.refs[i]
+		if ref != nil && ref.IsLazy() {
+			if refIdx, found := s.findImportedCell(ref); found {
 				refs[i] = refIdx
 				sumChildWeight += int(s.cellList[int(refIdx)].wt)
 				s.intRefs++
 				continue
 			}
-		}
-
-		ref, err := boundaryRef.load()
-		if err != nil {
-			return 0, fmt.Errorf("failed to load ref %d: %w", i, err)
+			var err error
+			ref, err = ref.load()
+			if err != nil {
+				return 0, fmt.Errorf("failed to load ref %d: %w", i, err)
+			}
 		}
 
 		refIdx, err := s.importCell(ref, depth+1)
@@ -576,29 +585,27 @@ func (s *bocSerializer) appendTo(dst []byte, mode int) ([]byte, error) {
 		storeUint(uint64(s.cellCount-1-int(root.idx)), info.refByteSize)
 	}
 
-	if info.hasIndex {
-		var offs uint64
-		for _, idx := range s.wireOrder {
-			item := &s.cellList[idx]
-			offs += uint64(item.cell.serializedBOCSize(s.shouldSerializeHashes(item, mode)) + int(item.refNum)*info.refByteSize)
+	// The output is random-access. Fill each index entry with the actual
+	// end offset of its cell, without a second walk over the DAG.
+	indexPos := pos
+	pos = info.dataOffset
+	for _, idx := range s.wireOrder {
+		item := &s.cellList[idx]
+		pos += item.cell.serializeBOCTo(data[pos:], s.shouldSerializeHashes(item, mode))
+		for j := 0; j < int(item.refNum); j++ {
+			storeUint(uint64(s.cellCount-1-int(item.refIdx[j])), info.refByteSize)
+		}
 
-			offset := offs
+		if info.hasIndex {
+			offset := uint64(pos - info.dataOffset)
 			if info.hasCacheBits {
-				offset = offs * 2
+				offset *= 2
 				if item.shouldCache {
 					offset++
 				}
 			}
-			storeUint(offset, info.offsetByteSize)
-		}
-	}
-
-	for _, idx := range s.wireOrder {
-		item := &s.cellList[idx]
-		pos += item.cell.serializeBOCTo(data[pos:], s.shouldSerializeHashes(item, mode))
-
-		for j := 0; j < int(item.refNum); j++ {
-			storeUint(uint64(s.cellCount-1-int(item.refIdx[j])), info.refByteSize)
+			storeUintTo(data[indexPos:indexPos+info.offsetByteSize], offset, info.offsetByteSize)
+			indexPos += info.offsetByteSize
 		}
 	}
 

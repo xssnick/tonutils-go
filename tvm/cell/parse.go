@@ -315,6 +315,11 @@ func (r *BOCNoCopyReader) leftLen() (int, bool) {
 }
 
 func FromBOC(data []byte) (*Cell, error) {
+	if len(data) <= maxSmallBOCBytes {
+		if c := readSmallBOC(data); c != nil {
+			return c, nil
+		}
+	}
 	return FromBOCWithOptions(data, BOCParseOptions{})
 }
 

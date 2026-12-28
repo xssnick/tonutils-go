@@ -3,15 +3,12 @@ package cell
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // ErrCannotCloneDetachedCell reports a cell graph whose runtime view cannot be
 // reproduced by an independently owned eager graph.
 var ErrCannotCloneDetachedCell = errors.New("cell graph cannot be cloned detached")
-
-// detachedCloneMinCells is the sizing CloneDetached starts from when the
-// caller has no better estimate of the reachable graph.
-const detachedCloneMinCells = 1024
 
 // CloneDetached copies the eager graph reachable from c into independently
 // owned cell and payload arenas. It preserves the finalized hashes, depths,
@@ -23,22 +20,21 @@ func (c *Cell) CloneDetached() (*Cell, error) {
 	return c.CloneDetachedSized(0)
 }
 
-// CloneDetachedSized is CloneDetached for a caller that knows, or bounds from
-// above, how many cells the graph reachable from c has: the visited index and
-// the source list are sized to it once instead of growing by doubling from a
-// thousand entries, which on a 18k-cell block was a third of the bytes the
-// clone allocated. The output is the same graph for every value of the hint,
-// and a zero or negative hint keeps the default sizing. The hint must come
-// from something already bounded — a parsed BoC's declared cell count is,
-// because the parser has admitted exactly that many cells.
+// CloneDetachedSized uses a bounded estimate of the reachable cell count,
+// such as the count of an already parsed BoC, to preallocate traversal storage.
+// A zero or negative hint keeps the default sizing.
 func (c *Cell) CloneDetachedSized(cellsHint int) (*Cell, error) {
-	if cellsHint < detachedCloneMinCells {
-		cellsHint = detachedCloneMinCells
+	// Small graphs need neither a heap-allocated queue nor a visited map.
+	var small [32]*Cell
+	sources := small[:1]
+	var index map[*Cell]int
+	if cellsHint > len(small) {
+		sources = make([]*Cell, 1, cellsHint)
+		index = make(map[*Cell]int, cellsHint)
+		index[c] = 0
 	}
-	index := make(map[*Cell]int, cellsHint)
-	index[c] = 0
-	sources := make([]*Cell, 1, cellsHint)
 	sources[0] = c
+
 	payloadSize := 0
 	extraMetaCount := 0
 	extraHashSlots := 0
@@ -57,10 +53,28 @@ func (c *Cell) CloneDetachedSized(cellsHint int) (*Cell, error) {
 
 		for i := 0; i < source.refsCount(); i++ {
 			ref := source.refs[i]
-			if _, exists := index[ref]; exists {
+			if index == nil {
+				if slices.Contains(sources, ref) {
+					continue
+				}
+				if len(sources) < len(small) {
+					sources = append(sources, ref)
+					continue
+				}
+
+				// Preserve pointer identity, even for cells with equal hashes.
+				index = make(map[*Cell]int, 2*len(small))
+				for j, seen := range sources {
+					index[seen] = j
+				}
+			} else if _, exists := index[ref]; exists {
 				continue
 			}
 
+			// Double the queue to limit copying on blocks without a size hint.
+			if len(sources) == cap(sources) {
+				sources = slices.Grow(sources, len(sources))
+			}
 			index[ref] = len(sources)
 			sources = append(sources, ref)
 		}
@@ -84,6 +98,15 @@ func (c *Cell) CloneDetachedSized(cellsHint int) (*Cell, error) {
 		dst := &cells[i]
 		*dst = *source
 		dst.refs = [4]*Cell{}
+		for r := range source.refsCount() {
+			ref := source.refs[r]
+			if index == nil {
+				dst.refs[r] = &cells[slices.Index(sources, ref)]
+			} else {
+				dst.refs[r] = &cells[index[ref]]
+			}
+		}
+
 		dst.meta = nil
 		if len(source.data) > 0 {
 			data := payload[payloadOffset : payloadOffset+len(source.data)]
@@ -104,13 +127,6 @@ func (c *Cell) CloneDetachedSized(cellsHint int) (*Cell, error) {
 			dst.meta = meta
 			metaOffset++
 			hashOffset += slots
-		}
-	}
-
-	for i, source := range sources {
-		refCount := source.refsCount()
-		for ref := 0; ref < refCount; ref++ {
-			cells[i].refs[ref] = &cells[index[source.refs[ref]]]
 		}
 	}
 

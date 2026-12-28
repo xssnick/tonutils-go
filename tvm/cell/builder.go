@@ -1033,68 +1033,60 @@ func (b *Builder) StoreSlice(bytes []byte, sz uint) error {
 	return nil
 }
 
-// appendBitRange appends a bit window without first realigning it into a
-// temporary buffer. Both offsets stay constant modulo eight while complete
-// bytes are consumed, which lets the common long path move 64 bits at a time.
+// appendBitRange completes the destination's partial byte once. The rest
+// is a left-aligned copy, including the common case of equal offsets.
 func appendBitRange(dst []byte, dstBitOffset uint, data []byte, bitOffset, sz uint) {
-	srcByte := int(bitOffset / 8)
-	srcShift := bitOffset % 8
-	dstByte := int(dstBitOffset / 8)
-	dstShift := dstBitOffset % 8
-	left := sz
-
-	if srcShift == 0 && dstShift == 0 {
-		bytesNeeded := int((sz + 7) / 8)
-		copy(dst[dstByte:dstByte+bytesNeeded], data[srcByte:srcByte+bytesNeeded])
-		left = 0
-	}
-
-	for left >= 64 {
-		var value uint64
-		if srcShift == 0 {
-			value = binary.BigEndian.Uint64(data[srcByte:])
-		} else {
-			value = binary.BigEndian.Uint64(data[srcByte:])<<srcShift |
-				uint64(data[srcByte+8])>>(8-srcShift)
-		}
-
-		if dstShift == 0 {
-			binary.BigEndian.PutUint64(dst[dstByte:], value)
-		} else {
-			dst[dstByte] |= byte(value >> (56 + dstShift))
-			binary.BigEndian.PutUint64(dst[dstByte+1:], value<<(8-dstShift))
-		}
-
-		srcByte += 8
-		dstByte += 8
-		left -= 64
-	}
-
-	for left > 0 {
-		value := data[srcByte] << srcShift
-		if srcShift != 0 && srcByte+1 < len(data) {
-			value |= data[srcByte+1] >> (8 - srcShift)
-		}
-
-		if dstShift == 0 {
-			dst[dstByte] = value
-		} else {
-			dst[dstByte] |= value >> dstShift
-			if left > 8-dstShift {
-				dst[dstByte+1] = value << (8 - dstShift)
+	dst = dst[dstBitOffset/8:]
+	if shift := dstBitOffset % 8; shift != 0 {
+		room := 8 - shift
+		if sz != 0 {
+			src := data[bitOffset/8:]
+			skip := bitOffset % 8
+			head := src[0] << skip
+			if skip > shift && len(src) > 1 {
+				head |= src[1] >> (8 - skip)
 			}
+			dst[0] |= head >> shift
 		}
-
-		if left <= 8 {
-			break
+		if sz <= room {
+			dst[0] &= byte(0xff << (room - sz))
+			return
 		}
-		srcByte++
-		dstByte++
-		left -= 8
+		sz -= room
+		bitOffset += room
+		dst = dst[1:]
 	}
 
-	if end := dstBitOffset + sz; end%8 != 0 {
-		dst[end/8] &= byte(0xFF << (8 - end%8))
+	src := data[bitOffset/8:]
+	shift := uint8(bitOffset % 8)
+	n := int((sz + 7) / 8)
+	dst = dst[:n]
+	if shift == 0 {
+		copy(dst, src[:n])
+	} else {
+		// Only the last source byte can lack lookahead. Include a
+		// partial output byte in the word loop if it spans two bytes.
+		full := int((uint(shift)+sz+7)/8) - 1
+		inv := 8 - shift
+		i := 0
+		for ; i+8 <= full; i += 8 {
+			word := binary.BigEndian.Uint64(src[i:])<<shift | uint64(src[i+8])>>inv
+			binary.BigEndian.PutUint64(dst[i:], word)
+		}
+		if i+4 <= full {
+			word := binary.BigEndian.Uint32(src[i:])<<shift | uint32(src[i+4])>>inv
+			binary.BigEndian.PutUint32(dst[i:], word)
+			i += 4
+		}
+		for ; i < full; i++ {
+			dst[i] = src[i]<<shift | src[i+1]>>inv
+		}
+		if full < n {
+			dst[full] = src[full] << shift
+		}
+	}
+	if rem := sz % 8; rem != 0 {
+		dst[n-1] &= byte(0xff << (8 - rem))
 	}
 }
 
