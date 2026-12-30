@@ -19,12 +19,16 @@ type AugDictItemView struct {
 }
 
 type AugDictIterator struct {
-	raw     *DictIterator
-	dict    *AugmentedDictionary
-	current AugDictItem
-	view    AugDictItemView
-	hasView bool
-	err     error
+	raw *DictIterator
+	// An interface here would make comparison of copied iterators
+	// panic for policies with function fields. Point to the dictionary's
+	// policy or to the adjacent policy in an inline iterator.
+	aug           *Augmentation
+	current       AugDictItem
+	view          AugDictItemView
+	hasView       bool
+	inlinePending bool
+	err           error
 }
 
 type AugDictForeachFunc func(value, extra *Slice, key *Cell) (bool, error)
@@ -34,21 +38,40 @@ type AugDictTraverseFunc func(keyPrefix *Cell, extra *Slice, value *Slice) (int,
 type AugDictBorrowedTraverseFunc func(keyPrefix, extra, value *Slice) (int, error)
 
 func newAugDictIterator(raw *DictIterator, dict *AugmentedDictionary) *AugDictIterator {
-	return &AugDictIterator{raw: raw, dict: dict}
+	it := &AugDictIterator{raw: raw}
+	if dict != nil {
+		it.aug = &dict.aug
+	}
+	return it
 }
 
 func (it *AugDictIterator) Next() bool {
-	if it == nil || it.err != nil || it.raw == nil || !it.raw.Next() {
-		if it != nil && it.raw != nil {
-			it.err = it.raw.Err()
-		}
+	if it == nil || it.err != nil {
 		return false
 	}
-	it.current = AugDictItem{}
-	it.hasView = false
-	raw := it.raw.View()
-	it.view = AugDictItemView{Key: raw.Key, Value: raw.Value, Extra: raw.Value}
-	if err := it.dict.skipExtra(&it.view.Value); err != nil {
+	if it.inlinePending {
+		it.inlinePending = false
+	} else {
+		if it.raw == nil || !it.raw.Next() {
+			if it.raw != nil {
+				it.err = it.raw.Err()
+			}
+			return false
+		}
+		it.current = AugDictItem{}
+		// The raw key always borrows the same cell until Reset.
+		if !it.hasView {
+			it.view.Key = it.raw.view.Key
+		}
+		it.view.Value = it.raw.view.Value
+		it.view.Extra = it.view.Value
+		it.hasView = false
+	}
+	if it.aug == nil || *it.aug == nil {
+		it.err = fmt.Errorf("augmentation is nil")
+		return false
+	}
+	if err := (*it.aug).SkipExtra(&it.view.Value); err != nil {
 		it.err = err
 		return false
 	}
@@ -106,7 +129,11 @@ func (it *AugDictIterator) Extra() *Slice {
 
 func (it *AugDictIterator) materializeKey() {
 	if it.current.Key == nil {
-		it.current.Key = it.raw.Key()
+		if it.raw == nil {
+			it.current.Key = it.view.Key.MustToCell()
+		} else {
+			it.current.Key = it.raw.Key()
+		}
 	}
 }
 
@@ -130,6 +157,7 @@ func (it *AugDictIterator) Reset() {
 	}
 	it.current = AugDictItem{}
 	it.view = AugDictItemView{}
+	it.inlinePending = false
 	it.hasView = false
 	it.err = nil
 	if it.raw != nil {
@@ -214,6 +242,26 @@ func (d *AugmentedDictionary) ForEachValueExtra(fn func(value, extra *Slice) (bo
 	return err
 }
 
+// ForEachValueExtraView visits the leaves in key order without building
+// keys. Each callback receives independent cursors by value. Reading or
+// retaining one cursor does not affect the rest of the walk. Return false
+// to stop early.
+func (d *AugmentedDictionary) ForEachValueExtraView(fn func(value, extra Slice) (bool, error)) error {
+	if d == nil || d.root == nil || fn == nil {
+		return nil
+	}
+	var value Slice
+	_, err := forEachDictLeafValue(d.root.withTraceCombined(d.trace), d.keySz, func(leaf Slice) (bool, error) {
+		value = leaf
+		if err := d.skipExtra(&value); err != nil {
+			return false, err
+		}
+		leaf.bitEnd, leaf.refEnd = value.bitStart, value.refStart
+		return fn(value, leaf)
+	})
+	return err
+}
+
 // ForEachValueBorrowed visits leaf values in unsigned key order without
 // building keys or returning the augmentation. The callback may consume
 // its slice but must not retain it. Returning an error stops the walk.
@@ -260,24 +308,27 @@ func (d *AugmentedDictionary) RangeExtra(rev bool, sgnd bool) ([]AugDictItem, er
 
 // RangeExtraWithBudget collects decomposed values and extras using the supplied budget.
 func (d *AugmentedDictionary) RangeExtraWithBudget(budget *DictWalkBudget, rev bool, sgnd bool) ([]AugDictItem, error) {
-	rawItems, err := d.RangeWithBudget(budget, rev, sgnd)
+	if d == nil || d.root == nil {
+		return []AugDictItem{}, nil
+	}
+	items := make([]AugDictItem, 0, dictRangeCapacity(d.root, d.keySz, budget))
+	err := collectFixedDictRange(d.root, d.keySz, rev, sgnd, dictWalk{lenient: true}, budget, cap(items), func(key *Cell, v Slice) {
+		pair := &[2]Slice{v, v}
+		items = append(items, AugDictItem{Key: key, Value: &pair[0], Extra: &pair[1]})
+	})
 	if err != nil {
 		return nil, err
 	}
-
-	items := make([]AugDictItem, len(rawItems))
-	for i, item := range rawItems {
-		value, extra, err := d.decomposeValueExtra(item.Value)
-		if err != nil {
+	// A complete walk must succeed before the first user-supplied
+	// extra skipper runs. A failed walk never exposes a partial result.
+	for _, it := range items {
+		if err := d.skipExtra(it.Value); err != nil {
+			*it.Value = *it.Extra
 			return nil, err
 		}
-		items[i] = AugDictItem{
-			Key:   item.Key,
-			Value: value,
-			Extra: extra,
-		}
+		it.Extra.bitEnd, it.Extra.refEnd = it.Value.bitStart, it.Value.refStart
 	}
-	return items, nil
+	return items[:len(items):len(items)], nil
 }
 
 // IteratorExtra creates a lazy depth-first decomposed iterator. Inspect Err
@@ -295,19 +346,10 @@ func (d *AugmentedDictionary) IteratorExtra(rev bool, sgnd bool) (*AugDictIterat
 // only for the duration of its callback; it must not be retained, nor read
 // through RawCell: that hands out the iterator's scratch key cell.
 func (d *AugmentedDictionary) ForEachBorrowed(rev bool, sgnd bool, fn AugDictBorrowedForeachFunc) error {
-	if fn == nil {
+	if fn == nil || d == nil || d.root == nil {
 		return nil
 	}
-	it, err := d.IteratorExtra(rev, sgnd)
-	if err != nil {
-		return err
-	}
-	for it.Next() {
-		if err = fn(it.View()); err != nil {
-			return err
-		}
-	}
-	return it.Err()
+	return walkBorrowedViews(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace, lenient: true}, nil, d, fn)
 }
 
 // IteratorAt creates a lazy raw iterator positioned at the nearest key to
@@ -475,41 +517,38 @@ func (d *AugmentedDictionary) Validate() error {
 		return fmt.Errorf("augmentation is nil")
 	}
 
+	scratch := augExtraPool.Get().(*augExtraScratch)
+	defer scratch.release()
 	if d.root == nil {
-		if !d.wrapped {
-			return nil
-		}
-		if d.rootExtra == nil {
-			return fmt.Errorf("augmented dict empty extra is absent")
-		}
+		return d.validateEmpty(scratch)
+	}
 
-		var expected Builder
-		if err := d.aug.EmptyExtra(&expected); err != nil {
+	after := &scratch.view
+	var rootExtra Slice
+	leaf := false
+	if after.loadAugmentedPayload(d.root, d.keySz) {
+		rootExtra = *after
+		leaf = after.refStart == 0
+		if err := d.aug.SkipExtra(after); err != nil {
 			return err
 		}
-		stored, err := d.rootExtra.BeginParse()
+		rootExtra.bitEnd, rootExtra.refEnd = after.bitStart, after.refStart
+	} else {
+		var node fixedDictNode
+		err := node.load(d.root, d.keySz, d.root.Trace())
+		if err != nil {
+			return fmt.Errorf("failed to load augmented dict root: %w", err)
+		}
+		if err = node.rejectSpecial("augmented dict"); err != nil {
+			return err
+		}
+		rootExtra, err = augmentedNodeExtraViewScratch(node, d.keySz, d.aug.SkipExtra, after)
 		if err != nil {
 			return err
 		}
-		if !expected.equalsSlice(stored) {
-			return fmt.Errorf("augmented dict empty extra mismatch")
-		}
-		return nil
+		leaf = node.isLeaf(d.keySz)
 	}
-
-	node, err := parseFixedDictNodeWithTrace(d.root, d.keySz, d.root.Trace())
-	if err != nil {
-		return fmt.Errorf("failed to load augmented dict root: %w", err)
-	}
-	if err = node.rejectSpecial("augmented dict"); err != nil {
-		return err
-	}
-	var after Slice
-	rootExtra, err := augmentedNodeExtraViewScratch(node, d.keySz, d.aug.SkipExtra, &after)
-	if err != nil {
-		return err
-	}
-	if !node.isLeaf(d.keySz) && (after.BitsLeft() != 0 || after.RefsNum() != 0) {
+	if !leaf && (after.BitsLeft() != 0 || after.RefsNum() != 0) {
 		return fmt.Errorf("invalid augmented dict root fork")
 	}
 	if !d.wrapped {
@@ -518,12 +557,34 @@ func (d *AugmentedDictionary) Validate() error {
 	if d.rootExtra == nil {
 		return fmt.Errorf("augmented dict root extra is absent")
 	}
-	stored, err := d.rootExtra.BeginParse()
-	if err != nil {
+	var stored Slice
+	if err := d.rootExtra.BeginParseInto(&stored); err != nil {
 		return err
 	}
-	if !equalSliceContents(&rootExtra, stored) {
+	if !equalSliceContents(&rootExtra, &stored) {
 		return fmt.Errorf("augmented dict root extra mismatch")
+	}
+	return nil
+}
+
+func (d *AugmentedDictionary) validateEmpty(scratch *augExtraScratch) error {
+	if !d.wrapped {
+		return nil
+	}
+	if d.rootExtra == nil {
+		return fmt.Errorf("augmented dict empty extra is absent")
+	}
+
+	expected := &scratch.empty
+	if err := d.aug.EmptyExtra(expected); err != nil {
+		return err
+	}
+	var stored Slice
+	if err := d.rootExtra.BeginParseInto(&stored); err != nil {
+		return err
+	}
+	if !expected.equalsSlice(&stored) {
+		return fmt.Errorf("augmented dict empty extra mismatch")
 	}
 	return nil
 }
@@ -615,7 +676,19 @@ func traverseAugmentedDictBorrowedNode(branch *Cell, trace *Trace, remaining uin
 		return false, nil
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, trace)
+	var node fixedDictNode
+	var err error
+	if trace == nil {
+		if n, end, ok := plainDictEdge(branch, remaining, true); ok {
+			node.labelLen = n
+			node.loader = Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
+			if n > 0 {
+				node.label = dictEdgeLabel(branch, n, end)
+			}
+			goto loaded
+		}
+	}
+	err = node.load(branch, remaining, trace)
 	if err != nil {
 		return false, err
 	}
@@ -628,12 +701,10 @@ func traverseAugmentedDictBorrowedNode(branch *Cell, trace *Trace, remaining uin
 		return false, err
 	}
 
-	savedPrefix := state.prefix.BitsUsed()
-	label := node.labelSlice()
-	if err = state.prefix.storeSliceFromSlice(&label, node.labelLen); err != nil {
+loaded:
+	if err = node.appendPrefix(&state.prefix, remaining); err != nil {
 		return false, err
 	}
-	defer state.prefix.truncateBits(savedPrefix)
 
 	if node.isLeaf(remaining) {
 		state.value = node.loader
@@ -651,19 +722,30 @@ func traverseAugmentedDictBorrowedNode(branch *Cell, trace *Trace, remaining uin
 		return directive > 0, nil
 	}
 
-	left, leftTrace, err := node.refAndTrace(0)
-	if err != nil {
+	var left, right *Cell
+	var leftTrace, rightTrace *Trace
+	if node.loader.trace == nil && node.loader.cell.meta == nil && node.loader.refStart == 0 && node.loader.refEnd >= 2 {
+		left, right = node.loader.cell.refs[0], node.loader.cell.refs[1]
+		leftTrace, rightTrace = left.Trace(), right.Trace()
+	} else {
+		left, leftTrace, err = node.refAndTrace(0)
+		if err != nil {
+			return false, err
+		}
+		right, rightTrace, err = node.refAndTrace(1)
+		if err != nil {
+			return false, err
+		}
+	}
+	state.extra = node.loader
+	if err = state.extra.SkipBitsAndRefs(0, 2); err != nil {
 		return false, err
 	}
-	right, rightTrace, err := node.refAndTrace(1)
-	if err != nil {
+	state.skipScratch = state.extra
+	if err = state.dict.aug.SkipExtra(&state.skipScratch); err != nil {
 		return false, err
 	}
-	state.extra, err = augmentedNodeExtraViewScratch(node, remaining, state.dict.aug.SkipExtra, &state.skipScratch)
-	if err != nil {
-		return false, err
-	}
-
+	state.extra.bitEnd, state.extra.refEnd = state.skipScratch.bitStart, state.skipScratch.refStart
 	directive, err := state.fn(state.keyView(), &state.extra, nil)
 	if err != nil {
 		return false, err
@@ -701,8 +783,7 @@ func traverseAugmentedDictBorrowedNode(branch *Cell, trace *Trace, remaining uin
 }
 
 func traverseAugmentedDictBorrowedChild(child *Cell, trace *Trace, remaining, prefixBits uint, bit uint64, state *augmentedDictBorrowedTraverseState) (bool, error) {
-	state.prefix.truncateBits(prefixBits)
-	if err := state.prefix.StoreUInt(bit, 1); err != nil {
+	if err := state.prefix.setDictBranch(prefixBits, uint(bit)); err != nil {
 		return false, err
 	}
 	return traverseAugmentedDictBorrowedNode(child, trace, remaining, state)
@@ -869,14 +950,15 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 		return augmentedDictFilterResult{changed: count != 0}, nil
 	}
 
-	node, err := parseFixedDictNode(root, remaining)
+	var node fixedDictNode
+	err := node.load(root, remaining, root.Trace())
 	if err != nil {
 		return augmentedDictFilterResult{}, err
 	}
 	if err = node.rejectSpecial("augmented dict"); err != nil {
 		return augmentedDictFilterResult{}, err
 	}
-	nodeExtra, err := augmentedNodeExtraView(node, remaining, state.dict.aug.SkipExtra)
+	nodeExtra, err := state.nodeExtra(&node, remaining)
 	if err != nil {
 		return augmentedDictFilterResult{}, err
 	}
@@ -884,10 +966,7 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 		return augmentedDictFilterResult{root: root, extra: nodeExtra}, nil
 	}
 
-	saved := state.prefix.BitsUsed()
-	defer state.prefix.truncateBits(saved)
-	label := node.labelSlice()
-	if err = state.prefix.storeSliceFromSlice(&label, node.labelLen); err != nil {
+	if err = node.appendPrefix(&state.prefix, remaining); err != nil {
 		return augmentedDictFilterResult{}, err
 	}
 
@@ -896,7 +975,7 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 		if err != nil {
 			return augmentedDictFilterResult{}, err
 		}
-		action, err := state.fn(value, extra, state.prefix.EndCell())
+		action, err := state.fn(value, extra, state.prefix.filterKey())
 		if err != nil {
 			return augmentedDictFilterResult{}, err
 		}
@@ -924,7 +1003,7 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 	if err != nil {
 		return augmentedDictFilterResult{}, err
 	}
-	if err = state.prefix.StoreUInt(0, 1); err != nil {
+	if err = state.prefix.setDictBranch(afterLabel, 0); err != nil {
 		return augmentedDictFilterResult{}, err
 	}
 	newLeft, err := filterAugmentedDictNode(left, childRemaining, state)
@@ -932,12 +1011,11 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 		return augmentedDictFilterResult{}, err
 	}
 
-	state.prefix.truncateBits(afterLabel)
 	right, err := node.ref(1)
 	if err != nil {
 		return augmentedDictFilterResult{}, err
 	}
-	if err = state.prefix.StoreUInt(1, 1); err != nil {
+	if err = state.prefix.setDictBranch(afterLabel, 1); err != nil {
 		return augmentedDictFilterResult{}, err
 	}
 	newRight, err := filterAugmentedDictNode(right, childRemaining, state)
@@ -966,4 +1044,21 @@ func filterAugmentedDictNode(root *Cell, remaining uint, state *augmentedDictFil
 		return augmentedDictFilterResult{}, err
 	}
 	return augmentedDictFilterResult{root: rebuilt, extra: extra, changed: true}, nil
+}
+
+func (s *augmentedDictFilterState) nodeExtra(node *fixedDictNode, remaining uint) (Slice, error) {
+	q := node.loader
+	if node.labelLen < remaining {
+		if q.RefsNum() < 2 {
+			return augmentedNodeExtraView(*node, remaining, s.dict.aug.SkipExtra)
+		}
+		q.refStart += 2
+	}
+	p := &s.mutation.skipScratch
+	*p = q
+	if err := s.dict.aug.SkipExtra(p); err != nil {
+		return Slice{}, err
+	}
+	q.bitEnd, q.refEnd = p.bitStart, p.refStart
+	return q, nil
 }

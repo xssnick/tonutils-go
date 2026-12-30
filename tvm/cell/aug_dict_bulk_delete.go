@@ -116,7 +116,8 @@ func (d *AugmentedDictionary) deleteMany(
 		return nil, Slice{}, fmt.Errorf("key is absent from the dictionary")
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, trace)
+	var node fixedDictNode
+	err := node.load(branch, keyOffset, trace)
 	if err != nil {
 		return nil, Slice{}, fmt.Errorf("failed to load branch: %w", err)
 	}

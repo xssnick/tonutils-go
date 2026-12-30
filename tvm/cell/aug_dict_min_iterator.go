@@ -236,7 +236,8 @@ func (it *AugMinIterator) open(
 	branchBit int,
 	out *augMinNode,
 ) error {
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, trace)
+	var node fixedDictNode
+	err := node.load(branch, remaining, trace)
 	if err != nil {
 		return err
 	}

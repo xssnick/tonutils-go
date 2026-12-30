@@ -289,7 +289,8 @@ func parseAugmentedNodeForCombine(view augmentedRootView, state *augmentedCombin
 	if state.loader.cell.IsSpecial() {
 		return augmentedCombineNode{}, fmt.Errorf("augmented dictionary merge does not support special cells inside dict tree: %v", state.loader.cell.GetType())
 	}
-	labelLen, label, err := readLabelView(view.keySz, &state.loader)
+	var label Slice
+	labelLen, err := loadLabelView(&label, view.keySz, &state.loader)
 	if err != nil {
 		return augmentedCombineNode{}, fmt.Errorf("failed to load augmented dictionary label: %w", err)
 	}

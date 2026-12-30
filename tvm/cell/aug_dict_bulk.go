@@ -644,7 +644,8 @@ func (d *AugmentedDictionary) setMany(
 			return nil, Slice{}, nil, err
 		}
 	}
-	node, err := parseFixedDictNodeWithTrace(parseBranch, keyOffset, trace)
+	var node fixedDictNode
+	err = node.load(parseBranch, keyOffset, trace)
 	if err != nil {
 		return nil, Slice{}, nil, fmt.Errorf("failed to load branch: %w", err)
 	}

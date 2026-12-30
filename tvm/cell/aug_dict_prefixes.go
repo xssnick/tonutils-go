@@ -39,7 +39,8 @@ func (d *AugmentedDictionary) keyPrefixesFrom(branch *Cell, remaining uint, pref
 	prefixBits := prefix.BitsUsed()
 	defer prefix.truncateBits(prefixBits)
 
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
 	if err != nil {
 		return err
 	}

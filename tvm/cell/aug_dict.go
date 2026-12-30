@@ -2,18 +2,29 @@ package cell
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
+	"math/bits"
 	"sync"
 )
 
 var ErrAugmentationSemanticsUnavailable = errors.New("augmented dict was loaded without augmentation semantics; provide an augmentation in LoadAugDict to enable mutation and extra validation")
 
-// EmptyExtra must be called for every mutation because implementations may
-// change availability at runtime. Pool only its empty destination: this keeps
-// that behavior while removing the 192-byte interface escape from the hot path.
-var augmentedWritabilityBuilderPool = sync.Pool{New: func() any { return new(Builder) }}
+// EmptyExtra may change availability between calls. Reuse its destination
+// and the temporary read cursor, never a result of the implementation.
+type augExtraScratch struct {
+	empty Builder
+	view  Slice
+}
+
+var augExtraPool = sync.Pool{New: func() any { return new(augExtraScratch) }}
+
+func (s *augExtraScratch) release() {
+	*s = augExtraScratch{}
+	augExtraPool.Put(s)
+}
 
 type AugmentedExtraSkipper func(*Slice) error
 
@@ -75,6 +86,16 @@ type AugmentedDictionary struct {
 	trace *Trace
 }
 
+// Only single-key mutations borrow this state. All returned views point
+// to the old tree or newly finalized cells, never to the builder shell.
+// A panic in an augmentation discards the state like a local variable.
+var augmentedMutationPool = sync.Pool{New: func() any { return new(augmentedMutationState) }}
+
+func (st *augmentedMutationState) release() {
+	*st = augmentedMutationState{}
+	augmentedMutationPool.Put(st)
+}
+
 type augmentedMutationState struct {
 	extra                 Builder
 	node                  Builder
@@ -115,14 +136,16 @@ func NewAugDict(keySz uint, aug Augmentation) (*AugmentedDictionary, error) {
 		return nil, fmt.Errorf("augmentation is nil")
 	}
 
-	var rootExtra Builder
-	if err := aug.EmptyExtra(&rootExtra); err != nil {
+	scratch := augExtraPool.Get().(*augExtraScratch)
+	defer scratch.release()
+	rootExtra := &scratch.empty
+	if err := aug.EmptyExtra(rootExtra); err != nil {
 		return nil, fmt.Errorf("failed to compute empty extra: %w", err)
 	}
 
 	return &AugmentedDictionary{
 		keySz:     keySz,
-		rootExtra: rootExtra.EndCell(),
+		rootExtra: finishAugExtra(rootExtra),
 		wrapped:   true,
 		bornEmpty: true,
 		aug:       aug,
@@ -223,73 +246,119 @@ func (c *Slice) ToAugDictWithValueAndAugmentation(keySz uint, aug Augmentation, 
 // On success c advances past the dictionary; on error both cursors are
 // unchanged. dst must not alias c.
 func (c *Slice) LoadAugDictInlineRootExtraInto(keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper, dst *Slice) error {
-	cursor := *c
-
 	// The materialized loader parses extras twice. On traced paths this is
-	// observable through child/load hooks; lazy or proof refs may also yield
+	// observable through child/load hooks. Lazy or proof refs may also yield
 	// a different error on their second load. Keep its exact access sequence.
-	materialize := skipValue == nil || c.trace != nil || c.cell.IsVirtualized() || c.cell.IsSpecial()
+	if skipValue == nil || c.trace != nil || c.cell.IsVirtualized() || c.cell.IsSpecial() {
+		return c.loadInlineAugMaterialized(keySz, aug, skipValue, dst)
+	}
+	// Check depth while looking for references that require the materialized path.
+	// Only consumed refs matter, so a suspect depth warrants a second look.
+	checkDepth := false
 	for _, ref := range c.cell.refs[c.refStart:c.refEnd] {
-		if ref.meta != nil || ref.IsSpecial() || ref.IsLazy() {
-			materialize = true
-			break
+		if ref.meta != nil || ref.flags&(cellFlagLazy|cellFlagSpecial) != 0 {
+			return c.loadInlineAugMaterialized(keySz, aug, skipValue, dst)
+		}
+		if ref.depth0 >= maxDepth || ref.flags&cellFlagLevelMaskMask != 0 {
+			checkDepth = true
 		}
 	}
+
 	var extra Slice
-	if materialize {
-		dict, err := cursor.ToAugDictWithValueAndAugmentation(keySz, aug, skipValue)
-		if err != nil {
-			return err
-		}
-		if err = dict.LoadRootExtraInto(&extra); err != nil {
-			return err
-		}
-		if skipValue == nil {
-			cursor.bitStart, cursor.refStart = cursor.bitEnd, cursor.refEnd
-		}
-	} else {
-		if aug == nil {
-			return fmt.Errorf("augmentation is nil")
-		}
-		if err := validateDictKeySize(keySz); err != nil {
-			return fmt.Errorf("failed to validate augmented dict: %w", err)
-		}
-		if _, err := parseAugDictRootNode(keySz, &cursor, aug, skipValue, &extra); err != nil {
-			return err
-		}
-		// A borrowed builder value can contain a ref stored with unchecked
-		// depth. Materializing the inline root would reject it here.
+	if aug == nil {
+		return fmt.Errorf("augmentation is nil")
+	}
+	if err := validateDictKeySize(keySz); err != nil {
+		return fmt.Errorf("failed to validate augmented dict: %w", err)
+	}
+	// Keep the caller's cursor unchanged until both skippers and the
+	// optional second read have succeeded.
+	cursor := *c
+	if _, err := parseAugDictRootNode(keySz, &cursor, aug, skipValue, &extra); err != nil {
+		return err
+	}
+	// A borrowed builder value can contain a ref stored with unchecked
+	// depth. Materializing the inline root would reject it here.
+	if checkDepth {
 		if err := validateCellRefDepthLimit(c.cell.refs[c.refStart:cursor.refStart]); err != nil {
 			return err
 		}
-		if extra.RefsNum() != 0 {
-			// A skipper can follow an ordinary ref to a traced or lazy
-			// descendant. Replay its second read within the captured node.
-			second := extra
-			second.bitEnd, second.refEnd = cursor.bitStart, cursor.refStart
-			if err := aug.SkipExtra(&second); err != nil {
-				return err
-			}
-			extra.bitEnd, extra.refEnd = second.bitStart, second.refStart
+	}
+	if extra.RefsNum() != 0 {
+		if err := recheckInlineAugExtra(aug, &cursor, &extra); err != nil {
+			return err
 		}
 	}
-
 	*c = cursor
 	*dst = extra
 	return nil
+}
+
+func (c *Slice) loadInlineAugMaterialized(keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper, dst *Slice) error {
+	var extra Slice
+	cursor := *c
+	dict, err := cursor.ToAugDictWithValueAndAugmentation(keySz, aug, skipValue)
+	if err != nil {
+		return err
+	}
+	if err = dict.LoadRootExtraInto(&extra); err != nil {
+		return err
+	}
+	if skipValue == nil {
+		cursor.bitStart, cursor.refStart = cursor.bitEnd, cursor.refEnd
+	}
+	*c = cursor
+
+	*dst = extra
+	return nil
+}
+
+// A skipper can follow a plain reference to a traced or lazy descendant.
+// Replay its second read within the captured node.
+func recheckInlineAugExtra(aug Augmentation, c, extra *Slice) error {
+	second := *extra
+	second.bitEnd, second.refEnd = c.bitStart, c.refStart
+	if err := aug.SkipExtra(&second); err != nil {
+		return err
+	}
+	extra.bitEnd, extra.refEnd = second.bitStart, second.refStart
+	return nil
+}
+
+// The hml_long tag and length of a full 64-bit key take nine bits.
+// They always fit in two bytes even for an unaligned inline root.
+func inlineLabelHeader64(s *Slice) uint16 {
+	d := s.cell.data[s.bitStart/8:]
+	h := binary.BigEndian.Uint16(d)
+	return (h << (s.bitStart & 7)) >> 7
 }
 
 // parseAugDictRootNode consumes one HashmapAug node from loader and reports
 // whether it was a leaf. skipValue may be nil when the leaf value occupies the
 // rest of the slice; the node is then left unconsumed past its extra.
 func parseAugDictRootNode(keySz uint, loader *Slice, aug Augmentation, skipValue AugmentedExtraSkipper, extra *Slice) (bool, error) {
-	labelLen, _, err := readLabelView(keySz, loader)
+	var labelLen uint
+	var err error
+	if keySz == 64 && loader.BitsLeft() >= 9 {
+		head := inlineLabelHeader64(loader)
+		n := uint(head & 127)
+		if head>>7 == 2 && n <= 64 && loader.BitsLeft() >= 9+n {
+			loader.bitStart += uint16(9 + n)
+			labelLen = n
+		} else {
+			labelLen, err = skipDictLabel(keySz, loader)
+		}
+	} else {
+		labelLen, err = skipDictLabel(keySz, loader)
+	}
 	if err != nil {
 		return false, fmt.Errorf("%w: failed to parse root label: %w", ErrNotInlineAugDictNode, err)
 	}
 
 	leaf := labelLen == keySz
-	if !leaf {
+	if !leaf && loader.trace == nil && loader.cell.meta == nil && loader.RefsNum() >= 2 {
+		loader.refStart += 2
+	} else if !leaf {
 		if _, err = loader.LoadRefCell(); err != nil {
 			return false, fmt.Errorf("%w: failed to load root fork left ref: %w", ErrNotInlineAugDictNode, err)
 		}
@@ -306,8 +375,8 @@ func parseAugDictRootNode(keySz uint, loader *Slice, aug Augmentation, skipValue
 		return false, fmt.Errorf("%w: failed to skip root fork extra: %w", ErrNotInlineAugDictNode, err)
 	}
 	if extra != nil {
-		start.bitEnd, start.refEnd = loader.bitStart, loader.refStart
 		*extra = start
+		extra.bitEnd, extra.refEnd = loader.bitStart, loader.refStart
 	}
 	if leaf && skipValue != nil {
 		if err = skipValue(loader); err != nil {
@@ -333,11 +402,14 @@ func (c *Slice) LoadAugDict(keySz uint, aug Augmentation, asProof bool) (*Augmen
 // synthetic root cell is built, so no hashing happens. Reset is unsupported
 // on the returned iterator: the inline root has no standalone cell to rewind to.
 func (c *Slice) AugDictInlineIterator(keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper, rev bool, sgnd bool) (*AugDictIterator, error) {
-	raw, dict, err := newAugDictIteratorInline(c, keySz, aug, skipValue, rev, sgnd)
-	if err != nil {
+	var node fixedDictNode
+	if err := parseAugDictIteratorRoot(&node, c, keySz, aug, skipValue); err != nil {
 		return nil, err
 	}
-	return newAugDictIterator(raw, dict), nil
+	if node.isLeaf(keySz) {
+		return newInlineAugItem(&node.label, &node.loader, aug)
+	}
+	return newAugDictIteratorInline(&node, keySz, aug, rev, sgnd), nil
 }
 
 // AugDictInlineIteratorAt is AugDictInlineIterator positioned at the nearest
@@ -348,82 +420,216 @@ func (c *Slice) AugDictInlineIteratorAt(keySz uint, aug Augmentation, skipValue 
 		return nil, fmt.Errorf("incorrect key size")
 	}
 
-	raw, dict, err := newAugDictIteratorInline(c, keySz, aug, skipValue, rev, sgnd)
-	if err != nil {
+	var node fixedDictNode
+	if err := parseAugDictIteratorRoot(&node, c, keySz, aug, skipValue); err != nil {
 		return nil, err
 	}
-
 	var target Slice
-	if err = key.BeginParseInto(&target); err != nil {
+	if err := key.BeginParseInto(&target); err != nil {
 		return nil, fmt.Errorf("failed to load key: %w", err)
 	}
-	if err = raw.seekFromTop(&target, allowEq); err != nil {
+	if node.isLeaf(keySz) && target.BitsLeft() == keySz {
+		// A single leaf needs no path or siblings. In signed order only
+		// a difference at the sign bit can reverse the comparison.
+		cmp := node.label.LexCompare(&target)
+		if sgnd && (node.label.PreloadUInt16Padded()^target.PreloadUInt16Padded())&0x8000 != 0 {
+			cmp = -cmp
+		}
+		before := cmp < 0
+		if rev {
+			before = cmp > 0
+		}
+		if before || cmp == 0 && !allowEq {
+			return new(inlineAugIterator).init(aug), nil
+		}
+		if cmp == 0 && canCopyDictKey(key, &target) {
+			it := new(inlineAugIterator).init(aug)
+			it.inlinePending = true
+			target.cell = copyDictKey(key)
+			it.view.Key = target
+			it.view.Value = node.loader
+			it.view.Extra = node.loader
+			return it, nil
+		}
+		return newInlineAugItem(&node.label, &node.loader, aug)
+	}
+	it := newAugDictIteratorInline(&node, keySz, aug, rev, sgnd)
+	if err := it.raw.seekFromTop(&target, allowEq); err != nil {
 		return nil, err
 	}
-	return newAugDictIterator(raw, dict), nil
+	return it, nil
 }
 
-// newAugDictIteratorInline parses the inline root node at the slice position,
+// parseAugDictIteratorRoot parses the inline root node at the slice position,
 // bounds its view to exactly the dictionary content (so a leaf value excludes
-// unrelated payload following the dict in the same cell) and pushes it as the
-// root frame of a fresh iterator. The caller's slice is advanced past the dict.
-func newAugDictIteratorInline(loader *Slice, keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper, rev, invertFirst bool) (*DictIterator, *AugmentedDictionary, error) {
+// unrelated payload following the dict in the same cell) and advances the caller.
+func parseAugDictIteratorRoot(node *fixedDictNode, loader *Slice, keySz uint, aug Augmentation, skipValue AugmentedExtraSkipper) error {
 	if aug == nil {
-		return nil, nil, fmt.Errorf("augmentation is nil")
+		return fmt.Errorf("augmentation is nil")
 	}
 	if err := validateDictKeySize(keySz); err != nil {
-		return nil, nil, fmt.Errorf("failed to validate augmented dict: %w", err)
+		return fmt.Errorf("failed to validate augmented dict: %w", err)
 	}
 
-	labelLen, label, err := readLabelView(keySz, loader)
+	labelLen, err := loadInlineLabel(&node.label, keySz, loader)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 
 	body := *loader // positioned right after the label, like a cell-rooted node
-	if labelLen == keySz {
-		if err = aug.SkipExtra(loader); err != nil {
-			return nil, nil, err
+	if labelLen != keySz {
+		if loader.RefsNum() < 2 {
+			return ErrNoMoreRefs
 		}
+		loader.refStart += 2
+	}
+	if err = aug.SkipExtra(loader); err != nil {
+		return err
+	}
+	if labelLen == keySz {
 		if skipValue != nil {
 			if err = skipValue(loader); err != nil {
-				return nil, nil, err
+				return err
 			}
 		} else {
 			loader.bitStart = loader.bitEnd
 			loader.refStart = loader.refEnd
 		}
-	} else {
-		if err = loader.SkipBitsAndRefs(0, 2); err != nil {
-			return nil, nil, err
-		}
-		if err = aug.SkipExtra(loader); err != nil {
-			return nil, nil, err
-		}
 	}
 	body.bitEnd = loader.bitStart
 	body.refEnd = loader.refStart
 
-	node := fixedDictNode{
-		cell:     body.cell,
-		loader:   body,
-		label:    label,
-		labelLen: labelLen,
-	}
+	node.loader = body
+	node.cell = body.cell
+	node.labelLen = labelLen
 	if err = node.rejectSpecial("augmented dict"); err != nil {
-		return nil, nil, err
+		return err
 	}
 
-	it := &DictIterator{keySz: keySz, rev: rev, invertFirst: invertFirst, lenientForkShape: true}
-	it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
-	if err = it.pushNode(node); err != nil {
-		return nil, nil, err
+	return nil
+}
+
+func loadInlineLabel(dst *Slice, keySz uint, loader *Slice) (uint, error) {
+	left := loader.BitsLeft()
+	start := uint(loader.bitStart)
+	if keySz == 64 && left >= 9 {
+		head := inlineLabelHeader64(loader)
+		n := uint(head & 127)
+		if head>>7 == 2 && n <= 64 && left >= 9+n {
+			loader.bitStart += uint16(9 + n)
+			*dst = Slice{cell: loader.cell, bitStart: uint16(start) + 9, bitEnd: loader.bitStart}
+			return n, nil
+		}
 	}
-	return it, &AugmentedDictionary{keySz: keySz, aug: aug}, nil
+	if left >= 2 {
+		d := loader.cell.data[start/8:]
+		if n, end, ok := dictLabelAt(d, start&7, left, keySz); ok {
+			head := loader.PreloadUInt16Padded()
+			if head >= 0xc000 {
+				src := dictSameZerosCell
+				if head&0x2000 != 0 {
+					src = dictSameOnesCell
+				}
+				*dst = Slice{cell: src, bitEnd: uint16(n)}
+			} else {
+				at := loader.bitStart + uint16(end)
+				*dst = Slice{cell: loader.cell, bitStart: at - uint16(n), bitEnd: at}
+			}
+			loader.bitStart += uint16(end)
+			return n, nil
+		}
+	}
+	return loadLabelView(dst, keySz, loader)
+}
+
+// Keep the policy next to the inline iterator, outside the value
+// callers can copy and compare. A ReadOnlyAugmentation contains a
+// function, so comparing two copies of that interface can panic.
+type inlineAugIterator struct {
+	it  AugDictIterator
+	aug Augmentation
+}
+
+func (p *inlineAugIterator) init(aug Augmentation) *AugDictIterator {
+	p.aug = aug
+	p.it.aug = &p.aug
+	return &p.it
+}
+
+func newAugDictIteratorInline(node *fixedDictNode, keySz uint, aug Augmentation, rev, invertFirst bool) *AugDictIterator {
+	// An inline dictionary rarely needs as many pending forks as a
+	// standalone one. Keep four with the cursor and grow on demand.
+	bundle := new(struct {
+		holder inlineAugIterator
+		raw    DictIterator
+		frames [4]dictIteratorFrame
+	})
+
+	bundle.raw.keySz = keySz
+	bundle.raw.rev = rev
+	bundle.raw.invertFirst = invertFirst
+	bundle.raw.lenientForkShape = true
+	bundle.raw.stack = bundle.frames[:0]
+	if node.labelLen != 0 {
+		writeIteratorLabel(&bundle.raw.key, 0, node.label.cell.data, uint(node.label.bitStart), node.labelLen)
+		bundle.raw.pos = node.labelLen
+	}
+	bundle.raw.view.Value = node.loader
+	it := bundle.holder.init(aug)
+	it.raw = &bundle.raw
+	return it
+}
+
+// A one-leaf iterator has no descent stack. Give the borrowed key
+// its own backing cell so BaseCell cannot expose the container.
+func newInlineAugItem(label, body *Slice, aug Augmentation) (*AugDictIterator, error) {
+	var it *AugDictIterator
+	var k *Cell
+	width := label.BitsLeft()
+	size := (width + 7) / 8
+	if width <= 64 {
+		item := new(struct {
+			holder inlineAugIterator
+			key    cellWithBuf8
+		})
+		it = item.holder.init(aug)
+		k = &item.key.c
+		k.data = item.key.buf[:size:size]
+		binary.BigEndian.PutUint64(item.key.buf[:], label.PreloadUInt64Padded())
+	} else {
+		if width <= 320 {
+			item := new(struct {
+				holder inlineAugIterator
+				key    cellWithBuf40
+			})
+			it = item.holder.init(aug)
+			k = &item.key.c
+			k.data = item.key.buf[:size:size]
+		} else {
+			item := new(struct {
+				holder inlineAugIterator
+				key    cellWithBuf128
+			})
+			it = item.holder.init(aug)
+			k = &item.key.c
+			k.data = item.key.buf[:size:size]
+		}
+		if err := label.PreloadSliceInto(k.data, width); err != nil {
+			return nil, err
+		}
+	}
+	k.bitsSz = uint16(width)
+	it.inlinePending = true
+	it.view.Key = Slice{cell: k, bitEnd: k.bitsSz, forceCopyOnToCell: true}
+	it.view.Value = *body
+	it.view.Extra = *body
+	return it, nil
 }
 
 func (c *Slice) loadAugDictWithAugmentation(keySz uint, aug Augmentation) (*AugmentedDictionary, error) {
-	hasSemantics, err := augmentationSupportsSemantics(aug)
+	scratch := augExtraPool.Get().(*augExtraScratch)
+	defer scratch.release()
+	hasSemantics, err := scratch.supportsSemantics(aug)
 	if err != nil {
 		return nil, err
 	}
@@ -434,14 +640,15 @@ func (c *Slice) loadAugDictWithAugmentation(keySz uint, aug Augmentation) (*Augm
 	}
 
 	if !hasRoot {
-		rootExtra, err := captureConsumedPrefix(c, aug.SkipExtra)
+		rootExtra, err := capturePrefixScratch(c, aug.SkipExtra, &scratch.view)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load augmented dict empty extra: %w", err)
 		}
 
 		if hasSemantics {
-			var expected Builder
-			if err = aug.EmptyExtra(&expected); err != nil {
+			scratch.empty = Builder{}
+			expected := &scratch.empty
+			if err = aug.EmptyExtra(expected); err != nil {
 				return nil, fmt.Errorf("failed to compute augmented dict empty extra: %w", err)
 			}
 			if !expected.EqualsCell(rootExtra) {
@@ -462,7 +669,7 @@ func (c *Slice) loadAugDictWithAugmentation(keySz uint, aug Augmentation) (*Augm
 		return nil, fmt.Errorf("failed to load augmented dict root ref: %w", err)
 	}
 
-	rootExtra, err := captureConsumedPrefix(c, aug.SkipExtra)
+	rootExtra, err := capturePrefixScratch(c, aug.SkipExtra, &scratch.view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load augmented dict root extra: %w", err)
 	}
@@ -471,11 +678,11 @@ func (c *Slice) loadAugDictWithAugmentation(keySz uint, aug Augmentation) (*Augm
 		return nil, fmt.Errorf("failed to validate augmented dict root: %w", err)
 	}
 
-	nodeExtra, err := extractAugmentedNodeExtra(root.WithTrace(nil), keySz, aug.SkipExtra)
+	matches, err := matchesAugmentedRootExtra(root.WithTrace(nil), keySz, aug.SkipExtra, rootExtra, &scratch.view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract augmented dict node extra: %w", err)
 	}
-	if !equalCellContents(rootExtra, nodeExtra) {
+	if !matches {
 		return nil, fmt.Errorf("augmented dict root extra mismatch")
 	}
 
@@ -488,14 +695,59 @@ func (c *Slice) loadAugDictWithAugmentation(keySz uint, aug Augmentation) (*Augm
 	}).SetTrace(root.Trace()), nil
 }
 
+// loadAugmentedPayload skips the label and fork children without loading
+// either child. A false result leaves tracing, resolution and all errors
+// to the regular node parser.
+func (v *Slice) loadAugmentedPayload(c *Cell, width uint) bool {
+	n, end, ok := plainDictEdge(c, width, true)
+	if !ok {
+		return false
+	}
+	var first uint8
+	if n < width {
+		first = 2
+	}
+	v.cell = c
+	v.trace = nil
+	v.bitStart = uint16(end)
+	v.bitEnd = c.bitsSz
+	v.refStart = first
+	v.refEnd = uint8(c.refsCount())
+	v.forceCopyOnToCell = false
+	return true
+}
+
+// Comparing a reference-free node extra only needs its bits. Keep the
+// wrapper extra as the owned cell and avoid hashing a second temporary
+// cell. Reference-bearing extras still use the full depth-checked loader.
+func matchesAugmentedRootExtra(root *Cell, width uint, skip AugmentedExtraSkipper, stored *Cell, after *Slice) (bool, error) {
+	if after.loadAugmentedPayload(root, width) && after.RefsNum() == 0 {
+		view := *after
+		if err := skip(after); err != nil {
+			return false, err
+		}
+		size := view.BitsLeft() - after.BitsLeft()
+		if size > view.BitsLeft() {
+			return false, ErrNotEnoughData(int(view.BitsLeft()), int(size))
+		}
+		view.bitEnd = view.bitStart + uint16(size)
+		wrapper := Slice{cell: stored, bitEnd: stored.bitsSz, refEnd: uint8(stored.refsCount())}
+		return equalSliceContents(&view, &wrapper), nil
+	}
+	extra, err := extractAugmentedNodeExtra(root, width, skip)
+	return err == nil && equalCellContents(stored, extra), err
+}
+
 func (c *Slice) loadAugDictAsProof(keySz uint, aug Augmentation) (*AugmentedDictionary, error) {
+	scratch := augExtraPool.Get().(*augExtraScratch)
+	defer scratch.release()
 	hasRoot, err := c.LoadBoolBit()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load augmented dict root flag: %w", err)
 	}
 
 	if !hasRoot {
-		rootExtra, err := captureConsumedPrefix(c, aug.SkipExtra)
+		rootExtra, err := capturePrefixScratch(c, aug.SkipExtra, &scratch.view)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load augmented dict empty extra: %w", err)
 		}
@@ -513,7 +765,7 @@ func (c *Slice) loadAugDictAsProof(keySz uint, aug Augmentation) (*AugmentedDict
 		return nil, fmt.Errorf("failed to load augmented dict root ref: %w", err)
 	}
 
-	rootExtra, err := captureConsumedPrefix(c, aug.SkipExtra)
+	rootExtra, err := capturePrefixScratch(c, aug.SkipExtra, &scratch.view)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load augmented dict root extra: %w", err)
 	}
@@ -897,20 +1149,13 @@ func (d *AugmentedDictionary) loadValueWithExtraByUintKeyInto(key uint64, valueE
 	if d == nil {
 		return fmt.Errorf("dict is nil")
 	}
-	if d.keySz <= dictWordLookupMaxKeyBits {
-		if key>>d.keySz != 0 {
-			return ErrTooBigValue
-		}
-		return findKeyWordInto(d.root, d.trace, key, d.keySz, valueExtra, dictWalk{lenient: true})
+	if key>>d.keySz != 0 {
+		return ErrTooBigValue
 	}
-
-	var keyBuilder Builder
-	if err := initUintKeyBuilder(key, d.keySz, &keyBuilder); err != nil {
-		return err
+	if d.keySz > maxDictKeyBits {
+		return ErrTooBigSize
 	}
-	keyCell := Cell{data: keyBuilder.data[:keyBuilder.usedBytes()], bitsSz: uint16(keyBuilder.bitsSz)}
-	keySlice := Slice{cell: &keyCell, bitEnd: keyCell.bitsSz}
-	return d.loadValueWithExtraByKeySliceInto(&keySlice, valueExtra)
+	return findKeyWordInto(d.root, d.trace, key, d.keySz, valueExtra, dictWalk{lenient: true})
 }
 
 func (d *AugmentedDictionary) loadValueWithExtraByKeySliceInto(key, valueExtra *Slice) error {
@@ -1262,15 +1507,14 @@ func (d *AugmentedDictionary) setCellWithModeSlice(keySlice *Slice, value *Cell,
 }
 
 func (d *AugmentedDictionary) setValueWithModeSlice(keySlice *Slice, value *Builder, valueCell *Cell, mode DictSetMode) (bool, error) {
-	var state augmentedMutationState
-	newRoot, rootExtra, changed, err := d.set(d.root, d.root.Trace(), keySlice, d.keySz, value, valueCell, mode, &state)
+	newRoot, rootExtra, _, changed, err := d.editAugKey(keySlice, value, valueCell, mode, false)
 	if err != nil {
 		return false, err
 	}
 	if !changed {
 		return false, nil
 	}
-	rootExtraCell, err := rootExtra.ToCell()
+	rootExtraCell, err := materializeRootExtra(&rootExtra)
 	if err != nil {
 		return false, err
 	}
@@ -1297,6 +1541,9 @@ func (d *AugmentedDictionary) ToCell() (*Cell, error) {
 		return nil, err
 	}
 
+	if rootExtra.refsCount() == 0 && rootExtra.bitsSz <= 1022 {
+		return storeAugWrapper(d.root, rootExtra)
+	}
 	b := BeginCell()
 	var rootExtraBuilder Builder
 	rootExtra.ToBuilderInto(&rootExtraBuilder)
@@ -1322,6 +1569,46 @@ func (d *AugmentedDictionary) ToCell() (*Cell, error) {
 	return b.EndCell(), nil
 }
 
+func storeAugWrapper(root, extra *Cell) (*Cell, error) {
+	n := uint(extra.bitsSz)
+	size := int((n + 8) / 8)
+	var c *Cell
+	if n < 64 {
+		x := dictDataWord(extra.data, 0) >> (64 - n) << (63 - n)
+		if root == nil {
+			return newAugExtraWord(x, n+1), nil
+		}
+		item := new(cellWithBuf8)
+		c = &item.c
+		c.data = item.buf[:size:size]
+		binary.BigEndian.PutUint64(item.buf[:], x)
+	} else {
+		c = newCellWithData(size)
+		if n >= 72 {
+			writeDictKeyTail(c.data, n+1, 1, extra.data, 0)
+		} else {
+			appendBitRange(c.data, 1, extra.data, 0, n)
+		}
+	}
+	c.bitsSz = uint16(n + 1)
+	if root == nil {
+		if n == 64 && binary.BigEndian.Uint64(extra.data) == 0 {
+			c.typ = encodeCellTypeCache(OrdinaryCellType)
+			c.hash0 = zeroAugHashes[65]
+		} else {
+			finishOrdinaryLeaf(c)
+		}
+		return c, nil
+	}
+	c.data[0] |= 0x80
+	c.refs[0] = root
+	c.setRefsCount(1)
+	if err := finishOrdinaryParent(c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 func (d *AugmentedDictionary) MustToCell() *Cell {
 	c, err := d.ToCell()
 	if err != nil {
@@ -1345,14 +1632,13 @@ func (d *AugmentedDictionary) ensureWritable() error {
 	if d == nil || d.aug == nil {
 		return fmt.Errorf("augmentation is nil")
 	}
-	scratch := augmentedWritabilityBuilderPool.Get().(*Builder)
-	err := d.aug.EmptyExtra(scratch)
-	clear(scratch.data[:scratch.usedBytes()])
-	clear(scratch.refs[:scratch.refsNum])
-	scratch.trace = nil
-	scratch.bitsSz = 0
-	scratch.refsNum = 0
-	augmentedWritabilityBuilderPool.Put(scratch)
+	return probeEmptyExtra(d.aug)
+}
+
+func probeEmptyExtra(aug Augmentation) error {
+	s := augExtraPool.Get().(*augExtraScratch)
+	err := aug.EmptyExtra(&s.empty)
+	s.release()
 	return err
 }
 
@@ -1383,14 +1669,13 @@ func (d *AugmentedDictionary) decomposeValueExtra(valueExtra *Slice) (*Slice, *S
 	if valueExtra == nil {
 		return nil, nil, ErrNoSuchKeyInDict
 	}
-	// Both cursors view the same original leaf, but callers may keep
-	// either one. Give the pair a fresh shared allocation for each leaf.
-	pair := new([2]Slice)
-	value, extra := &pair[0], &pair[1]
-	if err := d.decomposeValueExtraInto(valueExtra, value, extra); err != nil {
+	pair := &[2]Slice{*valueExtra, *valueExtra}
+	if err := d.skipExtra(&pair[0]); err != nil {
+		pair[0] = Slice{}
 		return nil, nil, err
 	}
-	return value, extra, nil
+	pair[1].bitEnd, pair[1].refEnd = pair[0].bitStart, pair[0].refStart
+	return &pair[0], &pair[1], nil
 }
 
 func (d *AugmentedDictionary) decomposeValueExtraInto(valueExtra, value, extra *Slice) error {
@@ -1436,6 +1721,10 @@ func augmentedNodeExtraViewScratch(node fixedDictNode, remaining uint, skipExtra
 		}
 	}
 
+	return cutAugmentedExtra(extra, skipExtra, after)
+}
+
+func cutAugmentedExtra(extra Slice, skipExtra AugmentedExtraSkipper, after *Slice) (Slice, error) {
 	*after = extra
 	if err := skipExtra(after); err != nil {
 		return Slice{}, err
@@ -1458,7 +1747,24 @@ func extractAugmentedNodeExtraViewScratch(c *Cell, keySz uint, skipExtra Augment
 // onto the cell costs a whole cell copy per visited node; passing it as an
 // argument notifies exactly the same loads without one.
 func extractAugmentedNodeExtraViewWithTraceScratch(c *Cell, trace *Trace, keySz uint, skipExtra AugmentedExtraSkipper, after *Slice) (Slice, error) {
-	node, err := parseFixedDictNodeWithTrace(c, keySz, trace)
+	if trace == nil && c != nil {
+		if after.loadAugmentedPayload(c, keySz) {
+			payload := *after
+			if err := skipExtra(after); err != nil {
+				return Slice{}, err
+			}
+			payload.bitEnd, payload.refEnd = after.bitStart, after.refStart
+			return payload, nil
+		}
+	}
+	return parseAugmentedNodeExtraView(c, trace, keySz, skipExtra, after)
+}
+
+// The simple edge path has already declined the cell. Keep label
+// validation, lazy loading and trace propagation in one place.
+func parseAugmentedNodeExtraView(c *Cell, trace *Trace, keySz uint, skipExtra AugmentedExtraSkipper, after *Slice) (Slice, error) {
+	var node fixedDictNode
+	err := node.load(c, keySz, trace)
 	if err != nil {
 		return Slice{}, fmt.Errorf("failed to load augmented dict node: %w", err)
 	}
@@ -1491,8 +1797,7 @@ func (d *AugmentedDictionary) lookupDeleteWithExtra(key *Cell) (*Slice, bool, er
 }
 
 func (d *AugmentedDictionary) lookupDeleteWithExtraSlice(keySlice *Slice) (Slice, bool, error) {
-	var state augmentedMutationState
-	newRoot, rootExtra, removed, changed, err := d.delete(d.root, d.root.Trace(), keySlice, d.keySz, &state)
+	newRoot, rootExtra, removed, changed, err := d.editAugKey(keySlice, nil, nil, DictSetModeSet, true)
 	if err != nil {
 		return Slice{}, false, err
 	}
@@ -1501,7 +1806,7 @@ func (d *AugmentedDictionary) lookupDeleteWithExtraSlice(keySlice *Slice) (Slice
 	}
 	var rootExtraCell *Cell
 	if newRoot != nil {
-		rootExtraCell, err = rootExtra.ToCell()
+		rootExtraCell, err = materializeRootExtra(&rootExtra)
 		if err != nil {
 			return Slice{}, false, err
 		}
@@ -1510,6 +1815,13 @@ func (d *AugmentedDictionary) lookupDeleteWithExtraSlice(keySlice *Slice) (Slice
 		return Slice{}, false, err
 	}
 	return removed, true, nil
+}
+
+func materializeRootExtra(s *Slice) (*Cell, error) {
+	if s.trace == nil && s.RefsNum() == 0 && s.BitsLeft() <= 64 && s.bitStart != 0 {
+		return newAugExtraWord(s.PreloadUInt64Padded(), s.BitsLeft()), nil
+	}
+	return s.ToCell()
 }
 
 func (d *AugmentedDictionary) setRootWithExtra(root, rootExtra *Cell) error {
@@ -1547,112 +1859,245 @@ func (d *AugmentedDictionary) setRootWithExtra(root, rootExtra *Cell) error {
 	return nil
 }
 
-func (d *AugmentedDictionary) set(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint, value *Builder, valueCell *Cell, mode DictSetMode, state *augmentedMutationState) (*Cell, Slice, bool, error) {
-	if branch == nil {
-		if mode == DictSetModeReplace {
-			return nil, Slice{}, false, nil
+// An edit reads one path to the leaf and then rebuilds the same forks
+// from the bottom up. Keep only the parent and the validated label bounds.
+// Read the sibling on the way back so a lazy load or trace has its usual order.
+type augEditFork struct {
+	cell              *Cell
+	trace             *Trace
+	remaining, n, end uint16
+	edge              uint8
+}
+
+func (f *augEditFork) label() Slice {
+	return dictEdgeLabel(f.cell, uint(f.n), uint(f.end))
+}
+
+// Full short labels of length zero through three fit in the first
+// byte. Consume a run of such forks from one key word, leaving the
+// first mismatch or slow cell untouched for the general parser.
+func takeAugEditForks(branch *Cell, key *Slice, path []augEditFork) (*Cell, []augEditFork) {
+	left := key.BitsLeft()
+	word := dictDataWord(key.cell.data, uint(key.bitStart))
+	// Reserve up to three label bits and the edge bit in the current word.
+	stop := max(left, 64) - 60
+	for left >= stop && branch != nil && branch.meta == nil && branch.bitsSz >= 2 {
+		if branch.flags&(cellFlagLazy|cellFlagSpecial|cellFlagRefsNumMask) != 2<<cellFlagRefsNumShift {
+			break
 		}
-		leaf, leafExtra, err := d.storeSetLeafWithExtra(pfx, value, valueCell, keyOffset, state)
-		return leaf, leafExtra, err == nil, err
-	}
-
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, trace)
-	if err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to load branch: %w", err)
-	}
-	if err = node.rejectSpecial("augmented dict"); err != nil {
-		return nil, Slice{}, false, err
-	}
-	if err = node.validateForkShape(keyOffset, true); err != nil {
-		return nil, Slice{}, false, err
-	}
-	sz, kPart := node.labelLen, node.label
-
-	bitsMatches, isNewRight, diverged, err := matchLabelView(kPart, sz, pfx)
-	if err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to match key prefix: %w", err)
-	}
-
-	if !diverged {
-		if pfx.BitsLeft() == 0 {
-			if mode == DictSetModeAdd {
-				return branch, Slice{}, false, nil
+		b := branch.data[0]
+		child := branch.refs[word>>63] // Prefetch the common empty-label child.
+		n := uint(0)
+		if b >= 0x40 {
+			if b >= 0x78 {
+				break
 			}
-			kPartView := kPart
-			leaf, leafExtra, err := d.storeSetLeafWithExtra(&kPartView, value, valueCell, keyOffset, state)
-			return leaf, leafExtra, err == nil, err
+			n = uint(bits.LeadingZeros8(^(b << 1)))
+			if uint(branch.bitsSz) < 2+2*n || (uint64(b)<<(58+n)^word)>>(64-n) != 0 {
+				break
+			}
+			word <<= n
+			child = branch.refs[word>>63]
 		}
-
-		refIdx := int(pfx.MustLoadUInt(1))
-		ref, refTrace, err := node.refAndTrace(refIdx)
-		if err != nil {
-			return nil, Slice{}, false, fmt.Errorf("failed to peek %d ref: %w", refIdx, err)
-		}
-
-		nextKeyOffset := keyOffset - (bitsMatches + 1)
-		ref, refExtra, changed, err := d.set(ref, refTrace, pfx, nextKeyOffset, value, valueCell, mode, state)
-		if err != nil {
-			return nil, Slice{}, false, fmt.Errorf("failed to dive into %d ref of branch: %w", refIdx, err)
-		}
-		if !changed {
-			return branch, Slice{}, false, nil
-		}
-
-		if ref == nil {
-			return nil, Slice{}, false, fmt.Errorf("set produced nil child")
-		}
-
-		other, otherTrace, err := node.refAndTrace(refIdx ^ 1)
-		if err != nil {
-			return nil, Slice{}, false, err
-		}
-		otherExtra, err := extractAugmentedNodeExtraViewWithTraceScratch(
-			other, otherTrace, nextKeyOffset, d.aug.SkipExtra, &state.skipScratch)
-		if err != nil {
-			return nil, Slice{}, false, err
-		}
-		other = other.WithTrace(otherTrace)
-		left, right := other, other
-		leftExtra, rightExtra := otherExtra, otherExtra
-		if refIdx == 0 {
-			left = ref
-			leftExtra = refExtra
+		edge := uint8(word >> 63)
+		// Grow only when the inline stack is full. Fill the reserved
+		// frame in place, including the empty trace on this path.
+		if len(path) == cap(path) {
+			path = append(path, augEditFork{})
 		} else {
-			right = ref
-			rightExtra = refExtra
+			path = path[:len(path)+1]
+		}
+		f := &path[len(path)-1]
+		f.cell, f.trace = branch, nil
+		f.remaining, f.n, f.end, f.edge = uint16(left), uint16(n), uint16(2+2*n), edge
+		left -= n + 1
+		branch = child
+		word <<= 1
+	}
+
+	key.bitStart = key.bitEnd - uint16(left)
+	return branch, path
+}
+
+func wrapAugEditError(path []augEditFork, err error) error {
+	for i := len(path) - 1; i >= 0; i-- {
+		err = fmt.Errorf("failed to dive into %d ref of branch: %w", path[i].edge, err)
+	}
+	return err
+}
+
+// Callers provide exactly keySz key bits. Delete and replace can stop
+// on a mismatched label. Insertion needs the precise split position.
+func (d *AugmentedDictionary) editAugKey(key *Slice, value *Builder, valueCell *Cell, mode DictSetMode, remove bool) (*Cell, Slice, Slice, bool, error) {
+	var local [16]augEditFork
+	path := local[:0]
+	branch, trace, left := d.root, d.root.Trace(), d.keySz
+	var err error
+	var node fixedDictNode
+	var matched uint
+	var right, diverged bool
+	for {
+		// A parent may suppress the trace stored on its child. Enter
+		// the direct walk only from a cell with no metadata of its own.
+		if trace == nil && left >= 4 && branch != nil && branch.meta == nil {
+			branch, path = takeAugEditForks(branch, key, path)
+			trace = branch.Trace()
+			left = key.BitsLeft()
+		}
+		if branch == nil {
+			if remove || mode == DictSetModeReplace {
+				return d.root, Slice{}, Slice{}, false, nil
+			}
+			break
+		}
+		if err = node.load(branch, left, trace); err != nil {
+			err = fmt.Errorf("failed to load branch: %w", err)
+			break
+		}
+		if err = node.rejectSpecial("augmented dict"); err != nil {
+			break
+		}
+		if err = node.validateForkShape(left, true); err != nil {
+			break
+		}
+		n := node.labelLen
+		if n != 0 {
+			if remove || mode == DictSetModeReplace {
+				if !dictLabelMatchesKey(&node.label, key, n) {
+					return d.root, Slice{}, Slice{}, false, nil
+				}
+				key.bitStart += uint16(n)
+			} else {
+				matched, right, diverged, err = matchLabelView(node.label, n, key)
+				if err != nil {
+					err = fmt.Errorf("failed to match key prefix: %w", err)
+					break
+				}
+				if diverged {
+					break
+				}
+			}
+		}
+		if key.BitsLeft() == 0 {
+			if !remove && mode == DictSetModeAdd {
+				return d.root, Slice{}, Slice{}, false, nil
+			}
+			break
 		}
 
-		kPartView := kPart
-		newBranch, branchExtra, err := d.storeForkWithExtraSlices(&kPartView, left, &leftExtra, right, &rightExtra, keyOffset, state)
-		return newBranch, branchExtra, err == nil, err
+		edge := uint8(key.bitAt(0))
+		key.bitStart++
+		branch, trace, err = node.refAndTrace(int(edge))
+		if err != nil {
+			err = fmt.Errorf("failed to peek %d ref: %w", edge, err)
+			break
+		}
+		path = append(path, augEditFork{
+			cell: node.loader.cell, trace: node.loader.trace,
+			remaining: uint16(left), n: uint16(n), end: node.loader.bitStart, edge: edge,
+		})
+		left -= n + 1
 	}
-
-	if mode == DictSetModeReplace {
-		return branch, Slice{}, false, nil
-	}
-
-	prefixLabel, labelRemainder, err := fixedDictNode{label: kPart, labelLen: sz}.splitLabel(bitsMatches)
 	if err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to split old child label: %w", err)
+		return nil, Slice{}, Slice{}, false, wrapAugEditError(path, err)
+	}
+	// A miss or duplicate needs no builders and touches no sibling.
+	var extra, removed Slice
+	state := augmentedMutationPool.Get().(*augmentedMutationState)
+	switch {
+	case remove:
+		removed = node.loader
+		branch = nil
+	case branch == nil:
+		branch, extra, err = d.storeSetLeafWithExtra(key, value, valueCell, left, state)
+	case diverged:
+		branch, extra, err = d.splitAugEdge(&node, key, left, matched, right, value, valueCell, state)
+	default:
+		branch, extra, err = d.storeSetLeafWithExtra(&node.label, value, valueCell, left, state)
+	}
+
+	// A deletion collapses exactly one parent into the surviving child.
+	// All other ancestors use the same path for additions and deletions.
+	for err == nil && len(path) != 0 {
+		i := len(path) - 1
+		f := &path[i]
+		path = path[:i]
+		var other *Cell
+		var otherTrace *Trace
+		idx := int(f.edge ^ 1)
+		direct := f.trace == nil && f.cell.meta == nil
+		if direct {
+			other = f.cell.refs[idx]
+			otherTrace = other.Trace()
+		} else {
+			v := Slice{cell: f.cell, trace: f.trace, bitStart: f.end, bitEnd: f.cell.bitsSz, refEnd: uint8(f.cell.refsCount())}
+			other, otherTrace, err = v.refAndTraceAt(idx)
+			if err != nil {
+				if branch == nil {
+					err = fmt.Errorf("failed to peek neighbour ref %d: %w", idx, err)
+				}
+				break
+			}
+		}
+		if branch == nil {
+			branch, extra, err = d.mergeAugNeighbour(f, other, otherTrace, state)
+			continue
+		}
+		width := uint(f.remaining)
+		var peer Slice
+		after := &state.skipScratch
+		childWidth := width - uint(f.n) - 1
+		if otherTrace == nil && other != nil && after.loadAugmentedPayload(other, childWidth) {
+			peer = *after
+			err = d.aug.SkipExtra(after)
+			peer.bitEnd, peer.refEnd = after.bitStart, after.refStart
+		} else {
+			peer, err = parseAugmentedNodeExtraView(other, otherTrace, childWidth, d.aug.SkipExtra, after)
+		}
+		if err != nil {
+			break
+		}
+		// A directly reached sibling already owns exactly this trace.
+		if !direct {
+			other = other.WithTrace(otherTrace)
+		}
+		part := f.label()
+		if f.edge == 0 {
+			branch, extra, err = d.storeForkWithExtraSlices(&part, branch, &extra, other, &peer, width, state)
+		} else {
+			branch, extra, err = d.storeForkWithExtraSlices(&part, other, &peer, branch, &extra, width, state)
+		}
+	}
+	state.release()
+	if err != nil {
+		return nil, Slice{}, Slice{}, false, wrapAugEditError(path, err)
+	}
+	return branch, extra, removed, true, nil
+}
+
+func (d *AugmentedDictionary) splitAugEdge(node *fixedDictNode, pfx *Slice, keyOffset, bitsMatches uint, isNewRight bool, value *Builder, valueCell *Cell, state *augmentedMutationState) (*Cell, Slice, error) {
+	prefixLabel, labelRemainder, err := node.splitLabel(bitsMatches)
+	if err != nil {
+		return nil, Slice{}, fmt.Errorf("failed to split old child label: %w", err)
 	}
 
 	oldChild := BeginCell().SetTrace(d.trace)
 	if err = storeDictLabel(oldChild, &labelRemainder, keyOffset-(bitsMatches+1)); err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to store old child label: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to store old child label: %w", err)
 	}
 	node.loader.ToBuilderInto(&state.extra)
 	if err = oldChild.StoreBuilderUncheckedDepth(&state.extra); err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to store old child payload: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to store old child payload: %w", err)
 	}
-	oldExtra, err := augmentedNodeExtraViewScratch(node, keyOffset, d.aug.SkipExtra, &state.skipScratch)
+	oldExtra, err := augmentedNodeExtraViewScratch(*node, keyOffset, d.aug.SkipExtra, &state.skipScratch)
 	if err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to extract old child extra: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to extract old child extra: %w", err)
 	}
 	oldChildCell := oldChild.EndCell()
 
 	newChild, newExtra, err := d.storeSetLeafWithExtra(pfx, value, valueCell, keyOffset-(bitsMatches+1), state)
 	if err != nil {
-		return nil, Slice{}, false, fmt.Errorf("failed to store new child leaf: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to store new child leaf: %w", err)
 	}
 
 	left, right := newChild, oldChildCell
@@ -1662,121 +2107,44 @@ func (d *AugmentedDictionary) set(branch *Cell, trace *Trace, pfx *Slice, keyOff
 		leftExtra, rightExtra = rightExtra, leftExtra
 	}
 
-	newBranch, branchExtra, err := d.storeForkWithExtraSlices(&prefixLabel, left, &leftExtra, right, &rightExtra, keyOffset, state)
-	return newBranch, branchExtra, err == nil, err
+	return d.storeForkWithExtraSlices(&prefixLabel, left, &leftExtra, right, &rightExtra, keyOffset, state)
 }
 
-func (d *AugmentedDictionary) delete(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint, state *augmentedMutationState) (*Cell, Slice, Slice, bool, error) {
-	if branch == nil {
-		return nil, Slice{}, Slice{}, false, nil
-	}
-
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, trace)
+func (d *AugmentedDictionary) mergeAugNeighbour(f *augEditFork, otherRef *Cell, otherTrace *Trace, state *augmentedMutationState) (*Cell, Slice, error) {
+	otherIdx := int(f.edge) ^ 1
+	keyOffset, sz := uint(f.remaining), uint(f.n)
+	nextKeyOffset := keyOffset - sz - 1
+	kPart := f.label()
+	var otherNode fixedDictNode
+	err := otherNode.load(otherRef, nextKeyOffset, otherTrace)
 	if err != nil {
-		return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to load branch: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
 	}
-	if err = node.rejectSpecial("augmented dict"); err != nil {
-		return nil, Slice{}, Slice{}, false, err
+	if err = otherNode.rejectSpecial("augmented dict"); err != nil {
+		return nil, Slice{}, err
 	}
-	if err = node.validateForkShape(keyOffset, true); err != nil {
-		return nil, Slice{}, Slice{}, false, err
-	}
-	sz, kPart := node.labelLen, node.label
-
-	label := kPart
-	bitsMatches, err := commonSlicePrefix(&label, pfx, sz)
+	otherExtra, err := augmentedNodeExtraViewScratch(otherNode, nextKeyOffset, d.aug.SkipExtra, &state.skipScratch)
 	if err != nil {
-		return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to match key prefix: %w", err)
-	}
-	if bitsMatches < sz {
-		return branch, Slice{}, Slice{}, false, nil
-	}
-	if err = pfx.SkipBits(sz); err != nil {
-		return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to consume key prefix: %w", err)
+		return nil, Slice{}, fmt.Errorf("failed to extract neighbour extra: %w", err)
 	}
 
-	if pfx.BitsLeft() == 0 {
-		return nil, Slice{}, node.loader, true, nil
+	var mergedLabel Builder
+	if err = mergedLabel.storeSliceFromSlice(&kPart, sz); err != nil {
+		return nil, Slice{}, fmt.Errorf("failed to append base label: %w", err)
 	}
-
-	refIdx := int(pfx.MustLoadUInt(1))
-	ref, refTrace, err := node.refAndTrace(refIdx)
+	if err = mergedLabel.StoreUInt(uint64(otherIdx), 1); err != nil {
+		return nil, Slice{}, fmt.Errorf("failed to append neighbour edge bit: %w", err)
+	}
+	otherLabel := otherNode.labelSlice()
+	if err = mergedLabel.storeSliceFromSlice(&otherLabel, otherNode.labelLen); err != nil {
+		return nil, Slice{}, fmt.Errorf("failed to append neighbour label: %w", err)
+	}
+	otherNode.loader.ToBuilderInto(&state.extra)
+	merged, err := d.storeNode(builderSliceView(&mergedLabel), &state.extra, keyOffset)
 	if err != nil {
-		return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to peek %d ref: %w", refIdx, err)
+		return nil, Slice{}, err
 	}
-
-	nextKeyOffset := keyOffset - (bitsMatches + 1)
-	ref, refExtra, removed, changed, err := d.delete(ref, refTrace, pfx, nextKeyOffset, state)
-	if err != nil {
-		return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to dive into %d ref of branch: %w", refIdx, err)
-	}
-	if !changed {
-		return branch, Slice{}, Slice{}, false, nil
-	}
-
-	if ref == nil {
-		otherIdx := refIdx ^ 1
-		otherRef, otherTrace, err := node.refAndTrace(otherIdx)
-		if err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to peek neighbour ref %d: %w", otherIdx, err)
-		}
-
-		otherNode, err := parseFixedDictNodeWithTrace(otherRef, nextKeyOffset, otherTrace)
-		if err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
-		}
-		if err = otherNode.rejectSpecial("augmented dict"); err != nil {
-			return nil, Slice{}, Slice{}, false, err
-		}
-		otherExtra, err := augmentedNodeExtraViewScratch(otherNode, nextKeyOffset, d.aug.SkipExtra, &state.skipScratch)
-		if err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to extract neighbour extra: %w", err)
-		}
-
-		var mergedLabel Builder
-		if err = mergedLabel.storeSliceFromSlice(&kPart, sz); err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to append base label: %w", err)
-		}
-		if err = mergedLabel.StoreUInt(uint64(otherIdx), 1); err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to append neighbour edge bit: %w", err)
-		}
-		otherLabel := otherNode.labelSlice()
-		if err = mergedLabel.storeSliceFromSlice(&otherLabel, otherNode.labelLen); err != nil {
-			return nil, Slice{}, Slice{}, false, fmt.Errorf("failed to append neighbour label: %w", err)
-		}
-		otherNode.loader.ToBuilderInto(&state.extra)
-		merged, err := d.storeNode(builderSliceView(&mergedLabel), &state.extra, keyOffset)
-		if err != nil {
-			return nil, Slice{}, Slice{}, false, err
-		}
-		return merged, otherExtra, removed, true, nil
-	}
-
-	otherRef, otherTrace, err := node.refAndTrace(refIdx ^ 1)
-	if err != nil {
-		return nil, Slice{}, Slice{}, false, err
-	}
-	otherExtra, err := extractAugmentedNodeExtraViewWithTraceScratch(
-		otherRef, otherTrace, nextKeyOffset, d.aug.SkipExtra, &state.skipScratch)
-	if err != nil {
-		return nil, Slice{}, Slice{}, false, err
-	}
-	otherRef = otherRef.WithTrace(otherTrace)
-	left, right := otherRef, otherRef
-	leftExtra, rightExtra := otherExtra, otherExtra
-	if refIdx == 0 {
-		left = ref
-		leftExtra = refExtra
-	} else {
-		right = ref
-		rightExtra = refExtra
-	}
-
-	newBranch, branchExtra, err := d.storeForkWithExtraSlices(&kPart, left, &leftExtra, right, &rightExtra, keyOffset, state)
-	if err != nil {
-		return nil, Slice{}, Slice{}, false, err
-	}
-	return newBranch, branchExtra, removed, true, nil
+	return merged, otherExtra, nil
 }
 
 func (d *AugmentedDictionary) storeLeafWithExtra(keyPfx *Slice, value *Builder, keyOffset uint, state *augmentedMutationState) (*Cell, Slice, error) {
@@ -1806,7 +2174,7 @@ func (d *AugmentedDictionary) storeSetLeafWithExtra(keyPfx *Slice, value *Builde
 	}
 
 	// Borrow the immutable cell payload directly. Routing Cell setters through
-	// ToBuilder here would force that 192-byte builder to survive the recursive
+	// ToBuilder here would force a 192-byte temporary to survive the entire
 	// mutation walk and escape to the heap.
 	refs := valueCell.refs[:valueCell.refsCount()]
 	state.valueCell = Cell{data: valueCell.data, bitsSz: valueCell.bitsSz}
@@ -1894,6 +2262,24 @@ func (d *AugmentedDictionary) storeForkWithExtraSlices(label *Slice, left *Cell,
 		return nil, Slice{}, fmt.Errorf("failed to compute fork extra: %w", err)
 	}
 
+	if d.trace == nil && state.extra.refsNum == 0 {
+		n := label.BitsLeft()
+		if n == 0 && state.extra.bitsSz <= 1021 {
+			return state.storeAugForkBits(0, 2, left, right)
+		}
+		// When even a run of identical bits is no shorter as hml_same,
+		// hml_short is the canonical encoding, with the highest bit zero.
+		width := dictLabelSizeBits(keyOffset)
+		size := 2 + 2*n
+		if n > 0 && n <= width && size <= 3+width && size+state.extra.bitsSz <= 1023 {
+			value, err := label.LoadUInt(n)
+			if err != nil {
+				return nil, Slice{}, fmt.Errorf("failed to store label: %w", err)
+			}
+			tag := ((uint64(1)<<n - 1) << (n + 1)) | value
+			return state.storeAugForkBits(tag, size, left, right)
+		}
+	}
 	state.node = Builder{trace: d.trace}
 	b := &state.node
 	if err := storeDictLabel(b, label, keyOffset); err != nil {
@@ -1917,6 +2303,59 @@ func (d *AugmentedDictionary) storeForkWithExtraSlices(label *Slice, left *Cell,
 		refStart: extraRefStart,
 		refEnd:   b.refsNum,
 	}, nil
+}
+
+// Pack a short label and an already encoded, reference-free extra
+// directly into the output cell. The slab and single-key allocation
+// share the same depth, mask and hash checks.
+func (st *augmentedMutationState) storeAugForkBits(tag uint64, prefix uint, left, right *Cell) (*Cell, Slice, error) {
+	n := st.extra.bitsSz
+	total := prefix + n
+	size := int((total + 7) / 8)
+	c, data := st.arena.take(size)
+	if c != nil {
+		c.data = data
+	}
+	word := tag<<((-prefix)&63) | binary.BigEndian.Uint64(st.extra.data[:])>>(prefix&63)
+	if size <= 8 {
+		// Every label has a nonempty prefix, so 1 <= total <= 64.
+		word &= ^uint64(0) << ((-total) & 63)
+		if c == nil {
+			item := new(cellWithBuf8)
+			c = &item.c
+			c.data = item.buf[:size:size]
+			binary.BigEndian.PutUint64(item.buf[:], word)
+		} else {
+			var buf [8]byte
+			binary.BigEndian.PutUint64(buf[:], word)
+			copy(c.data, buf[:])
+		}
+	} else {
+		if c == nil {
+			c = newCellWithData(size)
+		}
+		// In a Builder the backing array has 128 bytes, including any
+		// partial word. Start the remaining bytes at the first output
+		// byte that is not already covered by the first word.
+		binary.BigEndian.PutUint64(c.data, word)
+		src := st.extra.data[:]
+		at := 64 - prefix
+		if size >= 16 {
+			writeDictKeyTail(c.data, total, 64, src, at)
+		} else {
+			var tail [8]byte
+			binary.BigEndian.PutUint64(tail[:], binary.BigEndian.Uint64(src[at/8:])<<(at&7))
+			copy(c.data[8:], tail[:])
+			c.data[size-1] &= 0xff << ((-total) & 7)
+		}
+	}
+	c.refs[0], c.refs[1] = left, right
+	c.setRefsCount(2)
+	c.bitsSz = uint16(total)
+	if err := finishOrdinaryParent(c); err != nil {
+		return nil, Slice{}, err
+	}
+	return c, Slice{cell: c, bitStart: uint16(prefix), bitEnd: c.bitsSz, refStart: 2, refEnd: 2}, nil
 }
 
 func (d *AugmentedDictionary) storeFork(label *Slice, left, right *Cell, keyOffset uint) (*Cell, error) {
@@ -1966,7 +2405,7 @@ func validateAugmentedDictRootWithTrace(root *Cell, keySz uint, aug Augmentation
 	if hasSemantics {
 		walk := augValidateWalk{aug: aug}
 		var rootExtra Slice
-		if err = walk.node(root, keySz, 0, &rootExtra); err != nil {
+		if err = walk.node(root, keySz, &rootExtra); err != nil {
 			return err
 		}
 	}
@@ -1974,12 +2413,18 @@ func validateAugmentedDictRootWithTrace(root *Cell, keySz uint, aug Augmentation
 }
 
 func augmentationSupportsSemantics(aug Augmentation) (bool, error) {
+	scratch := augExtraPool.Get().(*augExtraScratch)
+	ok, err := scratch.supportsSemantics(aug)
+	scratch.release()
+	return ok, err
+}
+
+func (scratch *augExtraScratch) supportsSemantics(aug Augmentation) (bool, error) {
 	if aug == nil {
 		return false, fmt.Errorf("augmentation is nil")
 	}
 
-	var extra Builder
-	err := aug.EmptyExtra(&extra)
+	err := aug.EmptyExtra(&scratch.empty)
 	if err == nil {
 		return true, nil
 	}
@@ -1995,19 +2440,14 @@ func validateAugmentedDictNode(c *Cell, keySz uint, skipExtra AugmentedExtraSkip
 	}
 
 	var loader Slice
-	if err := c.BeginParseInto(&loader); err != nil {
-		return fmt.Errorf("failed to load augmented dict node: %w", err)
+	labelLen, err := loadCheckedAugNode(c, keySz, &loader)
+	if err == ErrAugmentationSemanticsUnavailable {
+		// Structural validation accepts a pruned boundary. Recomputing
+		// the subtree's extra requires the actual node.
+		return nil
 	}
-	if loader.cell.IsSpecial() {
-		if loader.cell.GetType() == PrunedCellType {
-			return nil
-		}
-		return fmt.Errorf("augmented dict has unsupported special cell in tree structure")
-	}
-
-	labelLen, _, err := readLabelView(keySz, &loader)
 	if err != nil {
-		return fmt.Errorf("failed to parse augmented dict label: %w", err)
+		return err
 	}
 
 	// The extra is only skipped here, never kept, so the walk consumes it in
@@ -2036,30 +2476,15 @@ func validateAugmentedDictNode(c *Cell, keySz uint, skipExtra AugmentedExtraSkip
 	return nil
 }
 
-// augValidateLevel is the scratch one tree level of a semantic validation walk
-// works in. Every pointer the augmentation callbacks receive lives here: they
-// are interface calls, so a Builder or Slice handed to them escapes, and one
-// set per level replaces one set per node.
-type augValidateLevel struct {
+// No callback overlaps a recursive call. Save the verified child views
+// by value on the Go stack, and reuse one set of interface arguments for
+// the entire validation. An extra with references is finalized before the
+// next call can overwrite the builder.
+type augValidateWalk struct {
+	aug         Augmentation
 	computed    Builder
 	rest        Slice
 	left, right Slice
-	buf         [maxCellDataBytes]byte
-}
-
-// augValidateWalk recomputes the augmentation of a whole subtree. Levels are
-// held by pointer so that growing the stack never moves a frame's scratch out
-// from under it.
-type augValidateWalk struct {
-	aug    Augmentation
-	levels []*augValidateLevel
-}
-
-func (w *augValidateWalk) level(depth int) *augValidateLevel {
-	for len(w.levels) <= depth {
-		w.levels = append(w.levels, new(augValidateLevel))
-	}
-	return w.levels[depth]
 }
 
 // node recomputes one node's extra from its children (or, at a leaf, from its
@@ -2071,86 +2496,111 @@ func (w *augValidateWalk) level(depth int) *augValidateLevel {
 // bit for bit and reference hash for reference hash, and an equal hash means
 // equal descriptors, so a stored reference reads exactly like the recomputed
 // one it matched. Nothing has to be built to carry the extra upwards.
-func (w *augValidateWalk) node(c *Cell, keySz uint, depth int, out *Slice) error {
-	lvl := w.level(depth)
-
+func (w *augValidateWalk) node(c *Cell, keySz uint, out *Slice) error {
 	if c == nil {
-		lvl.computed = Builder{}
-		if err := w.aug.EmptyExtra(&lvl.computed); err != nil {
+		w.computed = Builder{}
+		if err := w.aug.EmptyExtra(&w.computed); err != nil {
 			return err
 		}
-		return lvl.computed.EndCell().BeginParseInto(out)
+		return w.computed.EndCell().BeginParseInto(out)
 	}
 
-	var loader Slice
-	if err := c.BeginParseInto(&loader); err != nil {
-		return fmt.Errorf("failed to load augmented dict node: %w", err)
-	}
-	if loader.cell.IsSpecial() {
-		if loader.cell.GetType() == PrunedCellType {
-			return ErrAugmentationSemanticsUnavailable
+	var err error
+	var left, right *Cell
+	// The parent's working cursor is free until both children have
+	// completed. Retain the stored window on the stack during descent.
+	loader := &w.rest
+	labelLen, end, plain := plainDictEdge(c, keySz, true)
+	if plain {
+		*loader = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+		if labelLen < keySz {
+			left, right = c.refs[0], c.refs[1]
+			loader.refStart = 2
 		}
-		return fmt.Errorf("augmented dict has unsupported special cell in tree structure")
+	} else {
+		labelLen, err = loadCheckedAugNode(c, keySz, loader)
+		if err != nil {
+			return err
+		}
 	}
-
-	labelLen, _, err := readLabelView(keySz, &loader)
-	if err != nil {
-		return fmt.Errorf("failed to parse augmented dict label: %w", err)
-	}
-
 	if labelLen == keySz {
-		stored := loader
-		lvl.rest = loader
-		if err = w.aug.SkipExtra(&lvl.rest); err != nil {
+		stored := *loader
+		if err = w.aug.SkipExtra(loader); err != nil {
 			return fmt.Errorf("invalid augmented dict leaf extra: %w", err)
 		}
-		stored.bitEnd, stored.refEnd = lvl.rest.bitStart, lvl.rest.refStart
+		stored.bitEnd, stored.refEnd = loader.bitStart, loader.refStart
 
-		lvl.computed = Builder{}
-		if err = w.aug.LeafExtra(&lvl.rest, &lvl.computed); err != nil {
+		w.computed = Builder{}
+		if err = w.aug.LeafExtra(loader, &w.computed); err != nil {
 			return err
 		}
-		if !lvl.computed.equalsSlice(&stored) {
+		if !w.computed.equalsSlice(&stored) {
 			return fmt.Errorf("augmented dict leaf extra mismatch")
 		}
-		return publishAugExtra(&lvl.computed, &stored, out)
+		return publishAugExtra(&w.computed, &stored, out)
 	}
 
-	left, err := loader.LoadRefCell()
-	if err != nil {
-		return fmt.Errorf("invalid augmented dict fork left ref: %w", err)
-	}
-	right, err := loader.LoadRefCell()
-	if err != nil {
-		return fmt.Errorf("invalid augmented dict fork right ref: %w", err)
+	if !plain {
+		left, err = loader.LoadRefCell()
+		if err != nil {
+			return fmt.Errorf("invalid augmented dict fork left ref: %w", err)
+		}
+		right, err = loader.LoadRefCell()
+		if err != nil {
+			return fmt.Errorf("invalid augmented dict fork right ref: %w", err)
+		}
 	}
 
-	stored := loader
-	lvl.rest = loader
-	if err = w.aug.SkipExtra(&lvl.rest); err != nil {
+	stored := *loader
+	if err = w.aug.SkipExtra(loader); err != nil {
 		return fmt.Errorf("invalid augmented dict fork extra: %w", err)
 	}
-	stored.bitEnd, stored.refEnd = lvl.rest.bitStart, lvl.rest.refStart
-	if lvl.rest.BitsLeft() != 0 || lvl.rest.RefsNum() != 0 {
+	stored.bitEnd, stored.refEnd = loader.bitStart, loader.refStart
+	if loader.BitsLeft() != 0 || loader.RefsNum() != 0 {
 		return fmt.Errorf("invalid augmented dict fork node")
 	}
 
 	childKeyBits := keySz - labelLen - 1
-	if err = w.node(left, childKeyBits, depth+1, &lvl.left); err != nil {
+	var l Slice
+	if err = w.node(left, childKeyBits, &l); err != nil {
 		return fmt.Errorf("invalid left branch: %w", err)
 	}
-	if err = w.node(right, childKeyBits, depth+1, &lvl.right); err != nil {
+	// The left result must survive recursion. The right child can
+	// publish directly into its argument for CombineExtra.
+	if err = w.node(right, childKeyBits, &w.right); err != nil {
 		return fmt.Errorf("invalid right branch: %w", err)
 	}
 
-	lvl.computed = Builder{}
-	if err = w.aug.CombineExtra(&lvl.left, &lvl.right, &lvl.computed); err != nil {
+	w.computed = Builder{}
+	w.left = l
+	if err = w.aug.CombineExtra(&w.left, &w.right, &w.computed); err != nil {
 		return err
 	}
-	if !lvl.computed.equalsSlice(&stored) {
+	if !w.computed.equalsSlice(&stored) {
 		return fmt.Errorf("augmented dict fork extra mismatch")
 	}
-	return publishAugExtra(&lvl.computed, &stored, out)
+	return publishAugExtra(&w.computed, &stored, out)
+}
+
+// loadCheckedAugNode resolves traced, virtual and lazy nodes. It is also
+// used for the structural root check and precise errors on malformed labels.
+func loadCheckedAugNode(c *Cell, keySz uint, dst *Slice) (uint, error) {
+	if err := c.BeginParseInto(dst); err != nil {
+		return 0, fmt.Errorf("failed to load augmented dict node: %w", err)
+	}
+	if dst.cell.IsSpecial() {
+		if dst.cell.GetType() == PrunedCellType {
+			return 0, ErrAugmentationSemanticsUnavailable
+		}
+		return 0, fmt.Errorf("augmented dict has unsupported special cell in tree structure")
+	}
+
+	labelLen, err := skipDictLabel(keySz, dst)
+	if err != nil {
+		return 0, fmt.Errorf("failed to parse augmented dict label: %w", err)
+	}
+
+	return labelLen, nil
 }
 
 // publishAugExtra hands the parent the subtree extra. Equal bits and equal
@@ -2205,16 +2655,38 @@ func extractAugmentedNodeExtra(c *Cell, keySz uint, skipExtra AugmentedExtraSkip
 }
 
 func captureConsumedPrefix(loader *Slice, consume func(*Slice) error) (*Cell, error) {
+	var tmp Slice
+	return capturePrefixScratch(loader, consume, &tmp)
+}
+
+func capturePrefixScratch(loader *Slice, consume func(*Slice) error, tmp *Slice) (*Cell, error) {
 	beforeBits := loader.BitsLeft()
 	beforeRefs := loader.RefsNum()
 
-	tmp := *loader
-	if err := consume(&tmp); err != nil {
+	*tmp = *loader
+	if err := consume(tmp); err != nil {
 		return nil, err
 	}
 
 	consumedBits := beforeBits - tmp.BitsLeft()
 	consumedRefs := beforeRefs - tmp.RefsNum()
+
+	// The skipper measured an exact bit window. Reference-bearing
+	// prefixes still go through LoadRefCell and the depth checks below.
+	if consumedRefs == 0 && consumedBits <= beforeBits {
+		if consumedBits <= 64 {
+			x := loader.PreloadUInt64Padded() & (^uint64(0) << (64 - consumedBits))
+			loader.bitStart += uint16(consumedBits)
+			return newAugExtraWord(x, consumedBits), nil
+		}
+
+		c := newCellWithData(int((consumedBits + 7) / 8))
+		c.bitsSz = uint16(consumedBits)
+		writeDictKeyTail(c.data, consumedBits, 0, loader.cell.data, uint(loader.bitStart))
+		loader.bitStart += c.bitsSz
+		finishOrdinaryLeaf(c)
+		return c, nil
+	}
 
 	b := BeginCell()
 	if consumedBits > 0 {
@@ -2263,4 +2735,43 @@ func equalCellContents(a, b *Cell) bool {
 		}
 	}
 	return true
+}
+
+// The bits in x are left-aligned. These extras have no references and
+// require the same finalization as an owned dictionary key.
+func newAugExtraWord(x uint64, n uint) *Cell {
+	item := new(cellWithBuf8)
+	c := &item.c
+	c.bitsSz = uint16(n)
+	if n != 0 {
+		used := (n + 7) / 8
+		c.data = item.buf[:used:used]
+		binary.BigEndian.PutUint64(item.buf[:], x)
+	}
+	if x == 0 {
+		c.typ = encodeCellTypeCache(OrdinaryCellType)
+		c.hash0 = zeroAugHashes[n]
+	} else {
+		finishOrdinaryLeaf(c)
+	}
+	return c
+}
+
+// The all-zero encoding is common for empty dictionaries and zero
+// currencies. The cell and its data stay private to each result.
+var zeroAugHashes = func() (out [66]Hash) {
+	var data [9]byte
+	for i := range out {
+		c := Cell{data: data[:(i+7)/8], bitsSz: uint16(i)}
+		finishOrdinaryLeaf(&c)
+		out[i] = c.hash0
+	}
+	return
+}()
+
+func finishAugExtra(b *Builder) *Cell {
+	if b.bitsSz <= 64 && b.refsNum == 0 && b.trace == nil {
+		return newAugExtraWord(binary.BigEndian.Uint64(b.data[:]), b.bitsSz)
+	}
+	return b.EndCell()
 }

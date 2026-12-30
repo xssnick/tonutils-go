@@ -114,7 +114,8 @@ func (d *AugmentedDictionary) multisetBranch(
 	}
 
 	remaining := d.keySz - pos
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, trace)
+	var node fixedDictNode
+	err := node.load(branch, remaining, trace)
 	if err != nil {
 		return nil, Slice{}, fmt.Errorf("failed to load branch: %w", err)
 	}
@@ -397,7 +398,8 @@ func (d *AugmentedDictionary) mergeBulkSurvivor(
 	state *augmentedMutationState,
 ) (*Cell, Slice, error) {
 	childRemaining := remaining - labelLen - 1
-	survivorNode, err := parseFixedDictNodeWithTrace(survivor, childRemaining, trace)
+	var survivorNode fixedDictNode
+	err := survivorNode.load(survivor, childRemaining, trace)
 	if err != nil {
 		return nil, Slice{}, fmt.Errorf("failed to load surviving child: %w", err)
 	}
