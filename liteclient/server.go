@@ -23,6 +23,11 @@ var Logger = func(v ...any) {}
 
 const serverWriteDrainMax = 16
 
+// serverClientReadTimeout bounds the wait for one complete packet, as in the C++
+// node. Clients keep an idle connection open with pings: every 5 seconds in
+// ConnectionPool and every 10 seconds in the C++ client.
+const serverClientReadTimeout = 60 * time.Second
+
 // ServerClientSendQueueSize is a per-client write queue size for new server connections.
 // Set it before starting the server to override the default.
 var ServerClientSendQueueSize = 100
@@ -255,14 +260,12 @@ func (s *Server) serve(client *ServerClient) {
 			}
 			buf.release()
 
-			// remove timeout
-			_ = client.conn.SetReadDeadline(time.Time{})
-
 			go client.writeLoop(client.ctx)
 
 			continue
 		}
 
+		_ = client.conn.SetReadDeadline(time.Now().Add(serverClientReadTimeout))
 		sz, err := readSize(client.conn, client.rCrypt)
 		if err != nil {
 			return

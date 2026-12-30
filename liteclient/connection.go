@@ -689,11 +689,21 @@ func readData(conn net.Conn, crypt cipher.Stream, sz uint32) ([]byte, error) {
 		return nil, fmt.Errorf("too big packet")
 	}
 
-	result := acquirePacketBuffer(int(sz))
+	// The size is only declared by the peer, so a large buffer grows with the
+	// bytes that have really arrived.
+	size := int(sz)
+	result := acquirePacketBuffer(min(size, packetBufferSizes[len(packetBufferSizes)-1]))
 
 	// read exact number of bytes requested, blocking operation
 	read := 0
-	for read < len(result) {
+	for read < size {
+		if read == len(result) {
+			grown := acquirePacketBuffer(min(2*len(result), size))
+			copy(grown, result)
+			releasePacketBuffer(result)
+			result = grown
+		}
+
 		num, err := conn.Read(result[read:])
 		if err != nil {
 			releasePacketBuffer(result)
