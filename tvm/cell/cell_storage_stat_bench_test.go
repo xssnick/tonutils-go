@@ -15,25 +15,31 @@ var benchSeenSetShape = []struct {
 	{name: "block/28k", cells: 28000},
 }
 
-func benchSeenSetCells(n int) ([]*Cell, []Hash) {
+func benchSeenSetCells(n int) []*Cell {
 	cells := make([]*Cell, n)
-	hashes := make([]Hash, n)
 	for i := range cells {
 		cells[i] = BeginCell().MustStoreUInt(uint64(i), 64).EndCell()
-		hashes[i] = cells[i].HashKey()
 	}
-	return cells, hashes
+	return cells
+}
+
+func benchRecordStorage(s *storageSeenSet, c *Cell) bool {
+	var stat StorageStat
+	if err := s.walk(c, &stat, nil); err != nil {
+		panic(err)
+	}
+	return stat.Cells != 0
 }
 
 func BenchmarkStorageSeenSetFill(b *testing.B) {
 	for _, shape := range benchSeenSetShape {
-		cells, hashes := benchSeenSetCells(shape.cells)
+		cells := benchSeenSetCells(shape.cells)
 		b.Run(shape.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for range b.N {
 				var set storageSeenSet
 				for i := range cells {
-					set.addIfAbsent(cells[i], hashes[i])
+					benchRecordStorage(&set, cells[i])
 				}
 			}
 		})
@@ -44,16 +50,16 @@ func BenchmarkStorageSeenSetFill(b *testing.B) {
 // has stopped growing, so a growth-policy change can be shown not to have made
 // lookups worse.
 func BenchmarkStorageSeenSetRepeat(b *testing.B) {
-	cells, hashes := benchSeenSetCells(28000)
+	cells := benchSeenSetCells(28000)
 	var set storageSeenSet
 	for i := range cells {
-		set.addIfAbsent(cells[i], hashes[i])
+		benchRecordStorage(&set, cells[i])
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
 		for i := range cells {
-			if set.addIfAbsent(cells[i], hashes[i]) {
+			if benchRecordStorage(&set, cells[i]) {
 				b.Fatal("cell reported as new on repeat")
 			}
 		}

@@ -208,11 +208,12 @@ func TestTablesResistGroundHashes(t *testing.T) {
 			"storageSeenSet": func() int {
 				var set storageSeenSet
 				for i, c := range cells {
-					if !set.addIfAbsent(c, hashes[i]) {
+					var stat StorageStat
+					if err := set.walk(c, &stat, nil); err != nil || stat.Cells != 1 {
 						t.Fatalf("%s: storage set dropped entry %d", name, i)
 					}
 				}
-				return longestOccupiedRun(len(set.slots), func(pos int) bool { return set.slots[pos] != 0 })
+				return longestOccupiedRun(len(set.slots), func(pos int) bool { return set.slots[pos] != nil })
 			},
 			"proofBuildTable": func() int {
 				var table proofBuildTable
