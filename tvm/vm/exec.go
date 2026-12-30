@@ -398,13 +398,9 @@ func (s *State) ExtractCurrentContinuation(saveCR, stackCopy, ccArgs int) (*Ordi
 }
 
 // shareContinuation is used when the current control registers are captured
-// into a continuation's Save area. Continuations are shared here instead of
-// deep-copied: every mutation site in the codebase clones the continuation
-// first (cloneContinuation / control-register reads go through
-// cloneControlRegisterValue, stack pushes go through shareStackValue), so a
-// continuation reachable from a register or a Save slot is never mutated in
-// place. Deep-copying here used to duplicate the whole return chain on every
-// call.
+// into a continuation's Save area. A continuation reachable from a register, a
+// stack or a Save slot is immutable: ForceControlData returns a private top
+// level to edit, and its captured Stack must be copied before it is changed.
 func shareContinuation(cont Continuation) Continuation {
 	return cont
 }

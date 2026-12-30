@@ -213,7 +213,7 @@ var setRetCtrOp = newControlRegisterOp(setRetCtrBitPrefix, setRetCtrPrefixes, "S
 		return err
 	}
 
-	c0 := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
+	c0 := vm.ForceControlData(state.Reg.C[0])
 	data := c0.GetControlData()
 	if !defineControlRegister(state, &data.Save, i, cloneControlRegisterValue(val)) {
 		return vmerr.Error(vmerr.CodeTypeCheck)
@@ -228,7 +228,7 @@ var setAltCtrOp = newControlRegisterOp(setAltCtrBitPrefix, setAltCtrPrefixes, "S
 		return err
 	}
 
-	c1 := vm.ForceControlData(cloneContinuation(state.Reg.C[1]))
+	c1 := vm.ForceControlData(state.Reg.C[1])
 	data := c1.GetControlData()
 	if !defineControlRegister(state, &data.Save, i, cloneControlRegisterValue(val)) {
 		return vmerr.Error(vmerr.CodeTypeCheck)
@@ -248,7 +248,7 @@ var popSaveCtrOp = newControlRegisterOp(popSaveCtrBitPrefix, popSaveCtrPrefixes,
 		}
 	}
 
-	c0 := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
+	c0 := vm.ForceControlData(state.Reg.C[0])
 	c0.GetControlData().Save.Define(i, cloneControlRegisterValue(state.Reg.Get(i)))
 
 	if i == 0 {
@@ -264,7 +264,7 @@ var popSaveCtrOp = newControlRegisterOp(popSaveCtrBitPrefix, popSaveCtrPrefixes,
 })
 
 var saveAltCtrOp = newControlRegisterOp(saveAltCtrBitPrefix, saveAltCtrPrefixes, "SAVEALTCTR", func(state *vm.State, i int) error {
-	c1 := vm.ForceControlData(cloneContinuation(state.Reg.C[1]))
+	c1 := vm.ForceControlData(state.Reg.C[1])
 	data := c1.GetControlData()
 	if !defineControlRegister(state, &data.Save, i, cloneControlRegisterValue(state.Reg.Get(i))) {
 		return vmerr.Error(vmerr.CodeTypeCheck)
@@ -274,8 +274,8 @@ var saveAltCtrOp = newControlRegisterOp(saveAltCtrBitPrefix, saveAltCtrPrefixes,
 })
 
 var saveBothCtrOp = newControlRegisterOp(saveBothCtrBitPrefix, saveBothCtrPrefixes, "SAVEBOTHCTR", func(state *vm.State, i int) error {
-	c0 := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
-	c1 := vm.ForceControlData(cloneContinuation(state.Reg.C[1]))
+	c0 := vm.ForceControlData(state.Reg.C[0])
+	c1 := vm.ForceControlData(state.Reg.C[1])
 	val := state.Reg.Get(i)
 
 	c0.GetControlData().Save.Define(i, cloneControlRegisterValue(val))

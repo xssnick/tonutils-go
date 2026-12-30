@@ -402,16 +402,13 @@ func TestPushCtrDictAndLongOps(t *testing.T) {
 		if got == original {
 			t.Fatal("PUSHCTR c0 returned original continuation instead of a copy")
 		}
-		if got.Data.Stack == original.Data.Stack {
-			t.Fatal("PUSHCTR c0 copied continuation but shared control stack")
+		if got.Data.Stack != original.Data.Stack {
+			t.Fatal("PUSHCTR c0 duplicated the immutable captured stack")
 		}
 
 		original.Data.CP = 9
-		if err := original.Data.Stack.PushInt(big.NewInt(3)); err != nil {
-			t.Fatalf("mutate original continuation stack: %v", err)
-		}
-		if got.Data.CP != 3 || got.Data.Stack.Len() != 2 {
-			t.Fatalf("pushed continuation changed after mutating original: cp=%d stack=%d", got.Data.CP, got.Data.Stack.Len())
+		if got.Data.CP != 3 {
+			t.Fatalf("pushed continuation changed after mutating original: cp=%d", got.Data.CP)
 		}
 	})
 

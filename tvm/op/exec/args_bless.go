@@ -73,6 +73,7 @@ func setContinuationArgsCommon(state *vm.State, copyCount, more int) error {
 					return err
 				}
 			} else {
+				data.Stack = data.Stack.Copy()
 				if err = data.Stack.MoveFrom(state.Stack, copyCount); err != nil {
 					return err
 				}
@@ -117,12 +118,13 @@ func returnArgsCommon(state *vm.State, count int) error {
 	if err = chargeClosureArgs(state, state.Reg.C[0].GetControlData(), copyCount); err != nil {
 		return err
 	}
-	cont := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
+	cont := vm.ForceControlData(state.Reg.C[0])
 	data := cont.GetControlData()
 
 	if data.Stack == nil {
 		data.Stack = altStack
 	} else {
+		data.Stack = data.Stack.Copy()
 		if err = data.Stack.MoveFrom(altStack, copyCount); err != nil {
 			return err
 		}

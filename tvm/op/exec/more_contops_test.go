@@ -51,6 +51,63 @@ func TestSETCONTARGSCopiesArgsIntoClosure(t *testing.T) {
 	}
 }
 
+func TestArgumentCaptureKeepsSharedClosureIntact(t *testing.T) {
+	newShared := func() *vm.OrdinaryContinuation {
+		captured := vm.NewStack()
+		if err := captured.PushInt(big.NewInt(1)); err != nil {
+			t.Fatal(err)
+		}
+		return &vm.OrdinaryContinuation{
+			Data: vm.ControlData{Stack: captured, NumArgs: vm.ControlDataAllArgs, CP: 0},
+			Code: cell.BeginCell().EndCell().MustBeginParse(),
+		}
+	}
+
+	checkResult := func(shared *vm.OrdinaryContinuation, extended vm.Continuation) {
+		t.Helper()
+
+		if got := extended.GetControlData().Stack.Len(); got != 2 {
+			t.Fatalf("extended closure holds %d values, want 2", got)
+		}
+		if got := shared.Data.Stack.Len(); got != 1 {
+			t.Fatalf("shared closure holds %d values, want 1", got)
+		}
+	}
+
+	t.Run("SETCONTARGS", func(t *testing.T) {
+		state := newTestState()
+		shared := newShared()
+		if err := state.Stack.PushInt(big.NewInt(2)); err != nil {
+			t.Fatal(err)
+		}
+		if err := state.Stack.PushContinuation(shared); err != nil {
+			t.Fatal(err)
+		}
+		if err := SETCONTARGS(1, -1).Interpret(state); err != nil {
+			t.Fatal(err)
+		}
+
+		extended, err := state.Stack.PopContinuation()
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkResult(shared, extended)
+	})
+
+	t.Run("RETURNARGS", func(t *testing.T) {
+		state := newTestState()
+		shared := newShared()
+		state.Reg.C[0] = shared
+		if err := state.Stack.PushInt(big.NewInt(2)); err != nil {
+			t.Fatal(err)
+		}
+		if err := RETURNARGS(0).Interpret(state); err != nil {
+			t.Fatal(err)
+		}
+		checkResult(shared, state.Reg.C[0])
+	})
+}
+
 func TestSETCONTARGSRejectsTooManyCopiedArgs(t *testing.T) {
 	state := newTestState()
 	cont := &testContinuation{

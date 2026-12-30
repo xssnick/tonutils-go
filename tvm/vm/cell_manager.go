@@ -1,6 +1,8 @@
 package vm
 
 import (
+	"maps"
+
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
@@ -17,8 +19,52 @@ type CellManager struct {
 	aux        *cellManagerTraces
 }
 
+// cellManagerTraces holds the rarely needed trace state out of line, so that
+// State stays within its allocator class.
 type cellManagerTraces struct {
 	load, alreadyLoaded *cell.Trace
+
+	// A RUNVM child runs while its parent waits, so an execution tree shares
+	// one set of gas traces, owned by the root manager. Values then cross the
+	// VM boundary as they are. active is set on the root and names the manager
+	// that is charged now, like VmStateInterface::Guard in the reference.
+	root   *CellManager
+	active *CellManager
+}
+
+func (m *CellManager) auxiliary() *cellManagerTraces {
+	if m.aux == nil {
+		m.aux = new(cellManagerTraces)
+	}
+	return m.aux
+}
+
+// traceRoot returns the manager that owns the gas traces of this execution tree.
+func (m *CellManager) traceRoot() *CellManager {
+	if m.aux != nil && m.aux.root != nil {
+		return m.aux.root
+	}
+	return m
+}
+
+// charged returns the manager that pays for trace events of this execution tree.
+func (m *CellManager) charged() *CellManager {
+	if m.aux != nil && m.aux.active != nil {
+		return m.aux.active
+	}
+	return m
+}
+
+// enterChild makes child share the gas traces of m and receive their events.
+// The returned function gives the events back to m.
+func (m *CellManager) enterChild(child *CellManager) func() {
+	root := m.traceRoot()
+	child.auxiliary().root = root
+
+	traces := root.auxiliary()
+	previous := traces.active
+	traces.active = child
+	return func() { traces.active = previous }
 }
 
 const cellLoadInlineCapacity = 8
@@ -32,9 +78,8 @@ type cellLoadSet struct {
 	count  uint8
 }
 
-// LoadedCells is an immutable snapshot. The set may be copied several times
-// through the execution results, so retain only the used hashes and never
-// a view into the State itself. A spilled map is shared as before.
+// LoadedCells is an immutable snapshot of the cell hashes loaded by the VM.
+// Copies of the snapshot share storage independent of the live CellManager.
 type LoadedCells struct {
 	inline []cell.Hash
 	spill  map[cell.Hash]struct{}
@@ -115,7 +160,7 @@ func (m *CellManager) FinishExecution() {
 }
 
 func (m *CellManager) PendingError() error {
-	return m.pendingErr
+	return m.charged().pendingErr
 }
 
 // OnLoad implements cell.TraceListener for the gas trace: it charges cell
@@ -128,6 +173,7 @@ func (m *CellManager) OnLoad(c *cell.Cell) {
 // OnLoadError charges a cell load and returns the sticky error in the same
 // dispatch, avoiding a second trace-listener call on hot dictionary walks.
 func (m *CellManager) OnLoadError(c *cell.Cell) error {
+	m = m.charged()
 	if m.pendingErr != nil {
 		return m.pendingErr
 	}
@@ -138,6 +184,7 @@ func (m *CellManager) OnLoadError(c *cell.Cell) error {
 // OnCreate implements cell.TraceListener for the gas trace, charging cell
 // create gas with the same sticky-error semantics as OnLoad.
 func (m *CellManager) OnCreate() {
+	m = m.charged()
 	if m.pendingErr != nil {
 		return
 	}
@@ -153,13 +200,14 @@ func (m *CellManager) ChildTrace(int) *cell.Trace {
 // ResolveDictNodeCell lets dictionary walks recover the VM resolver from the
 // gas trace only when they actually encounter a special node.
 func (m *CellManager) ResolveDictNodeCell(cl *cell.Cell) (*cell.Cell, error) {
-	return m.state.ResolveDictNodeCell(cl)
+	return m.charged().state.ResolveDictNodeCell(cl)
 }
 
 func (m *CellManager) Trace() *cell.Trace {
 	if m == nil {
 		return nil
 	}
+	m = m.traceRoot()
 	if m.trace == nil {
 		m.trace = cell.NewTraceForListener(m)
 	}
@@ -182,20 +230,19 @@ func (m *cellManagerAlreadyLoadedTrace) ChildTrace(int) *cell.Trace {
 }
 
 func (m *cellManagerAlreadyLoadedTrace) PendingError() error {
-	return (*CellManager)(m).pendingErr
+	return (*CellManager)(m).PendingError()
 }
 
 func (m *CellManager) TraceAlreadyLoaded() *cell.Trace {
 	if m == nil {
 		return nil
 	}
-	if m.aux == nil {
-		m.aux = new(cellManagerTraces)
+	m = m.traceRoot()
+	aux := m.auxiliary()
+	if aux.alreadyLoaded == nil {
+		aux.alreadyLoaded = cell.NewTraceForListener((*cellManagerAlreadyLoadedTrace)(m))
 	}
-	if m.aux.alreadyLoaded == nil {
-		m.aux.alreadyLoaded = cell.NewTraceForListener((*cellManagerAlreadyLoadedTrace)(m))
-	}
-	return m.aux.alreadyLoaded
+	return aux.alreadyLoaded
 }
 
 // cellManagerLoadTrace adapts CellManager as the load-only trace listener: it
@@ -213,20 +260,19 @@ func (m *cellManagerLoadTrace) ChildTrace(int) *cell.Trace {
 }
 
 func (m *cellManagerLoadTrace) PendingError() error {
-	return (*CellManager)(m).pendingErr
+	return (*CellManager)(m).PendingError()
 }
 
 func (m *CellManager) LoadTrace() *cell.Trace {
 	if m == nil {
 		return nil
 	}
-	if m.aux == nil {
-		m.aux = new(cellManagerTraces)
+	m = m.traceRoot()
+	aux := m.auxiliary()
+	if aux.load == nil {
+		aux.load = cell.NewTraceForListener((*cellManagerLoadTrace)(m))
 	}
-	if m.aux.load == nil {
-		m.aux.load = cell.NewTraceForListener((*cellManagerLoadTrace)(m))
-	}
-	return m.aux.load
+	return aux.load
 }
 
 func (m *CellManager) RegisterCellLoad(cl *cell.Cell) error {
@@ -281,7 +327,7 @@ func (m *CellManager) LoadedCells() LoadedCells {
 		return LoadedCells{}
 	}
 	if m.loaded.spill != nil {
-		return LoadedCells{spill: m.loaded.spill}
+		return LoadedCells{spill: maps.Clone(m.loaded.spill)}
 	}
 	return LoadedCells{inline: append([]cell.Hash(nil), m.loaded.inline[:m.loaded.count]...)}
 }

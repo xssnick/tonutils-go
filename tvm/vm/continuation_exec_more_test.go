@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
@@ -484,5 +485,33 @@ func TestExecHelpers(t *testing.T) {
 	}
 	if extractAllState.Stack.Len() != 2 || allCont.Data.Stack != nil {
 		t.Fatal("extract all stack branch should swap the active stack and captured stack")
+	}
+}
+
+// Stack copies share continuations, so running a loop must not write to it.
+func TestWhileContinuationJumpKeepsSharedLoopIntact(t *testing.T) {
+	quit := &QuitContinuation{}
+	for _, checkCond := range []bool{false, true} {
+		shared := &WhileContinuation{CheckCond: checkCond, Body: quit, Cond: quit, After: quit}
+		before := *shared
+
+		state := NewExecutionState(MaxSupportedGlobalVersion, GasWithLimit(1000), nil, tuple.Tuple{}, NewStack())
+		if err := state.Stack.PushBool(true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := shared.Jump(state); err != nil {
+			t.Fatal(err)
+		}
+		if *shared != before {
+			t.Fatalf("CheckCond=%t: jump changed the shared loop", checkCond)
+		}
+
+		next := state.Reg.C[0].(*WhileContinuation)
+		if next.CheckCond == checkCond {
+			t.Fatalf("CheckCond=%t: jump did not switch the loop phase", checkCond)
+		}
+		if again := next.flipped(); again.CheckCond != checkCond || again.flipped() != next {
+			t.Fatalf("CheckCond=%t: the loop does not alternate between two continuations", checkCond)
+		}
 	}
 }

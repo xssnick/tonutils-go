@@ -69,7 +69,6 @@ func cloneContinuation(cont vm.Continuation) vm.Continuation {
 
 func c1Envelope(state *vm.State, cont vm.Continuation, save bool) vm.Continuation {
 	if save {
-		cont = cloneContinuation(cont)
 		cont = vm.ForceControlData(cont)
 		data := cont.GetControlData()
 		defineSavedContinuation(&data.Save, 1, state.Reg.C[1])
@@ -88,7 +87,7 @@ func c1EnvelopeIf(state *vm.State, enabled bool, cont vm.Continuation) vm.Contin
 
 func c1SaveSet(state *vm.State, save bool) {
 	if save {
-		c0 := vm.ForceControlData(cloneContinuation(state.Reg.C[0]))
+		c0 := vm.ForceControlData(state.Reg.C[0])
 		defineSavedContinuation(&c0.GetControlData().Save, 1, state.Reg.C[1])
 		state.Reg.C[0] = c0
 	}

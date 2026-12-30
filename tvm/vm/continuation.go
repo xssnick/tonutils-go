@@ -398,16 +398,26 @@ func (c *WhileContinuation) Jump(state *State) (Continuation, error) {
 // construction, so the cached twin is value-identical to a freshly
 // allocated one on every iteration.
 func (c *WhileContinuation) flipped() *WhileContinuation {
-	if c.flip == nil {
-		c.flip = &WhileContinuation{
-			CheckCond: !c.CheckCond,
-			Body:      c.Body,
-			Cond:      c.Cond,
-			After:     c.After,
-			flip:      c,
-		}
+	if c.flip != nil {
+		return c.flip
 	}
-	return c.flip
+
+	// Stacks share c, so it is not written: the twin is paired with a private
+	// copy of c, and later iterations stay inside that pair.
+	twin := &WhileContinuation{
+		CheckCond: !c.CheckCond,
+		Body:      c.Body,
+		Cond:      c.Cond,
+		After:     c.After,
+	}
+	twin.flip = &WhileContinuation{
+		CheckCond: c.CheckCond,
+		Body:      c.Body,
+		Cond:      c.Cond,
+		After:     c.After,
+		flip:      twin,
+	}
+	return twin
 }
 
 func (c *WhileContinuation) Copy() Continuation {

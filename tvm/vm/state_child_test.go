@@ -75,10 +75,12 @@ func TestRegisterHelpersAndNewExecutionState(t *testing.T) {
 	}
 
 	cp := reg.Copy()
-	cpCont := cp.C[0].(*QuitContinuation)
-	cpCont.ExitCode = 99
+	if cp.C[0] != reg.C[0] {
+		t.Fatal("register copy should share immutable continuations")
+	}
+	cp.C[0] = &QuitContinuation{ExitCode: 99}
 	if reg.C[0].(*QuitContinuation).ExitCode != 7 {
-		t.Fatal("register copy should clone continuations")
+		t.Fatal("register copy should own its slots")
 	}
 
 	update := Register{}
@@ -361,8 +363,8 @@ func TestStateCommitThrowAndRunChild(t *testing.T) {
 		t.Fatalf("force control data returned %#v", forced)
 	}
 	ordinary := &OrdinaryContinuation{}
-	if ForceControlData(ordinary) != ordinary {
-		t.Fatal("continuation with control data should be returned as-is")
+	if got, ok := ForceControlData(ordinary).(*OrdinaryContinuation); !ok || got == ordinary {
+		t.Fatal("continuation with control data should be cloned without a wrapper")
 	}
 
 	parent := NewExecutionState(77, GasWithLimit(100_000), nil, tuple.Tuple{}, NewStack(), cell.BeginCell().MustStoreUInt(3, 8).EndCell())
@@ -433,17 +435,6 @@ func TestChildVMHelpersAndExecution(t *testing.T) {
 	if gotNil != nil {
 		t.Fatalf("expected nil marker, got %T", gotNil)
 	}
-
-	childStack := NewStack()
-	pushInts(t, childStack, 1, 2, 3)
-	if err = copyTopValuesToParent(parent, childStack, 0); err != nil {
-		t.Fatalf("copy zero top values: %v", err)
-	}
-	if err = copyTopValuesToParent(parent, childStack, 2); err != nil {
-		t.Fatalf("copy top values: %v", err)
-	}
-	assertPopInts(t, parent, 3, 2)
-	assertPopInts(t, childStack, 3, 2, 1)
 
 	if err = pushCommittedResultCell(parent, false, refCell); err != nil {
 		t.Fatalf("push uncommitted result: %v", err)
@@ -763,7 +754,7 @@ func FuzzChildResultRegisterValueVersionBoundary(f *testing.F) {
 		child.Committed.Committed = committed
 
 		parent := NewStack()
-		if err := pushChildResultRegister(parent, child, committedValue, nil); err != nil {
+		if err := pushChildResultRegister(parent, child, committedValue); err != nil {
 			t.Fatalf("push child result register: %v", err)
 		}
 		got, err := parent.PopAny()
@@ -831,7 +822,7 @@ func runChildVMObservedGas(t *testing.T, version int, parentGas, childGas Gas) G
 	return observed
 }
 
-func TestRunChildVMUnbindsReturnedCellTrace(t *testing.T) {
+func TestRunChildVMReturnedCellChargesParent(t *testing.T) {
 	parent := NewExecutionState(MaxSupportedGlobalVersion, GasWithLimit(100_000), nil, tuple.Tuple{}, NewStack())
 	parent.InitForExecution()
 	parent.SetChildRunner(func(child *State) (int64, error) {

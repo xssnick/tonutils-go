@@ -81,7 +81,7 @@ func (r *Register) Copy() Register {
 		if IsNullContinuation(r.C[i]) {
 			continue
 		}
-		rg.C[i] = r.C[i].Copy()
+		rg.C[i] = r.C[i]
 	}
 	for i := 0; i < 2; i++ {
 		rg.D[i] = r.D[i]
@@ -652,14 +652,9 @@ func (s *State) ThrowException(code *big.Int, arg ...any) error {
 }
 
 func (c ControlData) Copy() ControlData {
-	var stk *Stack
-	if c.Stack != nil {
-		stk = c.Stack.Copy()
-	}
-
 	return ControlData{
 		Save:    c.Save.Copy(),
-		Stack:   stk,
+		Stack:   c.Stack,
 		NumArgs: c.NumArgs,
 		CP:      c.CP,
 	}
@@ -674,6 +669,9 @@ func ForceControlData(cont Continuation) Continuation {
 			},
 			Ext: cont,
 		}
+		return cont
 	}
-	return cont
+	// Continuations are shared by registers, stacks and save areas, so the
+	// caller gets its own top level before it edits the control data.
+	return cont.Copy()
 }

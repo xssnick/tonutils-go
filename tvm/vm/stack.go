@@ -330,7 +330,7 @@ func shareStackValue(val any, trace *cell.Trace) (any, error) {
 		if isNilContinuationValue(c) {
 			return nullContinuationValue, nil
 		}
-		return c.Copy(), nil
+		return c, nil
 	}
 }
 
@@ -476,8 +476,9 @@ func (s *Stack) PushContinuation(val Continuation) error {
 	return s.PushAny(val)
 }
 
-// PushOwnedContinuation pushes a continuation the caller no longer shares,
-// avoiding the defensive continuation copy made by PushContinuation.
+// PushOwnedContinuation pushes a continuation without the type dispatch of
+// PushAny. Continuations on a stack are shared, so the caller must not edit it
+// in place afterwards.
 func (s *Stack) PushOwnedContinuation(val Continuation) error {
 	s.elems = append(s.elems, canonicalOwnedContinuation(val))
 	return nil

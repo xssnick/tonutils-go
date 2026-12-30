@@ -35,6 +35,28 @@ func TestCellLoadSetInlineSpillAndExactEquality(t *testing.T) {
 	}
 }
 
+func TestCellManagerLoadedCellsSnapshot(t *testing.T) {
+	state := State{GlobalVersion: 10, Gas: GasWithLimit(10_000)}
+	state.Cells.Init(&state)
+
+	var snapshots [cellLoadInlineCapacity + 2]LoadedCells
+	for i := range snapshots {
+		if err := state.Cells.RegisterCellLoadKey(cell.Hash{byte(i + 1)}); err != nil {
+			t.Fatal(err)
+		}
+		snapshots[i] = state.Cells.LoadedCells()
+	}
+
+	for i, snapshot := range snapshots {
+		for j := range snapshots {
+			got := snapshot.Contains(cell.Hash{byte(j + 1)})
+			if want := j <= i; got != want {
+				t.Fatalf("snapshot after %d loads contains key %d = %t, want %t", i+1, j+1, got, want)
+			}
+		}
+	}
+}
+
 func TestCellManagerInitPreservesLoadedCells(t *testing.T) {
 	state := State{Gas: GasWithLimit(10_000)}
 	state.Cells.Init(&state)

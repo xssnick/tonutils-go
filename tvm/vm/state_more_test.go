@@ -430,24 +430,6 @@ func TestChildVMHelpersAndForceControlData(t *testing.T) {
 			t.Fatal("pushed cell should round-trip")
 		}
 
-		src := NewStack()
-		for _, v := range []int64{1, 2, 3} {
-			if err := src.PushInt(big.NewInt(v)); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if err := copyTopValuesToParent(parent, src, 2); err != nil {
-			t.Fatal(err)
-		}
-		if parent.Len() != 2 {
-			t.Fatalf("unexpected copied values count: %d", parent.Len())
-		}
-		top, _ := parent.PopInt()
-		next, _ := parent.PopInt()
-		if top.Int64() != 3 || next.Int64() != 2 {
-			t.Fatalf("unexpected copied order: top=%d next=%d", top.Int64(), next.Int64())
-		}
-
 		if err := pushCommittedResultCell(parent, false, cl); err != nil {
 			t.Fatal(err)
 		}
@@ -475,8 +457,9 @@ func TestChildVMHelpersAndForceControlData(t *testing.T) {
 		if _, ok := wrapped.(*ArgExtContinuation); !ok {
 			t.Fatalf("expected plain continuation to be wrapped, got %T", wrapped)
 		}
-		if ForceControlData(wrapped) != wrapped {
-			t.Fatal("continuation with control data should not be wrapped again")
+		again, ok := ForceControlData(wrapped).(*ArgExtContinuation)
+		if !ok || again == wrapped || again.Ext != Continuation(plain) {
+			t.Fatal("continuation with control data should be cloned, not wrapped again")
 		}
 	})
 }

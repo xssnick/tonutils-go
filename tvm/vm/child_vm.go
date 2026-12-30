@@ -28,17 +28,6 @@ func pushMaybeCell(stack *Stack, cl *cell.Cell) error {
 	return stack.PushCell(cl)
 }
 
-func copyTopValuesToParent(parent, child *Stack, count int) error {
-	return copyTopValuesToParentWithTrace(parent, child, count, child.trace)
-}
-
-func unbindCellTrace(cl *cell.Cell, trace *cell.Trace) *cell.Cell {
-	if cl == nil || trace == nil {
-		return cl
-	}
-	return cl.WithTrace(cl.Trace().WithoutTrace(trace))
-}
-
 func pushCommittedResultCell(parent *Stack, committed bool, value *cell.Cell) error {
 	if !committed {
 		return parent.PushAny(nil)
@@ -50,9 +39,9 @@ func pushCommittedResultCell(parent *Stack, committed bool, value *cell.Cell) er
 // child returns its committed c4/c5; a non-committed one returns null at
 // global version >= 11 and the degenerate committed-state cell (an entry
 // holding a null cell reference) below it.
-func pushChildResultRegister(parent *Stack, child *State, committedValue *cell.Cell, trace *cell.Trace) error {
+func pushChildResultRegister(parent *Stack, child *State, committedValue *cell.Cell) error {
 	if child.Committed.Committed {
-		return pushMaybeCell(parent, unbindCellTrace(committedValue, trace))
+		return pushMaybeCell(parent, committedValue)
 	}
 	if child.effectiveGlobalVersion() >= 11 {
 		return parent.PushAny(nil)
@@ -71,15 +60,8 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 		return vmerr.Error(vmerr.CodeRangeCheck, "invalid child return values count")
 	}
 
-	parentTrace := s.Cells.Trace()
-	copier := continuationTraceCopier{trace: parentTrace}
-	childStack := copier.stack(cfg.Stack)
-	childC7 := copier.tuple(cfg.C7)
-	childCode := cfg.Code.Copy().SetTrace(cfg.Code.Trace().WithoutTrace(parentTrace))
-
-	childData := unbindCellTrace(cfg.Data, parentTrace)
-	child := NewExecutionState(s.effectiveGlobalVersion(), cfg.Gas, childData, childC7, childStack)
-	child.CurrentCode = childCode
+	child := NewExecutionState(s.effectiveGlobalVersion(), cfg.Gas, cfg.Data, cfg.C7, cfg.Stack)
+	child.CurrentCode = cfg.Code.Copy()
 
 	if cfg.IsolateGas {
 		if err := s.FlushFreeGas(); err != nil {
@@ -134,7 +116,9 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 		}
 	}
 
+	leaveChild := s.Cells.enterChild(&child.Cells)
 	exitCode, childErr := s.runChildRaw(child)
+	leaveChild()
 
 	s.Steps += child.Steps
 	if !cfg.IsolateGas {
@@ -188,8 +172,7 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 	if err := s.ConsumeStackGasLen(retCnt); err != nil {
 		return err
 	}
-	childTrace := child.Cells.Trace()
-	if err := copyTopValuesToParentWithTrace(s.Stack, child.Stack, retCnt, childTrace); err != nil {
+	if err := s.Stack.MoveFrom(child.Stack, retCnt); err != nil {
 		return err
 	}
 	if err := s.Stack.PushSmallInt(exitCode); err != nil {
@@ -197,13 +180,13 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 	}
 
 	if cfg.ReturnData {
-		if err := pushChildResultRegister(s.Stack, child, child.Committed.Data, childTrace); err != nil {
+		if err := pushChildResultRegister(s.Stack, child, child.Committed.Data); err != nil {
 			return err
 		}
 	}
 
 	if cfg.ReturnActions {
-		if err := pushChildResultRegister(s.Stack, child, child.Committed.Actions, childTrace); err != nil {
+		if err := pushChildResultRegister(s.Stack, child, child.Committed.Actions); err != nil {
 			return err
 		}
 	}
@@ -214,40 +197,5 @@ func (s *State) RunChildVM(cfg ChildVMConfig) error {
 		}
 	}
 
-	return nil
-}
-
-func copyTopValuesToParentWithTrace(parent, child *Stack, count int, childTrace *cell.Trace) error {
-	if count <= 0 {
-		return nil
-	}
-
-	start := child.Len() - count
-	if start < 0 {
-		return vmerr.Error(vmerr.CodeStackUnderflow)
-	}
-
-	copier := continuationTraceCopier{trace: childTrace}
-	binder := stackValueCopier{trace: parent.trace}
-	for _, val := range child.elems[start:] {
-		switch v := val.(type) {
-		case Continuation:
-			if err := parent.PushOwnedContinuation(copier.continuation(v)); err != nil {
-				return err
-			}
-			continue
-		case tuple.Tuple:
-			val = binder.tuple(copier.tuple(v))
-			if err := parent.PushOwnedValue(val); err != nil {
-				return err
-			}
-			continue
-		default:
-			val = copier.value(val)
-		}
-		if err := parent.PushAny(val); err != nil {
-			return err
-		}
-	}
 	return nil
 }
