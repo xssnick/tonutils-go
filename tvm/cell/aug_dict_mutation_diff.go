@@ -125,7 +125,8 @@ func replayAugDiffNodeTo(node *augDiffReplayNode, trace *Trace, aug Augmentation
 	if node == nil {
 		return nil
 	}
-	parsed, err := parseFixedDictNodeWithTrace(node.cell, node.remaining, trace)
+	var parsed fixedDictNode
+	err := parsed.load(node.cell, node.remaining, trace)
 	if err != nil {
 		return fmt.Errorf("failed to load replay node: %w", err)
 	}
@@ -141,7 +142,7 @@ func replayAugDiffNodeTo(node *augDiffReplayNode, trace *Trace, aug Augmentation
 		if err = checker.leaf(checked, aug); err != nil {
 			return fmt.Errorf("invalid changed leaf augmentation: %w", err)
 		}
-	} else if err = checker.fork(checked, node.remaining-checked.labelLen, aug, nil); err != nil {
+	} else if err = checker.fork(checked.loader, node.remaining-checked.labelLen, aug, nil); err != nil {
 		return fmt.Errorf("invalid changed fork augmentation: %w", err)
 	}
 
@@ -173,7 +174,8 @@ func replayAugDiffNode(node *augDiffReplayNode, trace *Trace, aug Augmentation, 
 		return nil
 	}
 
-	parsed, err := parseFixedDictNodeWithTrace(node.cell, node.remaining, trace)
+	var parsed fixedDictNode
+	err := parsed.load(node.cell, node.remaining, trace)
 	if err != nil {
 		return fmt.Errorf("failed to load replay node: %w", err)
 	}
@@ -190,7 +192,7 @@ func replayAugDiffNode(node *augDiffReplayNode, trace *Trace, aug Augmentation, 
 		if err = checker.leaf(checked, aug); err != nil {
 			return fmt.Errorf("invalid changed leaf augmentation: %w", err)
 		}
-	} else if err = checker.fork(checked, node.remaining-checked.labelLen, aug, nil); err != nil {
+	} else if err = checker.fork(checked.loader, node.remaining-checked.labelLen, aug, nil); err != nil {
 		return fmt.Errorf("invalid changed fork augmentation: %w", err)
 	}
 

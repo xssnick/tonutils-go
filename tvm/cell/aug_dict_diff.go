@@ -53,20 +53,16 @@ func (d *AugmentedDictionary) ScanDiff(other *AugmentedDictionary, checkOtherAug
 	if fn == nil {
 		return fmt.Errorf("augmented dictionary diff callback is required")
 	}
-	return d.ScanDiffBorrowed(other, checkOtherAugmentation, func(view AugDictDiffView) error {
-		key, err := view.Key.ToCell()
-		if err != nil {
-			return err
-		}
-
-		var oldValueExtra, newValueExtra *Slice
+	return d.ScanDiffRaw(other, checkOtherAugmentation, func(view AugDictDiffRawView) error {
+		values := [2]Slice{view.OldValueExtra, view.NewValueExtra}
+		var left, right *Slice
 		if view.HasOld {
-			oldValueExtra = &view.OldValueExtra
+			left = &values[0]
 		}
 		if view.HasNew {
-			newValueExtra = &view.NewValueExtra
+			right = &values[1]
 		}
-		return fn(key, oldValueExtra, newValueExtra)
+		return fn(ownedDictKey(view.Key, view.KeyBits), left, right)
 	}, options...)
 }
 
@@ -158,20 +154,16 @@ func (d *AugmentedDictionary) scanDiffParallelAt(other *AugmentedDictionary, che
 	if fn == nil {
 		return fmt.Errorf("augmented dictionary diff callback is required")
 	}
-	return d.scanDiffParallelBorrowedAt(other, checkOtherAugmentation, func(view AugDictDiffView) error {
-		key, err := view.Key.ToCell()
-		if err != nil {
-			return err
-		}
-
-		var oldValueExtra, newValueExtra *Slice
+	return d.scanDiffParallelRawAt(other, checkOtherAugmentation, func(view AugDictDiffRawView) error {
+		values := [2]Slice{view.OldValueExtra, view.NewValueExtra}
+		var left, right *Slice
 		if view.HasOld {
-			oldValueExtra = &view.OldValueExtra
+			left = &values[0]
 		}
 		if view.HasNew {
-			newValueExtra = &view.NewValueExtra
+			right = &values[1]
 		}
-		return fn(key, oldValueExtra, newValueExtra)
+		return fn(ownedDictKey(view.Key, view.KeyBits), left, right)
 	}, workers, frontierBits, options...)
 }
 
@@ -256,6 +248,8 @@ type augDictDiffWalk struct {
 }
 
 func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Trace, remaining, skipOld, skipNew uint) error {
+	// A subtree reached after different label skips cannot be skipped by
+	// identity. Keep aligned paths outside the larger realignment frame.
 	if old == nil {
 		if new == nil {
 			return nil
@@ -271,15 +265,170 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 		}
 		return w.oneSide(old, oldTrace, remaining, true)
 	}
-	if skipOld == skipNew && old.HashKey() == new.HashKey() {
-		return nil
-	}
 
-	oldNode, err := parseAugDictDiffNode(old, oldTrace, remaining+skipOld, false)
+	if skipOld == skipNew {
+		if skipOld == 0 && oldTrace == nil && newTrace == nil && old.meta == nil && new.meta == nil && w.parallelism <= 1 {
+			path := diffPath{key: &w.key, keySz: w.keySz, checkCanonical: w.checkCanonical, aug: w}
+			return path.aligned(old, new, remaining)
+		}
+		if skipOld == 0 {
+			return w.compareAligned(Slice{cell: old, trace: oldTrace}, Slice{cell: new, trace: newTrace}, remaining, false)
+		}
+		if sameDictSubtree(old, new) {
+			return nil
+		}
+	}
+	return w.nodeGeneral(old, oldTrace, new, newTrace, remaining, skipOld, skipNew)
+}
+
+// compareAligned follows a common path. Only a second changed subtree
+// needs another stack frame. After a label realignment, nodeGeneral has
+// already notified both traces and supplies the parsed payloads.
+func (w *augDictDiffWalk) compareAligned(oldValue, newValue Slice, remaining uint, parsed bool) error {
+	for {
+		if !parsed {
+			old, oldTrace, new, newTrace := oldValue.cell, oldValue.trace, newValue.cell, newValue.trace
+			n, end, ok := alignedDiffEdge(old, new, remaining, true, w.checkCanonical)
+			if !ok {
+				return w.nodeGeneral(old, oldTrace, new, newTrace, remaining, 0, 0)
+			}
+			if end == 0 {
+				return nil
+			}
+			if oldTrace != nil {
+				if err := oldTrace.NotifyLoadError(old); err != nil {
+					return fmt.Errorf("invalid old dictionary node: %w", err)
+				}
+			}
+			if newTrace != nil {
+				if err := newTrace.NotifyLoadError(new); err != nil {
+					return fmt.Errorf("invalid new dictionary node: %w", err)
+				}
+			}
+			if n != 0 {
+				w.key.storeEdge(old, w.keySz-remaining, n, end, remaining)
+			}
+
+			if remaining == n {
+				oldValue = diffPayload(old, end)
+				oldValue.trace = oldTrace
+			}
+			if remaining == n || w.checkNew {
+				newValue = diffPayload(new, end)
+				newValue.trace = newTrace
+			}
+			remaining -= n
+		}
+		parsed = false
+
+		var err error
+		if remaining == 0 {
+			equal := equalSliceContents(&oldValue, &newValue)
+			if w.checkNew {
+				if equal {
+					// A nearby insertion or deletion can rebuild the same logical
+					// leaf under a different Patricia path. C++ then validates the
+					// new leaf through references shared with the predecessor. Carry
+					// both path identities so its LeafExtra reads retain that exact
+					// predecessor closure in a path-based usage tree.
+					newValue.trace = CombineTraces(newValue.trace, oldValue.trace)
+				}
+				if err = w.checker.leafValue(newValue, w.newAug); err != nil {
+					return fmt.Errorf("invalid new dictionary leaf augmentation: %w", err)
+				}
+			}
+			if equal {
+				return nil
+			}
+
+			return w.emit(oldValue, true, newValue, true)
+		}
+
+		var loadedChildren [2]*Cell
+		if w.checkNew {
+			if err = w.checker.fork(newValue, remaining, w.newAug, &loadedChildren); err != nil {
+				return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
+			}
+		}
+
+		nextRemaining := remaining - 1
+		depth := w.keySz - remaining
+		// Check the new augmentation first, then obtain child traces in
+		// old0, new0, old1, new1 order even when a child is unchanged.
+		var oldChildren, newChildren [2]*Cell
+		var oldChildTraces, newChildTraces [2]*Trace
+		if oldValue.cell.meta == nil && newValue.cell.meta == nil {
+			oldChildren[0], oldChildren[1] = oldValue.cell.refs[0], oldValue.cell.refs[1]
+			newChildren[0], newChildren[1] = newValue.cell.refs[0], newValue.cell.refs[1]
+			// Child returns the same trace for a hook without OnChild.
+			// Listener and combined traces still require all four calls.
+			if t := oldValue.trace; t != nil && t == newValue.trace &&
+				t.kind == traceKindHooks && t.backend.(*traceHooksState).hooks.OnChild == nil {
+				oldChildTraces = [2]*Trace{t, t}
+				newChildTraces = oldChildTraces
+			} else if oldValue.trace != nil && newValue.trace != nil {
+				oldChildTraces[0], newChildTraces[0] = oldValue.trace.Child(0), newValue.trace.Child(0)
+				oldChildTraces[1], newChildTraces[1] = oldValue.trace.Child(1), newValue.trace.Child(1)
+			} else {
+				if oldValue.trace != nil {
+					oldChildTraces[0], oldChildTraces[1] = oldValue.trace.Child(0), oldValue.trace.Child(1)
+				} else {
+					oldChildTraces[0], oldChildTraces[1] = oldChildren[0].Trace(), oldChildren[1].Trace()
+				}
+				if newValue.trace != nil {
+					newChildTraces[0], newChildTraces[1] = newValue.trace.Child(0), newValue.trace.Child(1)
+				} else {
+					newChildTraces[0], newChildTraces[1] = newChildren[0].Trace(), newChildren[1].Trace()
+				}
+			}
+			if loadedChildren[0] != nil {
+				newChildren = loadedChildren
+			}
+		} else {
+			for child := range 2 {
+				oldChildren[child], oldChildTraces[child], err = oldValue.refAndTraceAt(child)
+				if err != nil {
+					return fmt.Errorf("failed to load old dictionary child: %w", err)
+				}
+				newChildren[child], newChildTraces[child], err = newValue.refAndTraceAt(child)
+				if err != nil {
+					return fmt.Errorf("failed to load new dictionary child: %w", err)
+				}
+				if loadedChildren[child] != nil {
+					newChildren[child] = loadedChildren[child]
+				}
+			}
+		}
+		if w.parallelism > 1 && depth+1 >= w.frontierBits {
+			return w.parallelSharedFork(oldChildren, oldChildTraces, newChildren, newChildTraces, nextRemaining, depth)
+		}
+		i := 1
+		if oldChildren[0] != newChildren[0] {
+			if oldChildren[1] == newChildren[1] {
+				i = 0
+			} else {
+				w.key.setBit(depth, 0)
+				if err = w.node(oldChildren[0], oldChildTraces[0], newChildren[0], newChildTraces[0], nextRemaining, 0, 0); err != nil {
+					return err
+				}
+			}
+		} else if oldChildren[1] == newChildren[1] {
+			return nil
+		}
+		w.key.setBit(depth, byte(i))
+		oldValue = Slice{cell: oldChildren[i], trace: oldChildTraces[i]}
+		newValue = Slice{cell: newChildren[i], trace: newChildTraces[i]}
+		remaining = nextRemaining
+	}
+}
+
+func (w *augDictDiffWalk) nodeGeneral(old *Cell, oldTrace *Trace, new *Cell, newTrace *Trace, remaining, skipOld, skipNew uint) error {
+	var oldNode, newNode fixedDictNode
+	err := parseDictDiffNode(&oldNode, old, oldTrace, remaining+skipOld, false, true)
 	if err != nil {
 		return fmt.Errorf("invalid old dictionary node: %w", err)
 	}
-	newNode, err := parseAugDictDiffNode(new, newTrace, remaining+skipNew, w.checkCanonical)
+	err = parseDictDiffNode(&newNode, new, newTrace, remaining+skipNew, w.checkCanonical, true)
 	if err != nil {
 		return fmt.Errorf("invalid new dictionary node: %w", err)
 	}
@@ -291,32 +440,24 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 	// cell, with the original path trace still supplied to each logical parse.
 	old, new = oldNode.cell, newNode.cell
 
-	oldLabel := oldNode.labelSlice()
-	newLabel := newNode.labelSlice()
-	oldEffective := oldLabel
-	newEffective := newLabel
-	if err = oldEffective.SkipBits(skipOld); err != nil {
-		return err
-	}
-	if err = newEffective.SkipBits(skipNew); err != nil {
-		return err
-	}
-
+	oldLabel, newLabel := oldNode.label, newNode.label
+	oldEffective, newEffective := oldLabel, newLabel
+	oldEffective.bitStart += uint16(skipOld)
+	newEffective.bitStart += uint16(skipNew)
 	depth := w.keySz - remaining
-	if !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
+	if skipOld != 0 && !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || skipNew != 0 && !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
 		return fmt.Errorf("invalid dictionary diff prefix")
 	}
-	w.key.storeLabel(&oldLabel, depth-skipOld)
 
-	oldLen := oldNode.labelLen - skipOld
-	newLen := newNode.labelLen - skipNew
-	common, err := commonSlicePrefix(&oldEffective, &newEffective, min(oldLen, newLen))
-	if err != nil {
-		return err
+	oldLen, newLen := oldNode.labelLen-skipOld, newNode.labelLen-skipNew
+	common := min(oldLen, newLen)
+	if common != 0 {
+		common, err = commonSlicePrefix(&oldEffective, &newEffective, common)
+		if err != nil {
+			return err
+		}
 	}
-
 	if common < oldLen && common < newLen {
-		w.key.storeLabel(&newLabel, depth-skipNew)
 		if oldEffective.bitAt(common) == 0 {
 			if err = w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0); err != nil {
 				return err
@@ -329,66 +470,23 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 		return w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0)
 	}
 
+	// Each one-sided walk writes its own label. When the two
+	// paths overlap, write only the common part consumed at this level.
+	if common != 0 && common != remaining {
+		if common == oldLen {
+			w.key.storeLabel(&oldEffective, depth)
+		} else {
+			w.key.storeLabel(&newEffective, depth)
+		}
+	}
 	if common == oldLen && common == newLen {
-		if common == remaining {
-			oldValue, newValue := oldNode.loader, newNode.loader
-			equal := equalSliceContents(&oldValue, &newValue)
-			if w.checkNew {
-				if equal {
-					// A nearby insertion or deletion can rebuild the same logical
-					// leaf under a different Patricia path. C++ then validates the
-					// new leaf through references shared with the predecessor. Carry
-					// both path identities so its LeafExtra reads retain that exact
-					// predecessor closure in a path-based usage tree.
-					newNode.loader.trace = CombineTraces(newNode.loader.trace, oldNode.loader.trace)
-				}
-				if err = w.checker.leaf(newNode, w.newAug); err != nil {
-					return fmt.Errorf("invalid new dictionary leaf augmentation: %w", err)
-				}
-			}
-			if equal {
-				return nil
-			}
-			return w.emit(oldValue, true, newValue, true)
+		if common == remaining && common != 0 {
+			w.key.storeLabel(&oldEffective, depth)
 		}
-
-		var loadedChildren [2]*Cell
-		if w.checkNew {
-			if err = w.checker.fork(newNode, remaining-common, w.newAug, &loadedChildren); err != nil {
-				return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
-			}
-		}
-
-		nextRemaining := remaining - common - 1
-		var oldChildren, newChildren [2]*Cell
-		var oldChildTraces, newChildTraces [2]*Trace
-		for child := range 2 {
-			oldChildren[child], oldChildTraces[child], err = oldNode.refAndTrace(child)
-			if err != nil {
-				return fmt.Errorf("failed to load old dictionary child: %w", err)
-			}
-			newChildren[child], newChildTraces[child], err = newNode.refAndTrace(child)
-			if err != nil {
-				return fmt.Errorf("failed to load new dictionary child: %w", err)
-			}
-			if loadedChildren[child] != nil {
-				newChildren[child] = loadedChildren[child]
-			}
-		}
-		if w.parallelism > 1 && depth+common+1 >= w.frontierBits {
-			return w.parallelSharedFork(oldChildren, oldChildTraces, newChildren, newChildTraces, nextRemaining, depth+common)
-		}
-		for child := range 2 {
-			w.key.setBit(depth+common, byte(child))
-			if err = w.node(oldChildren[child], oldChildTraces[child], newChildren[child], newChildTraces[child], nextRemaining, 0, 0); err != nil {
-				return err
-			}
-		}
-		return nil
+		return w.compareAligned(oldNode.loader, newNode.loader, remaining-common, true)
 	}
 
 	if common == oldLen {
-		w.key.storeLabel(&newLabel, depth-skipNew)
 		oldLeft, oldLeftTrace, err := oldNode.refAndTrace(0)
 		if err != nil {
 			return fmt.Errorf("failed to load old dictionary left child: %w", err)
@@ -418,7 +516,7 @@ func (w *augDictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *
 
 	var loadedChildren [2]*Cell
 	if w.checkNew {
-		if err = w.checker.fork(newNode, remaining-common, w.newAug, &loadedChildren); err != nil {
+		if err = w.checker.fork(newNode.loader, remaining-common, w.newAug, &loadedChildren); err != nil {
 			return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
 		}
 	}
@@ -498,7 +596,13 @@ func (w *augDictDiffWalk) childWalk(keyBit uint, value byte, parallelism int) au
 }
 
 func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, oldOnly bool) error {
-	node, err := parseAugDictDiffNode(branch, trace, remaining, !oldOnly && w.checkCanonical)
+	path := diffPath{key: &w.key, keySz: w.keySz, checkCanonical: w.checkCanonical, aug: w}
+	return path.oneSide(branch, trace, remaining, oldOnly)
+}
+
+func (w *augDictDiffWalk) oneSideGeneral(branch *Cell, trace *Trace, remaining uint, oldOnly bool) error {
+	var node fixedDictNode
+	err := parseDictDiffNode(&node, branch, trace, remaining, !oldOnly && w.checkCanonical, true)
 	if err != nil {
 		return err
 	}
@@ -508,7 +612,7 @@ func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, ol
 	w.key.storeLabel(&label, depth)
 	if node.isLeaf(remaining) {
 		if !oldOnly && w.checkNew {
-			if err = w.checker.leaf(node, w.newAug); err != nil {
+			if err = w.checker.leafValue(node.loader, w.newAug); err != nil {
 				return fmt.Errorf("invalid new dictionary leaf augmentation: %w", err)
 			}
 		}
@@ -522,7 +626,7 @@ func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, ol
 
 	var loadedChildren [2]*Cell
 	if !oldOnly && w.checkNew {
-		if err = w.checker.fork(node, remaining-node.labelLen, w.newAug, &loadedChildren); err != nil {
+		if err = w.checker.fork(node.loader, remaining-node.labelLen, w.newAug, &loadedChildren); err != nil {
 			return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
 		}
 	}
@@ -545,29 +649,6 @@ func (w *augDictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, ol
 	return nil
 }
 
-func parseAugDictDiffNode(branch *Cell, trace *Trace, remaining uint, checkCanonical bool) (fixedDictNode, error) {
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, trace)
-	if err != nil {
-		return fixedDictNode{}, err
-	}
-	if err = node.rejectSpecial("augmented dictionary"); err != nil {
-		return fixedDictNode{}, err
-	}
-	if err = node.validateForkShape(remaining, true); err != nil {
-		return fixedDictNode{}, err
-	}
-	if checkCanonical {
-		canonical, err := node.hasCanonicalLabel(remaining)
-		if err != nil {
-			return fixedDictNode{}, err
-		}
-		if !canonical {
-			return fixedDictNode{}, ErrNonCanonicalDictLabel
-		}
-	}
-	return node, nil
-}
-
 type augmentedNodeChecker struct {
 	computed Builder
 	value    Slice
@@ -578,12 +659,14 @@ type augmentedNodeChecker struct {
 	warm map[Hash]*Cell
 	// scratch backs the fork-extra probes; see augmentedNodeExtraViewScratch.
 	scratch Slice
-	buf     [maxCellDataBytes]byte
 }
 
 func (c *augmentedNodeChecker) leaf(node fixedDictNode, aug Augmentation) error {
-	stored := node.loader
-	c.value = node.loader
+	return c.leafValue(node.loader, aug)
+}
+
+func (c *augmentedNodeChecker) leafValue(stored Slice, aug Augmentation) error {
+	c.value = stored
 	if err := aug.SkipExtra(&c.value); err != nil {
 		return err
 	}
@@ -599,22 +682,36 @@ func (c *augmentedNodeChecker) leaf(node fixedDictNode, aug Augmentation) error 
 	return nil
 }
 
-func (c *augmentedNodeChecker) fork(node fixedDictNode, remaining uint, aug Augmentation, loadedChildren *[2]*Cell) error {
-	left, leftTrace, err := c.child(node, 0)
-	if err != nil {
+func (c *augmentedNodeChecker) fork(node Slice, remaining uint, aug Augmentation, loadedChildren *[2]*Cell) error {
+	var left, right *Cell
+	var leftTrace, rightTrace *Trace
+	var err error
+	if node.cell.meta == nil && node.refStart == 0 && node.refEnd >= 2 && c.warm == nil {
+		left, right = node.cell.refs[0], node.cell.refs[1]
+		if tr := node.trace; tr != nil {
+			leftTrace, rightTrace = tr.Child(0), tr.Child(1)
+		} else {
+			leftTrace, rightTrace = left.Trace(), right.Trace()
+		}
+	} else {
+		left, leftTrace, err = c.child(node, 0)
+		if err != nil {
+			return err
+		}
+		right, rightTrace, err = c.child(node, 1)
+		if err != nil {
+			return err
+		}
+	}
+	return c.checkFork(node, left, leftTrace, right, rightTrace, remaining, aug, loadedChildren)
+}
+
+func (c *augmentedNodeChecker) checkFork(stored Slice, left *Cell, leftTrace *Trace, right *Cell, rightTrace *Trace, remaining uint, aug Augmentation, loadedChildren *[2]*Cell) error {
+	var err error
+	if err = c.childExtra(&c.left, left, leftTrace, remaining-1, aug); err != nil {
 		return err
 	}
-	right, rightTrace, err := c.child(node, 1)
-	if err != nil {
-		return err
-	}
-	childRemaining := remaining - 1
-	c.left, err = extractAugmentedNodeExtraViewWithTraceScratch(left, leftTrace, childRemaining, aug.SkipExtra, &c.scratch)
-	if err != nil {
-		return err
-	}
-	c.right, err = extractAugmentedNodeExtraViewWithTraceScratch(right, rightTrace, childRemaining, aug.SkipExtra, &c.scratch)
-	if err != nil {
+	if err = c.childExtra(&c.right, right, rightTrace, remaining-1, aug); err != nil {
 		return err
 	}
 	if loadedChildren != nil && (left.IsLazy() || right.IsLazy()) {
@@ -623,7 +720,6 @@ func (c *augmentedNodeChecker) fork(node fixedDictNode, remaining uint, aug Augm
 		*loadedChildren = [2]*Cell{c.left.cell, c.right.cell}
 	}
 
-	stored := node.loader
 	if err = stored.SkipBitsAndRefs(0, 2); err != nil {
 		return err
 	}
@@ -637,7 +733,33 @@ func (c *augmentedNodeChecker) fork(node fixedDictNode, remaining uint, aug Augm
 	return nil
 }
 
-// child is node.ref with the producing mutation's warm cells consulted first.
+// Decode directly into the checker. A resident child still reports
+// its load before SkipExtra. The resolving parser handles lazy loads.
+func (c *augmentedNodeChecker) childExtra(dst *Slice, ref *Cell, trace *Trace, remaining uint, aug Augmentation) error {
+	if ref != nil {
+		if dst.loadAugmentedPayload(ref, remaining) {
+			if trace != nil {
+				if err := trace.NotifyLoadError(ref); err != nil {
+					return fmt.Errorf("failed to load augmented dict node: %w", err)
+				}
+				dst.trace = trace
+			}
+			bit, first := dst.bitStart, dst.refStart
+			if err := aug.SkipExtra(dst); err != nil {
+				return err
+			}
+			dst.bitEnd, dst.refEnd = dst.bitStart, dst.refStart
+			dst.bitStart, dst.refStart = bit, first
+			dst.cell, dst.trace, dst.forceCopyOnToCell = ref, trace, false
+			return nil
+		}
+	}
+	var err error
+	*dst, err = extractAugmentedNodeExtraViewWithTraceScratch(ref, trace, remaining, aug.SkipExtra, &c.scratch)
+	return err
+}
+
+// child is refAndTraceAt with the producing mutation's warm cells consulted first.
 // A fork reads both children to recombine their augmentation, and the untouched
 // one is exactly the sibling that mutation already resolved; asking storage for
 // it again is the closure's single largest cost.
@@ -648,8 +770,8 @@ func (c *augmentedNodeChecker) fork(node fixedDictNode, remaining uint, aug Augm
 // trace is returned beside the immutable cell, and the next parse notifies it
 // with the same cell. The recorded read set, and the proof selected from it,
 // are therefore unchanged — only the storage read and traced wrapper disappear.
-func (c *augmentedNodeChecker) child(node fixedDictNode, i int) (*Cell, *Trace, error) {
-	ref, trace, err := node.refAndTrace(i)
+func (c *augmentedNodeChecker) child(node Slice, i int) (*Cell, *Trace, error) {
+	ref, trace, err := node.refAndTraceAt(i)
 	if err != nil || c.warm == nil || ref == nil || !ref.IsLazy() {
 		return ref, trace, err
 	}
@@ -702,8 +824,19 @@ func (w *augDictDiffWalk) emit(oldValueExtra Slice, hasOld bool, newValueExtra S
 }
 
 func equalSliceContents(a, b *Slice) bool {
-	if a.BitsLeft() != b.BitsLeft() || a.RefsNum() != b.RefsNum() || !a.BitsEqual(b) {
+	if a.BitsLeft() != b.BitsLeft() || a.RefsNum() != b.RefsNum() || (a.BitsLeft() != 0 && !a.BitsEqual(b)) {
 		return false
+	}
+	if a.RefsNum() == 0 {
+		return true
+	}
+	if a.cell.meta == nil && b.cell.meta == nil {
+		for i := 0; i < a.RefsNum(); i++ {
+			if !sameDictSubtree(a.cell.refs[int(a.refStart)+i], b.cell.refs[int(b.refStart)+i]) {
+				return false
+			}
+		}
+		return true
 	}
 	for i := 0; i < a.RefsNum(); i++ {
 		if a.boundaryRefCellAt(i).HashKey() != b.boundaryRefCellAt(i).HashKey() {

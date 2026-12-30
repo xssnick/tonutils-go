@@ -138,7 +138,7 @@ func TestWarmChildKeepsTheTraceOfTheLazyLoad(t *testing.T) {
 	}
 
 	var cold augmentedNodeChecker
-	lazy, lazyTrace, err := cold.child(node, 0)
+	lazy, lazyTrace, err := cold.child(node.loader, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -154,7 +154,7 @@ func TestWarmChildKeepsTheTraceOfTheLazyLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	warm := augmentedNodeChecker{warm: map[Hash]*Cell{lazy.rawCell().HashKey(): resolved.rawCell()}}
-	got, gotTrace, err := warm.child(node, 0)
+	got, gotTrace, err := warm.child(node.loader, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +180,7 @@ func TestWarmChildInheritsResidentTraceWithoutParentTrace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	lazy, lazyTrace, err := (&augmentedNodeChecker{}).child(node, 0)
+	lazy, lazyTrace, err := (&augmentedNodeChecker{}).child(node.loader, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestWarmChildInheritsResidentTraceWithoutParentTrace(t *testing.T) {
 	residentTrace := NewTrace(TraceHooks{OnLoad: func(*Cell) {}})
 	resident = resident.WithTrace(residentTrace)
 	warm := augmentedNodeChecker{warm: map[Hash]*Cell{lazy.rawCell().HashKey(): resident}}
-	got, gotTrace, err := warm.child(node, 0)
+	got, gotTrace, err := warm.child(node.loader, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

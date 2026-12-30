@@ -1,8 +1,10 @@
 package cell
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"math/bits"
 )
 
 // DictDiffOption enables an additional check on changed dictionary nodes.
@@ -78,20 +80,16 @@ func (d *Dictionary) ScanDiff(other *Dictionary, fn DictDiffFunc, options ...Dic
 	if fn == nil {
 		return fmt.Errorf("dictionary diff callback is required")
 	}
-	return d.ScanDiffBorrowed(other, func(view DictDiffView) error {
-		key, err := view.Key.ToCell()
-		if err != nil {
-			return err
-		}
-
-		var oldValue, newValue *Slice
+	return d.ScanDiffRaw(other, func(view DictDiffRawView) error {
+		values := [2]Slice{view.OldValue, view.NewValue}
+		var left, right *Slice
 		if view.HasOld {
-			oldValue = &view.OldValue
+			left = &values[0]
 		}
 		if view.HasNew {
-			newValue = &view.NewValue
+			right = &values[1]
 		}
-		return fn(key, oldValue, newValue)
+		return fn(ownedDictKey(view.Key, view.KeyBits), left, right)
 	}, options...)
 }
 
@@ -170,11 +168,103 @@ type dictDiffWalk struct {
 	checkCanonical bool
 }
 
+// Child pointers are frequently shared between persistent versions.
+// A plain level-zero cell's top hash is stored directly in the cell.
+// Virtualized and higher-level nodes use the usual level selection.
+func sameDictSubtree(a, b *Cell) bool {
+	if a == b {
+		return true
+	}
+	if a.meta == nil && b.meta == nil && (a.flags|b.flags)&cellFlagLevelMaskMask == 0 {
+		return equalHashWords(&a.hash0, &b.hash0)
+	}
+	return equalHashWords(topHashRef(a), topHashRef(b))
+}
+
+// On success, end == 0 denotes an unchanged subtree. Otherwise end
+// is the bit offset of the payload in both nodes (always at least 2).
+// The full parser owns trace events, lazy loads, errors and realignment.
+func alignedDiffEdge(a, b *Cell, remaining uint, lenient, canonical bool) (n, end uint, ok bool) {
+	if a == b {
+		return 0, 0, true
+	}
+	if a.meta != nil || b.meta != nil || (a.flags|b.flags)&(cellFlagLevelMaskMask|cellFlagSpecial|cellFlagLazy) != 0 {
+		return 0, 0, sameDictSubtree(a, b)
+	}
+	if equalHashWords(&a.hash0, &b.hash0) {
+		return 0, 0, true
+	}
+	if a.bitsSz < 2 || b.bitsSz < 2 {
+		return 0, 0, false
+	}
+	x, y := a.data[0], b.data[0]
+	if x < 0x40 {
+		if y >= 0x40 {
+			return 0, 0, false
+		}
+		end = 2
+	} else if x < 0x78 && remaining <= maxDictKeyBits {
+		n = uint(bits.LeadingZeros8(^(x << 1)))
+		end = 2 + 2*n
+		if n > remaining || end > uint(a.bitsSz) || end > uint(b.bitsSz) || (x^y)>>(8-end) != 0 {
+			return 0, 0, false
+		}
+		// Even a run of equal bits must be at least as cheap as hml_same.
+		if canonical && 2*n > 1+dictLabelSizeBits(remaining) {
+			return 0, 0, false
+		}
+	} else {
+		// With six or more length bits even a long header includes
+		// the entire first byte. Smaller headers can share it with payload.
+		if x != y && remaining >= 32 {
+			return 0, 0, false
+		}
+		if x>>6 == 2 && len(a.data) >= 2 && remaining <= maxDictKeyBits {
+			n, end = longDictEdge(a.data, remaining)
+			if n > remaining || end > uint(a.bitsSz) {
+				return 0, 0, false
+			}
+		} else {
+			n, end, ok = dictLabelBounds(a.data, uint(a.bitsSz), remaining)
+			if !ok {
+				return 0, 0, false
+			}
+		}
+		if end > uint(b.bitsSz) {
+			return 0, 0, false
+		}
+		p := end / 8
+		if end&7 != 0 && (a.data[p]^b.data[p])>>(8-end%8) != 0 || !bytes.Equal(a.data[:p], b.data[:p]) {
+			return 0, 0, false
+		}
+		if canonical {
+			node := fixedDictNode{cell: b, labelLen: n, label: dictEdgeLabel(b, n, end)}
+			canonical, err := node.hasCanonicalLabel(remaining)
+			if !canonical || err != nil {
+				return 0, 0, false
+			}
+		}
+	}
+	if n < remaining {
+		if lenient {
+			return n, end, a.refsCount() >= 2 && b.refsCount() >= 2
+		}
+		return n, end, uint(a.bitsSz) == end && uint(b.bitsSz) == end && a.refsCount() == 2 && b.refsCount() == 2
+	}
+	return n, end, true
+}
+
+func diffPayload(c *Cell, end uint) Slice {
+	return Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+}
+
 // node compares one aligned pair of subtrees. skipOld and skipNew are the label
 // bits already consumed on that side by an ancestor whose label was longer, so
 // the two sides stay aligned on the same key prefix without materializing
 // intermediate nodes — the same device C++ dict_scan_diff uses.
 func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Trace, remaining, skipOld, skipNew uint) error {
+	// A subtree reached after different label skips cannot be skipped by
+	// identity. Keep aligned paths outside the larger realignment frame.
 	if old == nil {
 		if new == nil {
 			return nil
@@ -190,18 +280,152 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 		}
 		return w.oneSide(old, oldTrace, remaining, true)
 	}
-	// Skip equality matters: two logically identical subtrees reached with
-	// different label skips are different cells, so comparing them by hash
-	// would skip a real difference.
-	if skipOld == skipNew && (old == new || old.HashKey() == new.HashKey()) {
-		return nil
+	if skipOld == skipNew {
+		if skipOld == 0 && oldTrace == nil && newTrace == nil && old.meta == nil && new.meta == nil {
+			path := diffPath{key: &w.key, keySz: w.keySz, checkCanonical: w.checkCanonical, plain: w}
+			return path.aligned(old, new, remaining)
+		}
+		if sameDictSubtree(old, new) {
+			return nil
+		}
 	}
+	return w.nodeGeneral(old, oldTrace, new, newTrace, remaining, skipOld, skipNew)
+}
 
-	oldNode, err := parseDictDiffNode(old, oldTrace, remaining+skipOld, false)
+// A resident path borrows the key of the originating walk. Exactly
+// one walker is set. Traces and realignment return to that walker.
+type diffPath struct {
+	key            *dictDiffKey
+	keySz          uint
+	checkCanonical bool
+	plain          *dictDiffWalk
+	aug            *augDictDiffWalk
+}
+
+// Only the first branch of a fork with two changes needs a new frame.
+func (w *diffPath) aligned(old, new *Cell, remaining uint) error {
+	for {
+		n, end, ok := alignedDiffEdge(old, new, remaining, w.aug != nil, w.checkCanonical)
+		if !ok {
+			break
+		}
+		if end == 0 {
+			return nil
+		}
+		depth := w.keySz - remaining
+		if n != 0 {
+			w.key.storeEdge(old, depth, n, end, remaining)
+		}
+		if n == remaining {
+			av, bv := diffPayload(old, end), diffPayload(new, end)
+
+			equal := equalSliceContents(&av, &bv)
+			if w.aug != nil && w.aug.checkNew {
+				if err := w.aug.checker.leafValue(bv, w.aug.newAug); err != nil {
+					return fmt.Errorf("invalid new dictionary leaf augmentation: %w", err)
+				}
+			}
+			if equal {
+				return nil
+			}
+			if w.aug != nil {
+				return w.aug.emit(av, true, bv, true)
+			}
+			return w.plain.emit(&av, &bv)
+		}
+
+		if w.aug != nil && w.aug.checkNew {
+			if new.refs[0].IsLazy() || new.refs[1].IsLazy() {
+				break
+			}
+			l, r := new.refs[0], new.refs[1]
+			if err := w.aug.checker.checkFork(diffPayload(new, end), l, l.Trace(), r, r.Trace(), remaining-n, w.aug.newAug, nil); err != nil {
+				return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
+			}
+		}
+
+		remaining -= n + 1
+		i := 1
+		if old.refs[0] != new.refs[0] {
+			if old.refs[1] == new.refs[1] {
+				i = 0
+			} else {
+				w.key.setBit(depth+n, 0)
+				if err := w.aligned(old.refs[0], new.refs[0], remaining); err != nil {
+					return err
+				}
+			}
+		} else if old.refs[1] == new.refs[1] {
+			return nil
+		}
+		w.key.setBit(depth+n, byte(i))
+		old, new = old.refs[i], new.refs[i]
+	}
+	if w.aug != nil {
+		return w.aug.nodeGeneral(old, old.Trace(), new, new.Trace(), remaining, 0, 0)
+	}
+	return w.plain.nodeGeneral(old, old.Trace(), new, new.Trace(), remaining, 0, 0)
+}
+
+func (w *diffPath) oneSide(branch *Cell, trace *Trace, remaining uint, oldOnly bool) error {
+	for trace == nil && branch.meta == nil && (oldOnly || !w.checkCanonical) {
+		n, end, ok := plainDictEdge(branch, remaining, w.aug != nil)
+		if !ok {
+			break
+		}
+		depth := w.keySz - remaining
+		if n != 0 {
+			w.key.storeEdge(branch, depth, n, end, remaining)
+		}
+		if n == remaining {
+			value := diffPayload(branch, end)
+			if !oldOnly && w.aug != nil && w.aug.checkNew {
+				if err := w.aug.checker.leafValue(value, w.aug.newAug); err != nil {
+					return fmt.Errorf("invalid new dictionary leaf augmentation: %w", err)
+				}
+			}
+			if w.plain != nil {
+				if oldOnly {
+					return w.plain.emit(&value, nil)
+				}
+				return w.plain.emit(nil, &value)
+			}
+			if oldOnly {
+				return w.aug.emit(value, true, Slice{}, false)
+			}
+			return w.aug.emit(Slice{}, false, value, true)
+		}
+		if !oldOnly && w.aug != nil && w.aug.checkNew {
+			if branch.refs[0].IsLazy() || branch.refs[1].IsLazy() {
+				break
+			}
+			l, r := branch.refs[0], branch.refs[1]
+			if err := w.aug.checker.checkFork(diffPayload(branch, end), l, l.Trace(), r, r.Trace(), remaining-n, w.aug.newAug, nil); err != nil {
+				return fmt.Errorf("invalid new dictionary fork augmentation: %w", err)
+			}
+		}
+		remaining -= n + 1
+		w.key.setBit(depth+n, 0)
+		if err := w.oneSide(branch.refs[0], branch.refs[0].Trace(), remaining, oldOnly); err != nil {
+			return err
+		}
+		w.key.setBit(depth+n, 1)
+		branch = branch.refs[1]
+		trace = branch.Trace()
+	}
+	if w.aug != nil {
+		return w.aug.oneSideGeneral(branch, trace, remaining, oldOnly)
+	}
+	return w.plain.oneSideGeneral(branch, trace, remaining, oldOnly)
+}
+
+func (w *dictDiffWalk) nodeGeneral(old *Cell, oldTrace *Trace, new *Cell, newTrace *Trace, remaining, skipOld, skipNew uint) error {
+	var oldNode, newNode fixedDictNode
+	err := parseDictDiffNode(&oldNode, old, oldTrace, remaining+skipOld, false, false)
 	if err != nil {
 		return fmt.Errorf("invalid old dictionary node: %w", err)
 	}
-	newNode, err := parseDictDiffNode(new, newTrace, remaining+skipNew, w.checkCanonical)
+	err = parseDictDiffNode(&newNode, new, newTrace, remaining+skipNew, w.checkCanonical, false)
 	if err != nil {
 		return fmt.Errorf("invalid new dictionary node: %w", err)
 	}
@@ -214,35 +438,28 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 	// so those logical loads do not resolve the same lazy boundary again.
 	old, new = oldNode.cell, newNode.cell
 
-	oldLabel := oldNode.labelSlice()
-	newLabel := newNode.labelSlice()
-	oldEffective := oldLabel
-	newEffective := newLabel
-	if err = oldEffective.SkipBits(skipOld); err != nil {
-		return err
-	}
-	if err = newEffective.SkipBits(skipNew); err != nil {
-		return err
-	}
-
+	oldLabel, newLabel := oldNode.label, newNode.label
+	oldEffective, newEffective := oldLabel, newLabel
+	oldEffective.bitStart += uint16(skipOld)
+	newEffective.bitStart += uint16(skipNew)
 	depth := w.keySz - remaining
-	if !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
+	if skipOld != 0 && !w.key.matchesSkippedLabel(&oldLabel, depth, skipOld) || skipNew != 0 && !w.key.matchesSkippedLabel(&newLabel, depth, skipNew) {
 		return fmt.Errorf("invalid dictionary diff prefix")
 	}
-	w.key.storeLabel(&oldLabel, depth-skipOld)
 
-	oldLen := oldNode.labelLen - skipOld
-	newLen := newNode.labelLen - skipNew
-	common, err := commonSlicePrefix(&oldEffective, &newEffective, min(oldLen, newLen))
-	if err != nil {
-		return err
+	oldLen, newLen := oldNode.labelLen-skipOld, newNode.labelLen-skipNew
+	common := min(oldLen, newLen)
+	if common != 0 {
+		common, err = commonSlicePrefix(&oldEffective, &newEffective, common)
+		if err != nil {
+			return err
+		}
 	}
-
 	if common < oldLen && common < newLen {
 		// Disjoint key ranges: the two sides part company inside their own
 		// labels, so neither shares a single key with the other. Emit them in
 		// key order.
-		w.key.storeLabel(&newLabel, depth-skipNew)
+
 		if oldEffective.bitAt(common) == 0 {
 			if err = w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0); err != nil {
 				return err
@@ -255,12 +472,22 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 		return w.node(old, oldTrace, nil, nil, remaining+skipOld, 0, 0)
 	}
 
+	// Each one-sided walk writes its own label. When the two
+	// paths overlap, write only the common part consumed at this level.
+	if common != 0 && common != remaining {
+		if common == oldLen {
+			w.key.storeLabel(&oldEffective, depth)
+		} else {
+			w.key.storeLabel(&newEffective, depth)
+		}
+	}
 	if common == oldLen && common == newLen {
 		if common == remaining {
 			oldValue, newValue := oldNode.value(), newNode.value()
 			if equalSliceContents(oldValue, newValue) {
 				return nil
 			}
+			w.key.storeLabel(&oldEffective, depth)
 			return w.emit(oldValue, newValue)
 		}
 
@@ -286,7 +513,7 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 		// The old side forks where the new side is still inside its label, so
 		// the whole new subtree lives under one old child; the sibling is an
 		// old-only subtree.
-		w.key.storeLabel(&newLabel, depth-skipNew)
+
 		oldLeft, oldLeftTrace, err := oldNode.refAndTrace(0)
 		if err != nil {
 			return fmt.Errorf("failed to load old dictionary left child: %w", err)
@@ -343,7 +570,13 @@ func (w *dictDiffWalk) node(old *Cell, oldTrace *Trace, new *Cell, newTrace *Tra
 
 // oneSide reports every leaf of a subtree that exists on only one side.
 func (w *dictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, oldOnly bool) error {
-	node, err := parseDictDiffNode(branch, trace, remaining, !oldOnly && w.checkCanonical)
+	path := diffPath{key: &w.key, keySz: w.keySz, checkCanonical: w.checkCanonical, plain: w}
+	return path.oneSide(branch, trace, remaining, oldOnly)
+}
+
+func (w *dictDiffWalk) oneSideGeneral(branch *Cell, trace *Trace, remaining uint, oldOnly bool) error {
+	var node fixedDictNode
+	err := parseDictDiffNode(&node, branch, trace, remaining, !oldOnly && w.checkCanonical, false)
 	if err != nil {
 		return err
 	}
@@ -372,27 +605,38 @@ func (w *dictDiffWalk) oneSide(branch *Cell, trace *Trace, remaining uint, oldOn
 	return nil
 }
 
-func parseDictDiffNode(branch *Cell, trace *Trace, remaining uint, checkCanonical bool) (fixedDictNode, error) {
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, trace)
+// Fill the caller's node in place. Ordinary edges have no load events.
+// The full parser owns error ordering, traces and lazy resolution.
+func parseDictDiffNode(node *fixedDictNode, branch *Cell, trace *Trace, remaining uint, checkCanonical, augmented bool) error {
+	err := node.load(branch, remaining, trace)
 	if err != nil {
-		return fixedDictNode{}, err
+		return err
 	}
-	if err = node.rejectSpecial("dictionary"); err != nil {
-		return fixedDictNode{}, err
+	if node.cell.IsSpecial() {
+		kind := "dictionary"
+		if augmented {
+			kind = "augmented dictionary"
+		}
+		return node.rejectSpecial(kind)
 	}
-	if err = node.validateForkShape(remaining, false); err != nil {
-		return fixedDictNode{}, err
+	if err = node.validateForkShape(remaining, augmented); err != nil {
+		return err
 	}
 	if checkCanonical {
-		canonical, err := node.hasCanonicalLabel(remaining)
-		if err != nil {
-			return fixedDictNode{}, err
-		}
-		if !canonical {
-			return fixedDictNode{}, ErrNonCanonicalDictLabel
-		}
+		return checkCanonicalDictNode(node, remaining)
 	}
-	return node, nil
+	return nil
+}
+
+func checkCanonicalDictNode(node *fixedDictNode, remaining uint) error {
+	canonical, err := node.hasCanonicalLabel(remaining)
+	if err != nil {
+		return err
+	}
+	if !canonical {
+		return ErrNonCanonicalDictLabel
+	}
+	return nil
 }
 
 func (w *dictDiffWalk) emit(oldValue, newValue *Slice) error {
@@ -443,13 +687,31 @@ func (w *dictDiffWalk) emit(oldValue, newValue *Slice) error {
 type dictDiffKey [maxCellDataBytes]byte
 
 func (key *dictDiffKey) matchesSkippedLabel(label *Slice, depth, skip uint) bool {
-	start := depth - skip
-	for bit := uint(0); bit < skip; bit++ {
-		if keyBitAt(key[:], start+bit) != label.bitAt(bit) {
-			return false
-		}
+	if skip == 0 {
+		return true
 	}
-	return true
+	start := depth - skip
+	if skip <= 64 {
+		if skip+uint(label.bitStart&7) <= 8 && skip+start%8 <= 8 {
+			x, y := key[start/8]<<(start%8), label.cell.data[label.bitStart/8]<<(label.bitStart&7)
+			return (x^y)>>(8-skip) == 0
+		}
+		return (dictDataWord(key[:], start)^dictDataWord(label.cell.data, uint(label.bitStart)))>>(64-skip) == 0
+	}
+	return commonWideBits(key[:], label.cell.data, start, uint(label.bitStart), skip) == skip
+}
+
+func (key *dictDiffKey) storeEdge(c *Cell, depth, n, end, remaining uint) {
+	if n == remaining && n >= 72 && c.data[0] < 0xc0 {
+		if depth&7 != 0 {
+			key[depth/8] &= 0xff << (8 - depth%8)
+		}
+		width := depth + n
+		writeDictKeyTail(key[:(width+7)/8], width, depth, c.data, end-n)
+		return
+	}
+	label := dictEdgeLabel(c, n, end)
+	key.storeLabel(&label, depth)
 }
 
 func (key *dictDiffKey) storeLabel(label *Slice, start uint) {
@@ -461,6 +723,13 @@ func (key *dictDiffKey) storeLabel(label *Slice, start uint) {
 	// appendBitRange appends to a zeroed suffix. Here the key may still
 	// contain the previous sibling, so overwrite just the requested window.
 	end := start + n
+	if n <= 7 && start%8+n <= 8 && uint(label.bitStart&7)+n <= 8 {
+		shift := 8 - n - start%8
+		mask := byte((1<<n)-1) << shift
+		v := label.cell.data[uint(label.bitStart)/8] >> (8 - n - uint(label.bitStart&7))
+		key[start/8] = key[start/8]&^mask | (v<<shift)&mask
+		return
+	}
 	var tail byte
 	if end%8 != 0 {
 		tail = key[end/8] & (0xff >> (end % 8))
@@ -468,17 +737,17 @@ func (key *dictDiffKey) storeLabel(label *Slice, start uint) {
 	if start%8 != 0 {
 		key[start/8] &= 0xff << (8 - start%8)
 	}
-	appendBitRange(key[:], start, label.cell.data, uint(label.bitStart), n)
+	if n >= 72 {
+		writeDictKeyTail(key[:(end+7)/8], end, start, label.cell.data, uint(label.bitStart))
+	} else {
+		appendBitRange(key[:], start, label.cell.data, uint(label.bitStart), n)
+	}
 	if end%8 != 0 {
 		key[end/8] |= tail
 	}
 }
 
 func (key *dictDiffKey) setBit(bit uint, value byte) {
-	mask := byte(1 << (7 - bit%8))
-	if value != 0 {
-		key[bit/8] |= mask
-	} else {
-		key[bit/8] &^= mask
-	}
+	s := 7 - bit%8
+	key[bit/8] = key[bit/8]&^(1<<s) | (value << s)
 }
