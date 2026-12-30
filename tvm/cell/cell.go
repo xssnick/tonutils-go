@@ -3,6 +3,7 @@ package cell
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"strconv"
 	"strings"
@@ -24,6 +25,9 @@ type Hash [hashSize]byte
 const maxDepth = 1024
 const maxCellDataBytes = 128
 
+// Cell is immutable once built or decoded. Unmarshalling JSON into an existing
+// Cell overwrites it, so use a fresh destination while a parent cell, ReadSet
+// or CellStorageStat still references it.
 type Cell struct {
 	data  []byte
 	hash0 Hash
@@ -106,7 +110,21 @@ func SetPrunedParseDetector(fn func(*Cell)) {
 	prunedParseDetector = fn
 }
 
+// Ordinary, already loaded cells need no notification or lazy resolution
+// when the caller supplied no trace. Keep the cell itself, including its
+// view level, so the child references are resolved at the right level.
+func (c *Cell) tryParseOrdinary(dst *Slice, trace *Trace) bool {
+	if trace != nil || c.flags&(cellFlagLazy|cellFlagSpecial) != 0 {
+		return false
+	}
+	*dst = Slice{cell: c, bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+	return true
+}
+
 func (c *Cell) beginParseIntoWithTrace(dst *Slice, trace *Trace) error {
+	if c.tryParseOrdinary(dst, trace) {
+		return nil
+	}
 	// Keep the active trace on the Slice so reference descent does not clone
 	// otherwise immutable cells just to attach trace metadata.
 	loaded, err := c.loadWithTrace(nil)
@@ -268,13 +286,17 @@ func (c *Cell) PeekRef(i int) (*Cell, error) {
 		return nil, ErrNegative
 	}
 
-	refView := newCellRefView(c)
-	ref, err := refView.boundaryRef(i)
-	trace := c.Trace()
-	if err != nil || ref == nil || trace == nil {
-		return ref, err
+	ref := c.refs[i]
+	if c.meta == nil || ref == nil {
+		return ref, nil
 	}
-	return ref.WithTrace(trace.Child(i)), nil
+	if c.meta.viewLevel != 0 {
+		ref = ref.Virtualize(childEffectiveLevelFor(c, c.meta.viewLevel-1))
+	}
+	if t := c.meta.trace; t != nil {
+		ref = ref.WithTrace(t.Child(i))
+	}
+	return ref, nil
 }
 
 // MustRefHashAt returns the hash of the i-th reference exactly as PeekRef would
@@ -288,15 +310,23 @@ func (c *Cell) MustRefHashAt(i int) Hash {
 	if i < 0 || i >= c.refsCount() {
 		panic(ErrNoMoreRefs)
 	}
-	refView := newCellRefView(c)
-	ref, err := refView.boundaryRef(i)
-	if err != nil {
-		panic(err)
-	}
+	ref := c.refs[i]
 	if ref == nil {
 		panic(ErrNoMoreRefs)
 	}
-	return ref.HashKey()
+	if ref.meta == nil && ref.flags&cellFlagLevelMaskMask == 0 {
+		return ref.hash0
+	}
+	// A virtual parent caps the visible child level. Select that level
+	// directly instead of constructing a temporary child view.
+	if c.IsVirtualized() {
+		level := c.meta.viewLevel - 1
+		if c.IsSpecial() {
+			level = childEffectiveLevelFor(c, level)
+		}
+		return ref.HashKeyAt(int(level))
+	}
+	return *topHashRef(ref)
 }
 
 const defaultDumpLimit = uint64(16 << 30)
@@ -472,50 +502,165 @@ func writeDumpHex(w *dumpWriter, data []byte, bits uint) bool {
 
 const _DataCellMaxLevel = 3
 
-// Hash - calculates a hash of cell recursively
-// Once calculated, it is cached and can be reused cheap.
-func (c *Cell) Hash(level ...int) []byte {
-	hash := make([]byte, hashSize)
-	if len(level) > 0 {
-		requested := level[0]
-		if requested < 0 {
-			requested = _DataCellMaxLevel
-		}
-		copy(hash, c.getHash(requested))
-		return hash
-	}
-	copy(hash, c.getHash(_DataCellMaxLevel))
-	return hash
+func equalHashWords(a, b *Hash) bool {
+	return binary.LittleEndian.Uint64(a[:]) == binary.LittleEndian.Uint64(b[:]) &&
+		binary.LittleEndian.Uint64(a[8:]) == binary.LittleEndian.Uint64(b[8:]) &&
+		binary.LittleEndian.Uint64(a[16:]) == binary.LittleEndian.Uint64(b[16:]) &&
+		binary.LittleEndian.Uint64(a[24:]) == binary.LittleEndian.Uint64(b[24:])
 }
 
+// topHashRef borrows the visible top hash of an immutable cell. The
+// reference stays internal to the package and must never be written to.
+func topHashRef(c *Cell) *Hash {
+	if c.meta == nil && (c.flags&cellFlagLevelMaskMask == 0 || c.typ == cellTypeCachePruned) {
+		return &c.hash0
+	}
+	return topHashSlow(c)
+}
+
+// A pruned branch keeps its own top hash and the lower significant
+// hashes in the payload. A view can expose only a prefix of that mask.
+func (c *Cell) prunedHash(mask LevelMask) *Hash {
+	if mask == c.getLevelMask() {
+		return &c.hash0
+	}
+	return (*Hash)(c.data[2+mask.getHashIndex()*hashSize:])
+}
+
+func topHashSlow(c *Cell) *Hash {
+	if c.flags&(cellFlagLevelMaskMask|cellFlagSpecial) == 1<<cellFlagLevelMaskShift {
+		if m := c.meta; m != nil && m.viewLevel == 0 && m.extraHashes != nil {
+			return &m.extraHashes[0]
+		}
+	}
+	// A virtual view already carries the visible prefix of the
+	// mask. Look up that prefix in the original immutable storage.
+	raw := c.rawCell()
+	if !raw.IsSpecial() {
+		if h := raw.ordinaryHash(c.getLevelMask()); h != nil {
+			return h
+		}
+	} else if raw.typ == cellTypeCachePruned {
+		return raw.prunedHash(c.getLevelMask())
+	}
+	return visibleHashRef(c)
+}
+
+func visibleHashRef(c *Cell) *Hash {
+	raw := c.getHash(_DataCellMaxLevel)
+	if len(raw) == hashSize {
+		return (*Hash)(raw)
+	}
+	// Match HashKey's zero padding for a cell without a computed level.
+	h := new(Hash)
+	copy(h[:], raw)
+	return h
+}
+
+// Hash returns an independent copy of the stored hash at the requested
+// level. With no level, or a negative one, it returns the visible top.
+func (c *Cell) Hash(level ...int) []byte {
+	key := c.HashKey(level...)
+	return key[:]
+}
+
+// The index of a stored level is the number of significant levels below it.
+func (c *Cell) ordinaryHash(mask LevelMask) *Hash {
+	if mask.Mask == 0 {
+		return &c.hash0
+	}
+	if c.meta == nil || c.meta.extraHashes == nil {
+		return nil
+	}
+	return &c.meta.extraHashes[mask.getHashIndex()-1]
+}
+
+// HashKey returns the same hash as Hash by value.
 func (c *Cell) HashKey(level ...int) Hash {
 	if len(level) > 0 {
 		return c.HashKeyAt(level[0])
 	}
-	return c.HashKeyAt(_DataCellMaxLevel)
+	if c.meta == nil && (c.flags&cellFlagLevelMaskMask == 0 || c.typ == cellTypeCachePruned) {
+		return c.hash0
+	}
+	raw := c.rawCell()
+	if !raw.IsSpecial() {
+		if h := raw.ordinaryHash(c.getLevelMask()); h != nil {
+			return *h
+		}
+		return Hash{}
+	}
+	if raw.typ == cellTypeCachePruned {
+		return *raw.prunedHash(c.getLevelMask())
+	}
+	return *visibleHashRef(c)
 }
 
-// HashKeyAt is HashKey for one explicit level. The variadic form heap-allocates
-// its argument slice at every call site that passes a level, which the merkle
-// walks do once or twice per visited node; this form takes the level directly.
+// HashKeyAt returns the stored hash for one explicit level.
 func (c *Cell) HashKeyAt(level int) Hash {
-	var key Hash
+	raw := c.rawCell()
+	if (c.flags&cellFlagLevelMaskMask == 0 || level == 0) && !raw.IsSpecial() {
+		return raw.hash0
+	}
+	mask := c.getLevelMask()
+	if uint(level) < _DataCellMaxLevel {
+		mask.Mask &= 1<<uint(level) - 1
+	}
+	if !raw.IsSpecial() {
+		if h := raw.ordinaryHash(mask); h != nil {
+			return *h
+		}
+		return Hash{}
+	}
+	if raw.typ == cellTypeCachePruned {
+		return *raw.prunedHash(mask)
+	}
 	if level < 0 {
 		level = _DataCellMaxLevel
 	}
-	copy(key[:], c.getHash(level))
-	return key
+	if src := c.getHash(level); len(src) == hashSize {
+		return Hash(src)
+	}
+	return Hash{}
 }
 
 func (c *Cell) Depth(level ...int) uint16 {
-	if len(level) > 0 {
-		requested := level[0]
-		if requested < 0 {
-			requested = _DataCellMaxLevel
-		}
-		return c.getDepth(requested)
+	if c.flags&(cellFlagLevelMaskMask|cellFlagSpecial) == 0 {
+		return c.rawCell().depth0
 	}
-	return c.getDepth(_DataCellMaxLevel)
+	if len(level) == 0 && !c.IsVirtualized() {
+		mask := c.getLevelMask()
+		if mask.Mask == 0 || c.typ == cellTypeCachePruned {
+			return c.depth0
+		}
+		if c.meta != nil && (!c.IsSpecial() || c.typ != cellTypeCacheNone) {
+			return c.meta.extraDepths[mask.getHashIndex()-1]
+		}
+	}
+	raw := c.rawCell()
+	mask := c.getLevelMask()
+	if len(level) > 0 && uint(level[0]) < _DataCellMaxLevel {
+		mask.Mask &= 1<<uint(level[0]) - 1
+	}
+	if raw.typ == cellTypeCachePruned || raw.typ == cellTypeCacheNone && raw.IsSpecial() && raw.GetType() == PrunedCellType {
+		return raw.prunedDepth(mask)
+	}
+	if mask.Mask == 0 {
+		return raw.depth0
+	}
+	if raw.meta == nil {
+		return 0
+	}
+	return raw.meta.extraDepths[mask.getHashIndex()-1]
+}
+
+func (c *Cell) prunedDepth(mask LevelMask) uint16 {
+	physical := c.getLevelMask().getHashIndex()
+	if mask == c.getLevelMask() {
+		return c.depth0
+	}
+	off := 2 + hashSize*physical + depthSize*mask.getHashIndex()
+	return binary.BigEndian.Uint16(c.data[off : off+2])
 }
 
 func (c *Cell) Sign(key ed25519.PrivateKey) []byte {

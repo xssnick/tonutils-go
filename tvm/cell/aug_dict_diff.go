@@ -593,7 +593,7 @@ func (c *augmentedNodeChecker) leaf(node fixedDictNode, aug Augmentation) error 
 	if err := aug.LeafExtra(&c.value, &c.computed); err != nil {
 		return err
 	}
-	if !c.computed.equalsSlice(&stored, &c.buf) {
+	if !c.computed.equalsSlice(&stored) {
 		return fmt.Errorf("augmented dictionary leaf extra mismatch")
 	}
 	return nil
@@ -631,7 +631,7 @@ func (c *augmentedNodeChecker) fork(node fixedDictNode, remaining uint, aug Augm
 	if err = aug.CombineExtra(&c.left, &c.right, &c.computed); err != nil {
 		return err
 	}
-	if !c.computed.equalsSlice(&stored, &c.buf) {
+	if !c.computed.equalsSlice(&stored) {
 		return fmt.Errorf("augmented dictionary fork extra mismatch")
 	}
 	return nil

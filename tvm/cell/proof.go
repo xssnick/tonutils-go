@@ -286,19 +286,28 @@ func UnwrapProofVirtualized(proof *Cell, hash []byte) (*Cell, error) {
 	return body.Virtualize(0), nil
 }
 
-func (c *Cell) getHash(level int) []byte {
-	if c.meta != nil && c.meta.viewLevel != 0 {
-		return c.meta.viewOf.getHash(min(level, int(c.meta.viewLevel-1)))
+// A view has a truncated mask, but its hashes and depths belong to
+// the underlying cell. Historically an internal negative level selects
+// the raw top. Public methods normalize that case to the visible top.
+func (c *Cell) levelSource(level int) (*Cell, LevelMask) {
+	mask := c.getLevelMask()
+	if meta := c.meta; meta != nil && meta.viewLevel != 0 {
+		c = meta.viewOf
+		if level < 0 {
+			mask = c.getLevelMask()
+		}
 	}
-	if c.flags&cellFlagLevelMaskMask == 0 {
+	return c, mask
+}
+
+func (c *Cell) getHash(level int) []byte {
+	c, levelMask := c.levelSource(level)
+	if levelMask.Mask == 0 && !c.IsSpecial() {
 		return c.hash0[:]
 	}
-
-	levelMask := c.getLevelMask()
 	hashIndex := levelMask.Apply(level).getHashIndex()
-
-	if c.GetType() == PrunedCellType {
-		prunedHashIndex := levelMask.getHashIndex()
+	if c.typ == cellTypeCachePruned || (c.typ == cellTypeCacheNone && c.IsSpecial() && c.GetType() == PrunedCellType) {
+		prunedHashIndex := c.getLevelMask().getHashIndex()
 		if hashIndex != prunedHashIndex {
 			// return hash from data
 			return c.data[2+(hashIndex*32) : 2+((hashIndex+1)*32)]
@@ -466,24 +475,15 @@ func (c *Cell) calculateHashesOrdinary(buf *cellHashBuf) error {
 }
 
 func (c *Cell) getDepth(level int) uint16 {
-	if c.meta != nil && c.meta.viewLevel != 0 {
-		return c.meta.viewOf.getDepth(min(level, int(c.meta.viewLevel-1)))
-	}
-	if c.flags&cellFlagLevelMaskMask == 0 {
+	c, mask := c.levelSource(level)
+	if mask.Mask == 0 && !c.IsSpecial() {
 		return c.depth0
 	}
-
-	levelMask := c.getLevelMask()
-	hashIndex := levelMask.Apply(level).getHashIndex()
-	if c.GetType() == PrunedCellType {
-		prunedHashIndex := levelMask.getHashIndex()
-		if hashIndex != prunedHashIndex {
-			// return depth from data
-			off := 2 + 32*prunedHashIndex + hashIndex*2
-			return binary.BigEndian.Uint16(c.data[off : off+2])
-		}
-		hashIndex = 0
+	if uint(level) < _DataCellMaxLevel {
+		mask.Mask &= 1<<uint(level) - 1
 	}
-
-	return c.depthAt(hashIndex)
+	if c.typ == cellTypeCachePruned || c.typ == cellTypeCacheNone && c.IsSpecial() && c.GetType() == PrunedCellType {
+		return c.prunedDepth(mask)
+	}
+	return c.depthAt(mask.getHashIndex())
 }

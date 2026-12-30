@@ -15,7 +15,10 @@
 // outgrows the inline array simply reallocates the way it always would.
 package bigint
 
-import "math/big"
+import (
+	"math/big"
+	"math/bits"
+)
 
 // inlineWords is how many machine words the inline array holds. Two covers
 // 128 bits, which spans every Grams amount (VarUInteger 16 is 120 bits) and
@@ -64,5 +67,15 @@ func FromInt64(v int64) *big.Int {
 func FromUint64(v uint64) *big.Int {
 	f := alloc()
 	f.v.SetUint64(v)
+	return &f.v
+}
+
+// NewWide returns a zero value with inline space for a 256-bit absolute value.
+func NewWide() *big.Int {
+	f := new(struct {
+		v   big.Int
+		buf [256 / bits.UintSize]big.Word
+	})
+	f.v.SetBits(f.buf[:0])
 	return &f.v
 }

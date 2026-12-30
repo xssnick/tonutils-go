@@ -469,3 +469,16 @@ func storeDictSame(b *Builder, partSz, bitsLen uint64, bit uint64) error {
 	}
 	return b.StoreUInt(partSz, uint(bitsLen))
 }
+
+// Pad the short fragment (1..7 bytes) with zeros on the right. Two
+// overlapping loads are enough and never touch data beyond the slice.
+func loadShortWord(p []byte) uint64 {
+	switch {
+	case len(p) >= 4:
+		return uint64(binary.BigEndian.Uint32(p))<<32 | uint64(binary.BigEndian.Uint32(p[len(p)-4:]))<<uint(64-len(p)*8)
+	case len(p) >= 2:
+		return uint64(binary.BigEndian.Uint16(p))<<48 | uint64(p[len(p)-1])<<uint(64-len(p)*8)
+	default:
+		return uint64(p[0]) << 56
+	}
+}

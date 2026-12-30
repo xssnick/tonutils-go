@@ -2,6 +2,8 @@ package cell
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/binary"
 	mathbits "math/bits"
 )
 
@@ -99,20 +101,106 @@ func (c *Slice) bitsEqualAt(other *Slice, offset, otherOffset, bits uint) bool {
 		)
 	}
 
-	// Both ranges have already been bounded by the caller.
-	for bits >= 64 {
-		if dictDataWord(c.cell.data, start) != dictDataWord(other.cell.data, otherStart) {
-			return false
-		}
-		start += 64
-		otherStart += 64
-		bits -= 64
-	}
 	if bits == 0 {
 		return true
 	}
-	diff := dictDataWord(c.cell.data, start) ^ dictDataWord(other.cell.data, otherStart)
-	return diff>>(64-bits) == 0
+	if bits <= 64 {
+		diff := dictDataWord(c.cell.data, start) ^ dictDataWord(other.cell.data, otherStart)
+		return diff>>(64-bits) == 0
+	}
+
+	return wideBitsMatch(c.cell.data, other.cell.data, start, otherStart, bits)
+}
+
+// A pair of potentially unaligned 56-bit windows fits into two
+// full words. Rotate the first to the second word's bit position,
+// then discard the leading and trailing bits outside the windows.
+func dictWindowDiff(a, b []byte, rotate int, mask uint64) uint64 {
+	return (mathbits.RotateLeft64(binary.BigEndian.Uint64(a), rotate) ^ binary.BigEndian.Uint64(b)) & mask
+}
+
+// Rotate the left input to the bit alignment of the right one. Skip
+// the padding on both sides of each 56-bit window. Both ranges must
+// contain at least 64 bits. All reads end within their source slices.
+func wideBitsMatch(a, b []byte, start, otherStart, n uint) bool {
+	x, y := a[start/8:], b[otherStart/8:]
+	shift := otherStart & 7
+	rotate := int(start&7) - int(shift)
+	mask := uint64(0xffffffffffffff00) >> shift
+	left := n
+	for left > 224 {
+		_ = x[28]
+		_ = y[28]
+		if dictWindowDiff(x, y, rotate, mask) != 0 {
+			return false
+		}
+		if dictWindowDiff(x[7:], y[7:], rotate, mask) != 0 {
+			return false
+		}
+		if dictWindowDiff(x[14:], y[14:], rotate, mask) != 0 {
+			return false
+		}
+		if dictWindowDiff(x[21:], y[21:], rotate, mask) != 0 {
+			return false
+		}
+		x, y = x[28:], y[28:]
+		left -= 224
+	}
+	for left > 56 {
+		_ = x[7]
+		_ = y[7]
+		if dictWindowDiff(x, y, rotate, mask) != 0 {
+			return false
+		}
+		x, y = x[7:], y[7:]
+		left -= 56
+	}
+	// The last 56-bit window can overlap a prefix that already matched.
+	endA, endB := start+n, otherStart+n
+	la := binary.BigEndian.Uint64(a[(endA-57)/8:]) >> (-endA & 7)
+	lb := binary.BigEndian.Uint64(b[(endB-57)/8:]) >> (-endB & 7)
+	return (la^lb)<<8 == 0
+}
+
+// commonWideBits compares two ranges of at least 64 bits each.
+func commonWideBits(a, b []byte, start, otherStart, n uint) uint {
+	x, y := a[start/8:], b[otherStart/8:]
+	shift := otherStart & 7
+	rotate := int(start&7) - int(shift)
+	mask := uint64(0xffffffffffffff00) >> shift
+	left := n
+	for left > 224 {
+		_ = x[28]
+		_ = y[28]
+		if diff := dictWindowDiff(x, y, rotate, mask); diff != 0 {
+			return n - left + uint(mathbits.LeadingZeros64(diff<<shift))
+		}
+		if diff := dictWindowDiff(x[7:], y[7:], rotate, mask); diff != 0 {
+			return n - left + 56 + uint(mathbits.LeadingZeros64(diff<<shift))
+		}
+		if diff := dictWindowDiff(x[14:], y[14:], rotate, mask); diff != 0 {
+			return n - left + 112 + uint(mathbits.LeadingZeros64(diff<<shift))
+		}
+		if diff := dictWindowDiff(x[21:], y[21:], rotate, mask); diff != 0 {
+			return n - left + 168 + uint(mathbits.LeadingZeros64(diff<<shift))
+		}
+		x, y = x[28:], y[28:]
+		left -= 224
+	}
+	for left > 56 {
+		_ = x[7]
+		_ = y[7]
+		if diff := dictWindowDiff(x, y, rotate, mask); diff != 0 {
+			return n - left + uint(mathbits.LeadingZeros64(diff<<shift))
+		}
+		x, y = x[7:], y[7:]
+		left -= 56
+	}
+	// The last 56-bit window can overlap a prefix that already matched.
+	endA, endB := start+n, otherStart+n
+	la := binary.BigEndian.Uint64(a[(endA-57)/8:]) >> (-endA & 7)
+	lb := binary.BigEndian.Uint64(b[(endB-57)/8:]) >> (-endB & 7)
+	return n - 56 + uint(mathbits.LeadingZeros64((la^lb)<<8|0x80))
 }
 
 func bitsEqualSameOffset(left, right []byte, offset, bits uint) bool {
@@ -158,36 +246,48 @@ func (c *Slice) LexCompare(other *Slice) int {
 
 	left := c.BitsLeft()
 	right := other.BitsLeft()
-	limit := left
-	if right < limit {
-		limit = right
-	}
-
-	// big-endian chunks compare the same way the bit stream does
-	for done := uint(0); done < limit; {
-		chunk := min(uint(64), limit-done)
-		a, errA := preloadSliceUIntAt(c, done, chunk)
-		b, errB := preloadSliceUIntAt(other, done, chunk)
-		if errA != nil || errB != nil {
-			break
-		}
-		if a != b {
-			if a < b {
-				return -1
+	limit := min(left, right)
+	if limit > 56 {
+		if (c.bitStart|other.bitStart)&7 == 0 && limit%8 == 0 {
+			x := c.cell.data[uint(c.bitStart)/8:]
+			y := other.cell.data[uint(other.bitStart)/8:]
+			if result := bytes.Compare(x[:limit/8], y[:limit/8]); result != 0 {
+				return result
 			}
-			return 1
+			return cmp.Compare(left, right)
 		}
-		done += chunk
+		if limit <= 112 {
+			// The last 56 bits overlap the first word. Compare the shared
+			// part twice rather than computing the first differing position.
+			l, r := uint(c.bitStart), uint(other.bitStart)
+			a := binary.BigEndian.Uint64(c.cell.data[l/8:]) << (l & 7)
+			b := binary.BigEndian.Uint64(other.cell.data[r/8:]) << (r & 7)
+			if (a^b)>>8 != 0 {
+				return cmp.Compare(a, b)
+			}
+			le, re := l+limit, r+limit
+			last := binary.BigEndian.Uint64(c.cell.data[(le-57)/8:]) >> ((-le) & 7) << 8
+			otherLast := binary.BigEndian.Uint64(other.cell.data[(re-57)/8:]) >> ((-re) & 7) << 8
+			if last != otherLast {
+				return cmp.Compare(last, otherLast)
+			}
+			return cmp.Compare(left, right)
+		}
+		compared := commonWideBits(c.cell.data, other.cell.data, uint(c.bitStart), uint(other.bitStart), limit)
+		if compared != limit {
+			return int(c.bitAt(compared))*2 - 1
+		}
+		return cmp.Compare(left, right)
 	}
-
-	switch {
-	case left < right:
-		return -1
-	case left > right:
-		return 1
-	default:
-		return 0
+	// The first differing bit in a big-endian word determines the order.
+	if limit != 0 {
+		x := dictDataWord(c.cell.data, uint(c.bitStart)) >> ((-limit) & 63)
+		y := dictDataWord(other.cell.data, uint(other.bitStart)) >> ((-limit) & 63)
+		if x != y {
+			return cmp.Compare(x, y)
+		}
 	}
+	return cmp.Compare(left, right)
 }
 
 func (c *Slice) BitsEqual(other *Slice) bool {
@@ -195,7 +295,13 @@ func (c *Slice) BitsEqual(other *Slice) bool {
 		return false
 	}
 	bits := c.BitsLeft()
-	return bits == other.BitsLeft() && c.bitsEqualAt(other, 0, 0, bits)
+	if bits != other.BitsLeft() {
+		return false
+	}
+	if bits > 64 && (c.bitStart^other.bitStart)&7 != 0 {
+		return wideBitsMatch(c.cell.data, other.cell.data, uint(c.bitStart), uint(other.bitStart), bits)
+	}
+	return c.bitsEqualAt(other, 0, 0, bits)
 }
 
 func (c *Slice) IsPrefixOf(other *Slice) bool {

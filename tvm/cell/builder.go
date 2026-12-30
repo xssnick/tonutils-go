@@ -8,8 +8,6 @@ import (
 	"math/bits"
 )
 
-var bigIntOne = big.NewInt(1)
-
 type Builder struct {
 	trace   *Trace
 	data    [maxCellDataBytes]byte
@@ -46,9 +44,13 @@ func (b *Builder) EqualsCell(c *Cell) bool {
 	if c == nil {
 		return false
 	}
-	loaded, err := c.load()
-	if err != nil || loaded == nil {
-		return false
+	loaded := c
+	if c.IsLazy() {
+		var err error
+		loaded, err = c.load()
+		if err != nil || loaded == nil {
+			return false
+		}
 	}
 	if b.bitsSz != uint(loaded.bitsSz) || int(b.refsNum) != loaded.refsCount() {
 		return false
@@ -59,27 +61,55 @@ func (b *Builder) EqualsCell(c *Cell) bool {
 		return false
 	}
 	if used > 0 {
-		last := used - 1
-		if !bytes.Equal(b.data[:last], loaded.data[:last]) {
-			return false
-		}
-		// The trailing byte may carry unused low bits; compare only the
-		// significant ones, exactly as ToBuilder masks them.
-		mask := byte(0xFF)
-		if rem := b.bitsSz % 8; rem != 0 {
-			mask = byte(0xFF << (8 - rem))
-		}
-		if b.data[last]&mask != loaded.data[last]&mask {
-			return false
+		// A cell can have a partial last byte. For a short field compare
+		// only the significant high bits, without reading past its end.
+		if used <= 8 {
+			var word uint64
+			if used <= 2 {
+				if used == 1 {
+					word = uint64(loaded.data[0]) << 56
+				} else {
+					word = uint64(binary.BigEndian.Uint16(loaded.data)) << 48
+				}
+			} else {
+				word = loadShortWord(loaded.data[:used])
+			}
+			if (binary.BigEndian.Uint64(b.data[:])^word)>>((-b.bitsSz)&63) != 0 {
+				return false
+			}
+		} else {
+			last := used - 1
+			if !bytes.Equal(b.data[:last], loaded.data[:last]) {
+				return false
+			}
+			// The trailing byte may carry unused low bits; compare only the
+			// significant ones, exactly as ToBuilder masks them.
+			mask := byte(0xFF)
+			if rem := b.bitsSz % 8; rem != 0 {
+				mask = byte(0xFF << (8 - rem))
+			}
+			if b.data[last]&mask != loaded.data[last]&mask {
+				return false
+			}
 		}
 	}
 
+	if b.refsNum == 0 {
+		return true
+	}
 	for i, ref := range b.rawRefs() {
 		other := loaded.refs[i]
 		if ref == other {
 			continue
 		}
-		if ref == nil || other == nil || ref.HashKey() != other.HashKey() {
+		if ref == nil || other == nil {
+			return false
+		}
+		if ref.meta == nil && other.meta == nil && (ref.flags|other.flags)&cellFlagLevelMaskMask == 0 {
+			if !equalHashWords(&ref.hash0, &other.hash0) {
+				return false
+			}
+		} else if !equalHashWords(topHashRef(ref), topHashRef(other)) {
 			return false
 		}
 	}
@@ -88,45 +118,89 @@ func (b *Builder) EqualsCell(c *Cell) bool {
 
 // equalsSlice is EqualsCell against a window into an existing cell. A caller
 // that already holds the stored bits as a view uses it instead of cutting a
-// cell out of them just to have something to compare against. buf carries the
-// realigned stored bits; it belongs to the caller so the comparison itself
-// allocates nothing.
-func (b *Builder) equalsSlice(s *Slice, buf *[maxCellDataBytes]byte) bool {
-	if s == nil {
-		return false
-	}
-	if b.bitsSz != s.BitsLeft() || int(b.refsNum) != s.RefsNum() {
+// cell out of them just to have something to compare against.
+func (b *Builder) equalsSlice(s *Slice) bool {
+	if s == nil || b.bitsSz != s.BitsLeft() || int(b.refsNum) != s.RefsNum() {
 		return false
 	}
 
-	if used := b.usedBytes(); used > 0 {
-		if err := s.PreloadSliceInto(buf[:], b.bitsSz); err != nil {
-			return false
-		}
-		last := used - 1
-		if !bytes.Equal(b.data[:last], buf[:last]) {
-			return false
-		}
-		// The trailing byte may carry unused low bits; compare only the
-		// significant ones, exactly as EqualsCell does.
-		mask := byte(0xFF)
-		if rem := b.bitsSz % 8; rem != 0 {
-			mask = byte(0xFF << (8 - rem))
-		}
-		if b.data[last]&mask != buf[last]&mask {
+	if n := b.bitsSz; n != 0 {
+		start := uint(s.bitStart)
+		if n <= 64 {
+			// The low padding bits in either input may be nonzero.
+			p := s.cell.data[start/8:]
+			shift := start & 7
+			var word uint64
+			if shift+n <= 16 {
+				if shift+n <= 8 {
+					word = uint64(p[0]) << (56 + shift)
+				} else {
+					word = uint64(binary.BigEndian.Uint16(p)) << (48 + shift)
+				}
+			} else if len(p) >= 8 {
+				word = readHighWord(p, shift, n)
+			} else {
+				word = loadEndingWord(s.cell.data) << endingWordShift(s.cell.data, start)
+			}
+			diff := binary.BigEndian.Uint64(b.data[:]) ^ word
+			if diff>>(64-n) != 0 {
+				return false
+			}
+		} else if n <= 5*56 {
+			// The builder starts at bit zero. Each 8-byte load from the
+			// other window yields 56 useful bits even at a 7-bit shift.
+			p, shift := s.cell.data[start/8:], start&7
+			if (binary.BigEndian.Uint64(b.data[:])^binary.BigEndian.Uint64(p)<<shift)>>8 != 0 {
+				return false
+			}
+			if n > 2*56 && (binary.BigEndian.Uint64(b.data[7:])^binary.BigEndian.Uint64(p[7:])<<shift)>>8 != 0 {
+				return false
+			}
+			if n > 3*56 && (binary.BigEndian.Uint64(b.data[14:])^binary.BigEndian.Uint64(p[14:])<<shift)>>8 != 0 {
+				return false
+			}
+			if n > 4*56 && (binary.BigEndian.Uint64(b.data[21:])^binary.BigEndian.Uint64(p[21:])<<shift)>>8 != 0 {
+				return false
+			}
+			// Anchor both final loads at the last byte. Overlap is fine,
+			// but bits beyond either end are outside the comparison.
+			end := n + shift
+			left := binary.BigEndian.Uint64(b.data[(n-57)>>3:]) >> (-n & 7)
+			right := binary.BigEndian.Uint64(p[(end-57)>>3:]) >> (-end & 7)
+			if (left^right)<<8 != 0 {
+				return false
+			}
+		} else if !wideBitsMatch(b.data[:], s.cell.data, 0, start, n) {
 			return false
 		}
 	}
-
+	if b.refsNum == 0 {
+		return true
+	}
 	for i, ref := range b.rawRefs() {
-		other, err := s.peekRefCellAt(i)
-		if err != nil || ref == nil || other == nil {
+		var other *Cell
+		if s.trace == nil && s.cell.meta == nil {
+			other = s.cell.refs[int(s.refStart)+i]
+		} else {
+			var err error
+			other, err = s.peekRefCellAt(i)
+			if err != nil {
+				return false
+			}
+		}
+		if ref == nil || other == nil {
 			return false
 		}
 		if ref == other {
 			continue
 		}
-		if ref.HashKey() != other.HashKey() {
+		// Compare the stored words directly only when both top hashes
+		// are at level zero. Views can expose a different level.
+		if ref.meta == nil && other.meta == nil && (ref.flags|other.flags)&cellFlagLevelMaskMask == 0 {
+			if !equalHashWords(&ref.hash0, &other.hash0) {
+				return false
+			}
+		} else if !equalHashWords(topHashRef(ref), topHashRef(other)) {
 			return false
 		}
 	}
@@ -151,7 +225,38 @@ func (b *Builder) MustStoreCoins(value uint64) *Builder {
 }
 
 func (b *Builder) StoreCoins(value uint64) error {
-	return b.StoreVarUInt(value, 16)
+	// Grams always has a four-bit length prefix. The all-zero encoding
+	// needs no data write, and up to seven value bytes fit next to the tag.
+	if value == 0 {
+		if b.bitsSz+4 >= 1024 {
+			return ErrNotFit1023
+		}
+		b.bitsSz += 4
+		return nil
+	}
+	n := uint((bits.Len64(value) + 7) >> 3)
+	if n <= 7 {
+		end := b.bitsSz + 4 + 8*n
+		if end >= 1024 {
+			return ErrNotFit1023
+		}
+		idx := b.bitsSz >> 3
+		off := b.bitsSz & 7
+		b.bitsSz = end
+		v := uint64(n)<<(8*n) | value
+		if idx > uint(len(b.data)-8) {
+			dst := b.data[len(b.data)-8:]
+			binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|v<<(1024-end))
+			return nil
+		}
+		v <<= 60 - n*8
+		binary.BigEndian.PutUint64(b.data[idx:], uint64(b.data[idx])<<56|v>>off)
+		if n == 7 && off > 4 {
+			b.data[idx+8] = byte(v << (8 - off))
+		}
+		return nil
+	}
+	return b.putLongVar(value, 8, 4)
 }
 
 func (b *Builder) MustStoreBigCoins(value *big.Int) *Builder {
@@ -171,25 +276,98 @@ func (b *Builder) StoreVarUInt(val uint64, sz uint) error {
 	if sz == 0 {
 		return ErrInvalidSize
 	}
-
-	ln := uint((bits.Len64(val) + 7) >> 3)
-	if ln >= sz {
+	n := uint((bits.Len64(val) + 7) >> 3)
+	if sz == 16 {
+		return b.putVarWord(val, n, 4)
+	}
+	if n >= sz {
 		return ErrTooBigValue
 	}
-
-	szLen := uint(bits.Len64(uint64(sz - 1)))
-	if b.bitsSz+szLen+(ln*8) >= 1024 {
-		return ErrNotFit1023
-	}
-
-	if err := b.StoreUInt(uint64(ln), szLen); err != nil {
-		return err
-	}
-	return b.StoreUInt(val, ln*8)
+	width := uint(bits.Len(sz - 1))
+	return b.putVarWord(val, n, width)
 }
 
 func (b *Builder) StoreVarInt(val int64, sz uint) error {
-	return b.StoreBigVarInt(big.NewInt(val), sz)
+	if sz == 0 {
+		return ErrInvalidSize
+	}
+	// Invert negative values to count the bits below their sign extension.
+	var ln uint
+	if val != 0 {
+		ln = uint(bits.Len64(uint64(val^(val>>63)))+8) >> 3
+	}
+	if sz != 16 && ln >= sz {
+		return ErrTooBigValue
+	}
+	szLen := uint(bits.Len(sz - 1))
+	n := ln * 8
+	// Discard the sign extension. At n == 0 the only input is zero.
+	shift := -n & 63
+	low := uint64(val) & (^uint64(0) >> shift)
+	return b.putVarWord(low, ln, szLen)
+}
+
+// putVarWord receives count bytes of value and a width-bit length.
+// Combine the fields before writing so that the usual case needs one store.
+func (b *Builder) putVarWord(value uint64, count, width uint) error {
+	total := 8*count + width
+	if total <= 64 {
+		end := b.bitsSz + total
+		if end >= 1024 {
+			return ErrNotFit1023
+		}
+		if count == 0 {
+			b.bitsSz = end
+			return nil
+		}
+		value |= uint64(count) << (8 * count)
+		if end <= 64 {
+			binary.BigEndian.PutUint64(b.data[:], binary.BigEndian.Uint64(b.data[:])|value<<((-end)&63))
+			b.bitsSz = end
+			return nil
+		}
+		idx, off := b.bitsSz/8, b.bitsSz&7
+		b.bitsSz = end
+		if idx > uint(len(b.data)-8) {
+			dst := b.data[len(b.data)-8:]
+			binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|value<<(-end&63))
+			return nil
+		}
+		v := value << (-total & 63)
+		binary.BigEndian.PutUint64(b.data[idx:], uint64(b.data[idx])<<56|v>>off)
+		if off+total > 64 {
+			b.data[idx+8] = byte(v << (8 - off))
+		}
+		return nil
+	}
+	return b.putLongVar(value, count, width)
+}
+
+// The encoded tag is at most four significant bits. Append it
+// directly before the low word when both do not fit in 64 bits.
+func (b *Builder) putLongVar(value uint64, count, width uint) error {
+	end := b.bitsSz + width + 8*count
+	if end >= 1024 {
+		return ErrNotFit1023
+	}
+	pad := (-end) & 7
+	last := (end - 65) / 8
+	var high uint16
+	word := value << pad
+	if count == 8 {
+		high = uint16(8<<pad) | uint16(value>>1>>(63-pad))
+		if high >= 256 {
+			b.data[last-1] |= byte(high >> 8)
+		}
+	} else {
+		n := 8*count + pad
+		word |= uint64(count) << n
+		high = uint16(uint64(count) >> (64 - n))
+	}
+	b.data[last] |= byte(high)
+	binary.BigEndian.PutUint64(b.data[last+1:], word)
+	b.bitsSz = end
+	return nil
 }
 
 func (b *Builder) StoreBigVarUInt(val *big.Int, sz uint) error {
@@ -211,21 +389,18 @@ func (b *Builder) StoreBigVarUInt(val *big.Int, sz uint) error {
 		return ErrTooBigValue
 	}
 
-	szLen := uint(bits.Len64(uint64(sz - 1)))
+	szLen := uint(bits.Len(sz - 1))
 	if b.bitsSz+szLen+(ln*8) >= 1024 {
 		return ErrNotFit1023
 	}
 
-	err := b.StoreUInt(uint64(ln), szLen)
-	if err != nil {
-		return err
+	b.putBigLength(ln, szLen)
+	// The unsigned writer historically appends the length before
+	// reporting this particular error. Keep that cursor position.
+	if ln > 32 {
+		return ErrTooBigSize
 	}
-
-	err = b.StoreBigUInt(val, ln*8)
-	if err != nil {
-		return err
-	}
-	return nil
+	return b.storeBig(val, ln*8)
 }
 
 func (b *Builder) StoreBigVarInt(val *big.Int, sz uint) error {
@@ -236,6 +411,9 @@ func (b *Builder) StoreBigVarInt(val *big.Int, sz uint) error {
 		return ErrInvalidSize
 	}
 
+	if val.IsInt64() {
+		return b.StoreVarInt(val.Int64(), sz)
+	}
 	ln := varIntBytes(val)
 	if ln >= sz {
 		return ErrTooBigValue
@@ -244,21 +422,27 @@ func (b *Builder) StoreBigVarInt(val *big.Int, sz uint) error {
 		return ErrTooBigSize
 	}
 
-	szLen := uint(bits.Len64(uint64(sz - 1)))
+	szLen := uint(bits.Len(sz - 1))
 	if b.bitsSz+szLen+(ln*8) >= 1024 {
 		return ErrNotFit1023
 	}
 
-	err := b.StoreUInt(uint64(ln), szLen)
-	if err != nil {
-		return err
-	}
+	b.putBigLength(ln, szLen)
+	return b.storeBig(val, ln*8)
+}
 
-	err = b.StoreBigInt(val, ln*8)
-	if err != nil {
-		return err
+// putBigLength is called only after the size and capacity checks.
+// The entire field is shorter than 1024 bits. Its byte count
+// fits in the final two bytes even for a long length prefix.
+func (b *Builder) putBigLength(ln, szLen uint) {
+	end := b.bitsSz + szLen
+	last := (end - 1) >> 3
+	tag := uint16(ln) << (-end & 7)
+	if tag > 255 {
+		b.data[last-1] |= byte(tag >> 8)
 	}
-	return nil
+	b.data[last] |= byte(tag)
+	b.bitsSz = end
 }
 
 func (b *Builder) MustStoreBigVarUInt(val *big.Int, sz uint) *Builder {
@@ -302,70 +486,56 @@ func (b *Builder) MustStoreUInt(value uint64, sz uint) *Builder {
 }
 
 func (b *Builder) StoreUInt(value uint64, sz uint) error {
-	if sz == 0 {
-		if value != 0 {
+	if sz < 64 {
+		if value>>sz != 0 {
 			return ErrTooBigValue
 		}
-		return nil
-	}
-	if sz > 64 {
-		return b.StoreBigUInt(new(big.Int).SetUint64(value), sz)
-	}
-	if sz < 64 && value>>sz != 0 {
-		return ErrTooBigValue
-	}
-	if sz == 1 {
-		return b.StoreBoolBit(value == 1)
-	}
-	if b.bitsSz%8 == 0 && sz%8 == 0 {
-		if b.bitsSz+sz >= 1024 {
-			return ErrNotFit1023
+		if sz == 0 {
+			return nil
 		}
-
-		dst := int(b.bitsSz / 8)
-		switch sz {
-		case 8:
-			b.data[dst] = byte(value)
-		case 16:
-			binary.BigEndian.PutUint16(b.data[dst:dst+2], uint16(value))
-		case 32:
-			binary.BigEndian.PutUint32(b.data[dst:dst+4], uint32(value))
-		case 64:
-			binary.BigEndian.PutUint64(b.data[dst:dst+8], value)
-		default:
-			value <<= 64 - sz
-			var buf [8]byte
-			binary.BigEndian.PutUint64(buf[:], value)
-			copy(b.data[dst:dst+int(sz/8)], buf[:int(sz/8)])
-		}
-		b.bitsSz += sz
-		return nil
+	} else if sz > 256 {
+		return ErrTooBigSize
 	}
-
-	if b.bitsSz+sz >= 1024 {
+	pos, end := b.bitsSz, b.bitsSz+sz
+	if end >= 1024 {
 		return ErrNotFit1023
 	}
-
-	idx := b.bitsSz / 8
+	// Wider fields are zero-extended. Store only the significant tail.
+	if sz > 64 {
+		b.bitsSz = end
+		last := (end + 7) / 8
+		shift := (-end) & 7
+		// Splitting the shift also handles an aligned end (shift by 64).
+		b.data[last-9] |= byte(value >> 1 >> (63 - shift))
+		binary.BigEndian.PutUint64(b.data[last-8:last], value<<shift)
+		return nil
+	}
+	b.bitsSz = end
+	idx := pos / 8
+	off := pos & 7
+	if off+sz <= 8 {
+		b.data[idx] |= byte(value << (-end & 7))
+		return nil
+	}
+	// At the end of the buffer, merge into the last eight bytes.
 	if idx+8 > uint(len(b.data)) {
-		// too close to the array end for a word-wide write
-		value <<= 64 - sz
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], value)
-		return b.StoreSlice(buf[:], sz)
+		dst := b.data[len(b.data)-8:]
+		binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|value<<((-end)&63))
+		return nil
 	}
-
-	// single read-modify-write of the destination word: bits past bitsSz are
-	// zero by the builder invariant, so OR places the value in one shot
-	off := b.bitsSz % 8
-	v := value << (64 - sz)
-	cur := binary.BigEndian.Uint64(b.data[idx:])
-	binary.BigEndian.PutUint64(b.data[idx:], cur|v>>off)
-	if off+sz > 64 {
-		b.data[idx+8] = byte(v << (64 - off) >> 56)
+	// On a byte boundary there is no prefix to preserve.
+	// Unused bits in the backing array stay zero.
+	if off == 0 {
+		binary.BigEndian.PutUint64(b.data[idx:], value<<(-sz&63))
+		return nil
 	}
-
-	b.bitsSz += sz
+	v := uint64(b.data[idx]) << 56
+	if n := off + sz; n <= 64 {
+		binary.BigEndian.PutUint64(b.data[idx:], v|value<<((-n)&63))
+	} else {
+		binary.BigEndian.PutUint64(b.data[idx:], v|value>>(n&7))
+		b.data[idx+8] = byte(value << ((72 - n) & 7))
+	}
 	return nil
 }
 
@@ -381,29 +551,76 @@ func (b *Builder) StoreInt(value int64, sz uint) error {
 	if sz > 257 {
 		return ErrTooBigSize
 	}
-	if sz == 0 {
-		if value != 0 {
+	if sz < 64 {
+		if sz == 0 {
+			if value != 0 {
+				return ErrTooBigValue
+			}
+			return nil
+		}
+		// Bias the signed range so both overflow checks fit one comparison.
+		limit := uint64(1) << sz
+		if uint64(value)+limit/2 >= limit {
 			return ErrTooBigValue
 		}
+		pos := b.bitsSz
+		if pos&7 == 0 && pos <= uint(len(b.data)-8)*8 {
+			binary.BigEndian.PutUint64(b.data[pos/8:], uint64(value)<<(-sz&63))
+			b.bitsSz = pos + sz
+			return nil
+		}
+		// Up to 57 bits fit at every bit offset. Left alignment also
+		// removes the sign extension above the requested field.
+		if pos <= uint(len(b.data)-8)*8 && sz <= 57 {
+			i := pos / 8
+			v := uint64(b.data[i])<<56 | uint64(value)<<(-sz&63)>>(pos&7)
+			binary.BigEndian.PutUint64(b.data[i:], v)
+			b.bitsSz = pos + sz
+			return nil
+		}
+		return b.StoreUInt(uint64(value)&(limit-1), sz)
+	}
+	pos, end := b.bitsSz, b.bitsSz+sz
+	if end >= 1024 {
+		return ErrNotFit1023
+	}
+	if end == 64 {
+		binary.BigEndian.PutUint64(b.data[:], uint64(value))
+		b.bitsSz = end
 		return nil
 	}
-
-	if sz <= 64 {
-		if !fitsSignedInt64(value, sz) {
-			return ErrTooBigValue
+	last := (end - 65) / 8
+	pad := (-end) & 7
+	// The byte immediately before the final word holds at most seven
+	// high bits plus any sign extension. Keep pre-existing prefix bits.
+	if value < 0 && sz > 64 {
+		start := pos / 8
+		prev := pos & 7
+		if start < last {
+			b.data[start] |= byte(0xff >> prev)
+			prev = 0
+			start++
+			// At most 24 whole bytes need sign extension. A pair of
+			// fixed-size copies can overlap within those bytes.
+			p := b.data[start:last]
+			switch n := len(p); {
+			case n >= 16:
+				copy(p[:16], oneBits[:16])
+				copy(p[n-16:], oneBits[:16])
+			case n >= 8:
+				copy(p[:8], oneBits[:8])
+				copy(p[n-8:], oneBits[:8])
+			default:
+				copy(p, oneBits)
+			}
 		}
-		if value >= 0 {
-			return b.StoreUInt(uint64(value), sz)
-		}
-
-		u := uint64(value)
-		if sz < 64 {
-			u &= (uint64(1) << sz) - 1
-		}
-		return b.StoreUInt(u, sz)
+		b.data[last] |= byte(value>>1>>(63-pad)) & (0xff >> prev)
+	} else {
+		b.data[last] |= byte(uint64(value) >> 1 >> (63 - pad))
 	}
-
-	return b.StoreBigInt(new(big.Int).SetInt64(value), sz)
+	binary.BigEndian.PutUint64(b.data[last+1:], uint64(value)<<pad)
+	b.bitsSz = end
+	return nil
 }
 
 func (b *Builder) MustStoreBoolBit(value bool) *Builder {
@@ -419,14 +636,9 @@ func (b *Builder) StoreBoolBit(value bool) error {
 		return ErrNotFit1023
 	}
 
-	byteIdx := b.bitsSz / 8
-	bitMask := byte(1 << (7 - (b.bitsSz % 8)))
 	if value {
-		b.data[byteIdx] |= bitMask
-	} else {
-		b.data[byteIdx] &^= bitMask
+		b.data[b.bitsSz/8] |= 0x80 >> (b.bitsSz & 7)
 	}
-
 	b.bitsSz++
 	return nil
 }
@@ -443,48 +655,165 @@ func (b *Builder) StoreBigUInt(value *big.Int, sz uint) error {
 	if value == nil {
 		return ErrNilBigInt
 	}
-
-	if value.Sign() == -1 {
+	if value.Sign() < 0 {
 		return ErrNegative
 	}
-
+	// A normalized four-word magnitude always fits 256 bits.
+	if sz == 256 && bits.UintSize == 64 && len(value.Bits()) == 4 {
+		words := value.Bits()
+		return b.storeFullField(uint64(words[0]), uint64(words[1]), uint64(words[2]), uint64(words[3]), false, sz)
+	}
+	if value.IsUint64() {
+		return b.StoreUInt(value.Uint64(), sz)
+	}
 	if sz > 256 {
 		return ErrTooBigSize
-	}
-	if sz == 0 {
-		if value.Sign() != 0 {
-			return ErrTooBigValue
-		}
-		return nil
 	}
 	if value.BitLen() > int(sz) {
 		return ErrTooBigValue
 	}
-	if sz <= 64 {
-		return b.StoreUInt(value.Uint64(), sz)
-	}
-
 	return b.storeBig(value, sz)
 }
 
-func (b *Builder) storeBig(value *big.Int, sz uint) error {
-	bytesToUse := int((sz + 7) / 8)
-	var buf [33]byte
-	bytes := value.FillBytes(buf[:bytesToUse])
+// storeFullField writes a four-word magnitude into a 256-bit unsigned
+// or 257-bit signed field. A word of carry is not needed for the
+// leading sign bit, which can be copied straight from the sign.
+func (b *Builder) storeFullField(w0, w1, w2, w3 uint64, negative bool, n uint) error {
+	end := b.bitsSz + n
+	if end >= 1024 {
+		return ErrNotFit1023
+	}
+	var sign uint64
+	if negative {
+		var borrow uint64
+		w0, borrow = bits.Sub64(0, w0, 0)
+		w1, borrow = bits.Sub64(0, w1, borrow)
+		w2, borrow = bits.Sub64(0, w2, borrow)
+		w3, _ = bits.Sub64(0, w3, borrow)
+		sign = 1
+	}
+	b.bitsSz = end
+	start := ((end + 7) >> 3) - 32
+	pad := -end & 7
+	dst := b.data[start:]
+	// Four words occupy exactly 32 bytes. Only the low pad bits
+	// and the optional sign extend into the preceding byte.
+	if pad == 0 {
+		if n == 257 {
+			b.data[start-1] |= byte(sign)
+		}
+		storeFourWords(dst, w0, w1, w2, w3)
+		return nil
+	}
+	b.data[start-1] |= byte(writeShiftWord(sign, w3, pad))
+	w3 = writeShiftWord(w3, w2, pad)
+	w2 = writeShiftWord(w2, w1, pad)
+	w1 = writeShiftWord(w1, w0, pad)
+	w0 <<= pad
+	storeFourWords(dst, w0, w1, w2, w3)
+	return nil
+}
 
-	// check is value uses full bytes
-	if offset := sz % 8; offset > 0 {
-		add := byte(0)
-		// move bits to left side of bytes to fit into size
-		for i := len(bytes) - 1; i >= 0; i-- {
-			toMove := bytes[i] & (0xFF << offset) // get last bits
-			bytes[i] <<= 8 - offset               // move first bits to last
-			bytes[i] += add
-			add = toMove >> offset
+// The arguments are in magnitude order, least significant word first.
+func storeFourWords(dst []byte, w0, w1, w2, w3 uint64) {
+	_ = dst[31]
+	binary.BigEndian.PutUint64(dst[24:], w0)
+	binary.BigEndian.PutUint64(dst[16:], w1)
+	binary.BigEndian.PutUint64(dst[8:], w2)
+	binary.BigEndian.PutUint64(dst, w3)
+}
+
+// storeBig receives a range-checked integer of 65 to 257 bits.
+// It never modifies v or retains its words.
+func (b *Builder) storeBig(v *big.Int, n uint) error {
+	pos, end := b.bitsSz, b.bitsSz+n
+	if end >= 1024 {
+		return ErrNotFit1023
+	}
+	words := v.Bits()
+	var w0, w1, w2, w3, w4 uint64
+	if bits.UintSize == 64 {
+		if len(words) == 2 {
+			w0, w1 = uint64(words[0]), uint64(words[1])
+		} else if len(words) >= 4 {
+			w0, w1, w2, w3 = uint64(words[0]), uint64(words[1]), uint64(words[2]), uint64(words[3])
+			if len(words) == 5 {
+				w4 = uint64(words[4])
+			}
+		} else if len(words) == 3 {
+			w0, w1, w2 = uint64(words[0]), uint64(words[1]), uint64(words[2])
+		} else if len(words) == 1 {
+			w0 = uint64(words[0])
+		}
+	} else {
+		var z [5]uint64
+		for i, x := range words {
+			z[i/2] |= uint64(x) << ((i % 2) * 32)
+		}
+		w0, w1, w2, w3, w4 = z[0], z[1], z[2], z[3], z[4]
+	}
+	// Negate all words together. The fifth word includes the sign
+	// bit for -2^256, whose low four magnitude words are all zero.
+	if v.Sign() < 0 {
+		var borrow uint64
+		w0, borrow = bits.Sub64(0, w0, 0)
+		w1, borrow = bits.Sub64(0, w1, borrow)
+		w2, borrow = bits.Sub64(0, w2, borrow)
+		w3, borrow = bits.Sub64(0, w3, borrow)
+		w4, _ = bits.Sub64(0, w4, borrow)
+	}
+	b.bitsSz = end
+	pad := (-end) & 7
+	dst := b.data[pos/8 : (end+7)/8]
+	// A TVM integer often ends at a byte boundary following
+	// its 15-bit tag. Only the extra sign bit needs to be merged.
+	if n >= 256 && pad == 0 {
+		if n == 257 {
+			dst[0] |= byte(w4 & 1)
+			dst = dst[1:]
+		}
+		storeFourWords(dst, w0, w1, w2, w3)
+		return nil
+	}
+	length := len(dst)
+	if length == 16 {
+		binary.BigEndian.PutUint64(dst[8:], w0<<pad)
+		top := writeShiftWord(w1, w0, pad)
+		high := top&(^uint64(0)>>(pos&7)) | uint64(dst[0])<<56
+		binary.BigEndian.PutUint64(dst, high)
+		return nil
+	}
+	binary.BigEndian.PutUint64(dst[length-8:], w0<<pad)
+	top := writeShiftWord(w1, w0, pad)
+	if length > 16 {
+		binary.BigEndian.PutUint64(dst[length-16:], top)
+		top = writeShiftWord(w2, w1, pad)
+		if length > 24 {
+			binary.BigEndian.PutUint64(dst[length-24:], top)
+			top = writeShiftWord(w3, w2, pad)
+			if length > 32 {
+				binary.BigEndian.PutUint64(dst[length-32:], top)
+				top = writeShiftWord(w4, w3, pad)
+			}
 		}
 	}
+	// A single leading byte remains on a shifted, word-sized
+	// field. No need to load the first eight bytes again.
+	if length&7 == 1 {
+		dst[0] |= byte(top) & (0xff >> (pos & 7))
+		return nil
+	}
+	// The high store can overlap the low words. All new bits start at
+	// zero and the mask excludes the prefix before this field.
+	high := top << ((-length * 8) & 63) & (^uint64(0) >> (pos & 7))
+	binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|high)
+	return nil
+}
 
-	return b.StoreSlice(bytes, sz)
+// pad is in [0,7]. Two shifts also cover an aligned word without
+// a shift of 64 or a branch for the aligned case.
+func writeShiftWord(high, low uint64, pad uint) uint64 {
+	return high<<pad | low>>1>>(63-pad)
 }
 
 func (b *Builder) MustStoreBigInt(value *big.Int, sz uint) *Builder {
@@ -500,32 +829,37 @@ func (b *Builder) StoreBigInt(value *big.Int, sz uint) error {
 		return ErrNilBigInt
 	}
 
+	// Four magnitude words fit the signed 257-bit field. The minimum
+	// value -2^256 needs five words and follows the range check below.
+	if sz == 257 && bits.UintSize == 64 {
+		words := value.Bits()
+		negative := value.Sign() < 0
+		if len(words) == 4 {
+			return b.storeFullField(uint64(words[0]), uint64(words[1]), uint64(words[2]), uint64(words[3]), negative, sz)
+		}
+		switch len(words) {
+		case 3:
+			return b.storeFullField(uint64(words[0]), uint64(words[1]), uint64(words[2]), 0, negative, sz)
+		case 2:
+			return b.storeFullField(uint64(words[0]), uint64(words[1]), 0, 0, negative, sz)
+		case 1:
+			return b.storeFullField(uint64(words[0]), 0, 0, 0, negative, sz)
+		case 0:
+			return b.storeFullField(0, 0, 0, 0, negative, sz)
+		}
+	}
+	if value.IsInt64() {
+		return b.StoreInt(value.Int64(), sz)
+	}
 	if sz > 257 {
 		return ErrTooBigSize
 	}
-	if sz == 0 {
-		if value.Sign() != 0 {
-			return ErrTooBigValue
-		}
-		return nil
-	}
-	if sz <= 64 && value.IsInt64() {
-		return b.StoreInt(value.Int64(), sz)
-	}
-	if value.Sign() >= 0 {
-		// signed sz-bit range tops out at 2^(sz-1)-1
-		if value.BitLen() > int(sz-1) {
-			return ErrTooBigValue
-		}
-		return b.storeBig(value, sz)
-	}
-	if !fitsNegativeBigInt(value, sz) {
+	n := uint(value.BitLen())
+	// At full width only the most negative signed integer fits.
+	if n > sz || (n == sz && (value.Sign() >= 0 || value.TrailingZeroBits() != sz-1)) {
 		return ErrTooBigValue
 	}
-
-	encoded := new(big.Int).Lsh(bigIntOne, sz)
-	encoded.Add(encoded, value)
-	return b.storeBig(encoded, sz)
+	return b.storeBig(value, sz)
 }
 
 // storeBigIntWrap stores the low sz bits of value in two's complement while
@@ -549,15 +883,18 @@ func (b *Builder) storeBigIntWrap(value *big.Int, sz uint) error {
 		if value.BitLen() > int(sz) {
 			return ErrTooBigValue
 		}
-		return b.storeBig(value, sz)
+		if sz <= 64 {
+			return b.StoreUInt(value.Uint64(), sz)
+		}
+	} else {
+		if !fitsNegativeBigInt(value, sz) {
+			return ErrTooBigValue
+		}
+		if sz <= 64 {
+			return b.StoreInt(value.Int64(), sz)
+		}
 	}
-	if !fitsNegativeBigInt(value, sz) {
-		return ErrTooBigValue
-	}
-
-	encoded := new(big.Int).Lsh(bigIntOne, sz)
-	encoded.Add(encoded, value)
-	return b.storeBig(encoded, sz)
+	return b.storeBig(value, sz)
 }
 
 func (b *Builder) MustStoreAddr(addr *address.Address) *Builder {
@@ -616,43 +953,55 @@ func (b *Builder) StoreAddr(addr *address.Address) error {
 			return ErrNotFit1023
 		}
 
-		// addr std
-		err := b.StoreUInt(0b10, 2)
-		if err != nil {
-			return err
-		}
-
 		if anycast == nil {
-			err = b.StoreUInt(0b0, 1)
-			if err != nil {
-				return err
+			data := addr.Data()
+			tag := 0b100<<8 | uint32(byte(addr.Workchain()))
+			if len(data) < 32 {
+				// StoreAddr has always left the header written on short data.
+				if err := b.StoreUInt(uint64(tag), 11); err != nil {
+					return err
+				}
+				return ErrSmallSlice
 			}
-		} else {
-			err = b.StoreUInt(0b1, 1)
-			if err != nil {
-				return err
+			off := b.bitsSz & 7
+			buf := b.data[b.bitsSz/8:]
+			if off == 5 {
+				// The 11-bit header ends at the second byte.
+				binary.BigEndian.PutUint16(buf, uint16(buf[0])<<8|uint16(tag))
+				*(*[32]byte)(buf[2:]) = *(*[32]byte)(data)
+				b.bitsSz += 267
+				return nil
 			}
-			err = b.StoreUInt(uint64(anycast.Depth()), 5)
-			if err != nil {
-				return err
-			}
-			err = b.StoreSlice(anycast.Prefix(), anycast.Depth())
-			if err != nil {
-				return err
-			}
+			// Include the first account byte so the header need not be
+			// read back to fill its final byte. Continue at the first whole
+			// destination byte inside the 256-bit account.
+			h := tag<<8 | uint32(data[0])
+			binary.BigEndian.PutUint32(buf, uint32(buf[0])<<24|h<<(13-off))
+			dst := buf[(off+11+7)/8:]
+			shift := (-(off + 11)) & 7
+			_ = dst[31]
+			_ = data[31]
+			binary.BigEndian.PutUint64(dst, shiftedFull(data, shift))
+			binary.BigEndian.PutUint64(dst[8:], shiftedFull(data[8:], shift))
+			binary.BigEndian.PutUint64(dst[16:], shiftedFull(data[16:], shift))
+			binary.BigEndian.PutUint64(dst[24:], binary.BigEndian.Uint64(data[24:])<<shift)
+			b.bitsSz += 267
+			return nil
 		}
-
-		err = b.StoreUInt(uint64(uint8(addr.Workchain())), 8)
-		if err != nil {
+		// addr_std$10 with anycast.
+		if err := b.StoreUInt(0b101, 3); err != nil {
 			return err
 		}
-
-		err = b.StoreSlice(addr.Data(), 256)
-		if err != nil {
+		if err := b.StoreUInt(uint64(anycast.Depth()), 5); err != nil {
 			return err
 		}
-
-		return nil
+		if err := b.StoreSlice(anycast.Prefix(), anycast.Depth()); err != nil {
+			return err
+		}
+		if err := b.StoreUInt(uint64(uint8(addr.Workchain())), 8); err != nil {
+			return err
+		}
+		return b.StoreSlice(addr.Data(), 256)
 	case address.VarAddress:
 		if b.bitsSz+2+1+anycastBits+9+32+addr.BitsLen() >= 1024 {
 			return ErrNotFit1023
@@ -705,19 +1054,6 @@ func (b *Builder) StoreAddr(addr *address.Address) error {
 	return ErrAddressTypeNotSupported
 }
 
-func fitsSignedInt64(value int64, sz uint) bool {
-	if sz == 0 {
-		return value == 0
-	}
-	if sz >= 64 {
-		return true
-	}
-
-	max := int64(uint64(1)<<(sz-1)) - 1
-	min := -int64(uint64(1) << (sz - 1))
-	return value >= min && value <= max
-}
-
 func fitsNegativeBigInt(value *big.Int, sz uint) bool {
 	if sz == 0 {
 		return value.Sign() == 0
@@ -732,16 +1068,16 @@ func fitsNegativeBigInt(value *big.Int, sz uint) bool {
 }
 
 func varIntBytes(val *big.Int) uint {
-	if val.Sign() == 0 {
+	n := val.BitLen()
+	if n == 0 {
 		return 0
 	}
-	if val.Sign() > 0 {
-		return uint(val.BitLen()+8) >> 3
+	// For a negative power of two, the sign bit already carries
+	// the highest magnitude bit. Only byte boundaries change size.
+	if val.Sign() < 0 && n&7 == 0 && val.TrailingZeroBits() == uint(n-1) {
+		return uint(n) >> 3
 	}
-
-	n := new(big.Int).Neg(val)
-	n.Sub(n, bigIntOne)
-	return uint(n.BitLen()+8) >> 3
+	return uint(n+8) >> 3
 }
 
 func (b *Builder) MustStoreStringSnake(str string) *Builder {
@@ -996,97 +1332,130 @@ func (b *Builder) StoreSlice(bytes []byte, sz uint) error {
 		return ErrSmallSlice
 	}
 
+	// Account IDs and hashes fill exactly 32 bytes. A non-byte
+	// boundary leaves a partial byte at each end.
+	if sz == 256 {
+		dst := b.data[b.bitsSz/8:]
+		if off := b.bitsSz & 7; off == 0 {
+			*(*[32]byte)(dst) = *(*[32]byte)(bytes)
+		} else {
+			_ = dst[32]
+			s := 8 - off
+			dst[0] |= bytes[0] >> off
+			binary.BigEndian.PutUint64(dst[1:], shiftedFull(bytes, s))
+			binary.BigEndian.PutUint64(dst[9:], shiftedFull(bytes[8:], s))
+			binary.BigEndian.PutUint64(dst[17:], shiftedFull(bytes[16:], s))
+			binary.BigEndian.PutUint64(dst[25:], binary.BigEndian.Uint64(bytes[24:])<<s)
+		}
+		b.bitsSz += 256
+		return nil
+	}
 	bytesNeeded := int((sz + 7) / 8)
+
 	dstByte := int(b.bitsSz / 8)
 	dstBitOffset := b.bitsSz % 8
 
 	if dstBitOffset == 0 {
-		copy(b.data[dstByte:dstByte+bytesNeeded], bytes[:bytesNeeded])
-	} else {
-		shift := dstBitOffset
-		invShift := 8 - dstBitOffset
-
-		// word-wise path: 8 source bytes per step; the last byte of each
-		// written word is partial and is completed by the next step or by
-		// the tail loop below
-		i := 0
-		for ; i+8 <= bytesNeeded && uint((i+7)*8)+invShift < sz && dstByte+i+9 <= len(b.data); i += 8 {
-			v := binary.BigEndian.Uint64(bytes[i:])
-			b.data[dstByte+i] |= byte(v >> (56 + shift))
-			binary.BigEndian.PutUint64(b.data[dstByte+i+1:], v<<invShift)
-		}
-
-		for ; i < bytesNeeded; i++ {
-			src := bytes[i]
-			b.data[dstByte+i] |= src >> shift
-			if sz > uint(i*8)+invShift {
-				b.data[dstByte+i+1] = src << invShift
+		dst := b.data[dstByte:]
+		// A fixed-size assignment copies the input before writing dst,
+		// including when the byte ranges overlap.
+		switch sz {
+		case 8:
+			dst[0] = bytes[0]
+		case 16:
+			*(*[2]byte)(dst) = *(*[2]byte)(bytes)
+		case 32:
+			*(*[4]byte)(dst) = *(*[4]byte)(bytes)
+		case 64:
+			*(*[8]byte)(dst) = *(*[8]byte)(bytes)
+		case 128:
+			*(*[16]byte)(dst) = *(*[16]byte)(bytes)
+		default:
+			copy(dst, bytes[:bytesNeeded])
+			if rem := sz & 7; rem != 0 {
+				dst[bytesNeeded-1] &= 0xff << (8 - rem)
 			}
 		}
+	} else if sz <= 64 {
+		bytes = bytes[:bytesNeeded]
+		var word uint64
+		if len(bytes) >= 8 {
+			word = binary.BigEndian.Uint64(bytes)
+		} else {
+			word = loadShortWord(bytes)
+		}
+		word &= ^uint64(0) << (-sz & 63)
+		// The unused suffix of a builder is zero. At the end of
+		// the buffer merge into its last word instead.
+		if dstByte <= len(b.data)-8 {
+			binary.BigEndian.PutUint64(b.data[dstByte:], uint64(b.data[dstByte])<<56|word>>dstBitOffset)
+			if sz+dstBitOffset > 64 {
+				b.data[dstByte+8] = byte(word << (8 - dstBitOffset))
+			}
+		} else {
+			dst := b.data[len(b.data)-8:]
+			binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(dst)|word>>(b.bitsSz&63))
+		}
+	} else {
+		bytes = bytes[:bytesNeeded]
+		dst := b.data[dstByte : (b.bitsSz+sz+7)/8]
+		dst[0] |= bytes[0] >> dstBitOffset
+		inv := 8 - dstBitOffset
+		// After the partial prefix there are at least 58 bits.
+		shiftBytes(dst[1:], bytes, inv, sz-inv)
 	}
 
 	b.bitsSz += sz
-	if rem := b.bitsSz % 8; rem != 0 {
-		b.data[b.bitsSz/8] &= byte(0xFF << (8 - rem))
-	}
-
 	return nil
 }
 
-// appendBitRange completes the destination's partial byte once. The rest
-// is a left-aligned copy, including the common case of equal offsets.
+// appendBitRange appends to a zeroed suffix, preserving the prefix in
+// the first byte. Dictionary labels often end at the same bit alignment
+// as their output, so align the destination before copying long runs.
 func appendBitRange(dst []byte, dstBitOffset uint, data []byte, bitOffset, sz uint) {
+	if sz == 0 {
+		return
+	}
 	dst = dst[dstBitOffset/8:]
-	if shift := dstBitOffset % 8; shift != 0 {
-		room := 8 - shift
-		if sz != 0 {
-			src := data[bitOffset/8:]
-			skip := bitOffset % 8
-			head := src[0] << skip
-			if skip > shift && len(src) > 1 {
-				head |= src[1] >> (8 - skip)
-			}
-			dst[0] |= head >> shift
+	src := data[bitOffset/8:]
+	shift, used := bitOffset&7, dstBitOffset&7
+	if sz == 64 {
+		v := readHighWord(src, shift, 64)
+		if used == 0 {
+			binary.BigEndian.PutUint64(dst, v)
+		} else {
+			dst[0] |= byte(v >> (56 + used))
+			binary.BigEndian.PutUint64(dst[1:], v<<(8-used))
 		}
-		if sz <= room {
-			dst[0] &= byte(0xff << (room - sz))
+		return
+	}
+	if used != 0 {
+		v := uint16(src[0]) << 8
+		if len(src) > 1 {
+			v |= uint16(src[1])
+		}
+		dst[0] |= byte(v << shift >> (8 + used))
+		n := 8 - used
+		if sz <= n {
+			dst[0] &= 0xff << (n - sz)
 			return
 		}
-		sz -= room
-		bitOffset += room
-		dst = dst[1:]
+		dst, sz = dst[1:], sz-n
+		bitOffset += n
+		src, shift = data[bitOffset/8:], bitOffset&7
 	}
-
-	src := data[bitOffset/8:]
-	shift := uint8(bitOffset % 8)
-	n := int((sz + 7) / 8)
-	dst = dst[:n]
-	if shift == 0 {
-		copy(dst, src[:n])
-	} else {
-		// Only the last source byte can lack lookahead. Include a
-		// partial output byte in the word loop if it spans two bytes.
-		full := int((uint(shift)+sz+7)/8) - 1
-		inv := 8 - shift
-		i := 0
-		for ; i+8 <= full; i += 8 {
-			word := binary.BigEndian.Uint64(src[i:])<<shift | uint64(src[i+8])>>inv
-			binary.BigEndian.PutUint64(dst[i:], word)
-		}
-		if i+4 <= full {
-			word := binary.BigEndian.Uint32(src[i:])<<shift | uint32(src[i+4])>>inv
-			binary.BigEndian.PutUint32(dst[i:], word)
-			i += 4
-		}
-		for ; i < full; i++ {
-			dst[i] = src[i]<<shift | src[i+1]>>inv
-		}
-		if full < n {
-			dst[full] = src[full] << shift
-		}
+	dst = dst[:(sz+7)/8]
+	switch {
+	case shift == 0:
+		copy(dst, src[:len(dst)])
+	case len(dst) >= 8:
+		shiftBytes(dst, src, shift, sz)
+		return
+	default:
+		shiftFewBytes(dst, src, shift)
 	}
-	if rem := sz % 8; rem != 0 {
-		dst[n-1] &= byte(0xff << (8 - rem))
+	if rem := sz & 7; rem != 0 {
+		dst[len(dst)-1] &= 0xff << (8 - rem)
 	}
 }
 
@@ -1138,6 +1507,19 @@ func (b *Builder) storeSliceView(slice *Slice, checkDepth bool) error {
 		return ErrNotFit1023
 	}
 
+	if refsNum == 0 {
+		data := slice.cell.data
+		if bits == 0 {
+			return nil
+		}
+		start := uint(slice.bitStart)
+		if start+bits > uint(len(data))*8 {
+			return ErrSmallSlice
+		}
+		appendBitRange(b.data[:], b.bitsSz, data, start, bits)
+		b.bitsSz += bits
+		return nil
+	}
 	var refs [4]*Cell
 	for i := 0; i < refsNum; i++ {
 		refIdx := int(slice.refStart) + i

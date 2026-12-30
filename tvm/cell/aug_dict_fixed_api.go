@@ -491,8 +491,7 @@ func (d *AugmentedDictionary) Validate() error {
 		if err != nil {
 			return err
 		}
-		var buf [maxCellDataBytes]byte
-		if !expected.equalsSlice(stored, &buf) {
+		if !expected.equalsSlice(stored) {
 			return fmt.Errorf("augmented dict empty extra mismatch")
 		}
 		return nil

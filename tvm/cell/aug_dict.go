@@ -2111,7 +2111,7 @@ func (w *augValidateWalk) node(c *Cell, keySz uint, depth int, out *Slice) error
 		if err = w.aug.LeafExtra(&lvl.rest, &lvl.computed); err != nil {
 			return err
 		}
-		if !lvl.computed.equalsSlice(&stored, &lvl.buf) {
+		if !lvl.computed.equalsSlice(&stored) {
 			return fmt.Errorf("augmented dict leaf extra mismatch")
 		}
 		return publishAugExtra(&lvl.computed, &stored, out)
@@ -2148,7 +2148,7 @@ func (w *augValidateWalk) node(c *Cell, keySz uint, depth int, out *Slice) error
 	if err = w.aug.CombineExtra(&lvl.left, &lvl.right, &lvl.computed); err != nil {
 		return err
 	}
-	if !lvl.computed.equalsSlice(&stored, &lvl.buf) {
+	if !lvl.computed.equalsSlice(&stored) {
 		return fmt.Errorf("augmented dict fork extra mismatch")
 	}
 	return publishAugExtra(&lvl.computed, &stored, out)

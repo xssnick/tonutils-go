@@ -74,35 +74,83 @@ func newCellWithData(usedBytes int) *Cell {
 }
 
 func finalizeCellFromBuilder(builder *Builder, special bool) (*Cell, error) {
-	c, err := buildCellShellFromBuilder(builder, special)
-	if err != nil {
-		return nil, err
-	}
-	if err := c.calculateHashes(); err != nil {
-		return nil, err
-	}
-	return c, nil
-}
-
-// buildCellShellFromBuilder performs every finalization step except hash
-// computation: the returned cell has data, refs, level mask and boundary
-// validation done, but no hashes yet. Callers must compute hashes before the
-// cell is shared.
-func buildCellShellFromBuilder(builder *Builder, special bool) (*Cell, error) {
-	refs := builder.rawRefs()
-
 	c := newCellWithData(builder.usedBytes())
-	copy(c.data, builder.data[:len(c.data)])
-
-	if err := fillCellShell(c, refs, builder, special); err != nil {
+	if len(c.data) != 0 {
+		copy(c.data, builder.data[:len(c.data)])
+	}
+	if err := finalizeBuilder(c, builder, special); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-// fillCellShell completes a cell whose data is already in place. It is shared
-// by the allocating path above and by the arena path below, so the two cannot
-// drift apart in what they validate.
+// finalizeBuilder completes a zeroed cell whose bounded payload is in
+// place. Only refs in rawRefs belong to this version of the builder.
+func finalizeBuilder(c *Cell, b *Builder, special bool) error {
+	if special {
+		if err := fillCellShell(c, b.rawRefs(), b, true); err != nil {
+			return err
+		}
+		return c.calculateHashes()
+	}
+	c.bitsSz = uint16(b.bitsSz)
+	n := int(b.refsNum)
+	c.setRefsCount(n)
+	if n == 0 {
+		finishOrdinaryLeaf(c)
+		return nil
+	}
+	switch n {
+	case 4:
+		c.refs[3] = b.refs[3]
+		fallthrough
+	case 3:
+		c.refs[2] = b.refs[2]
+		fallthrough
+	case 2:
+		c.refs[1] = b.refs[1]
+		fallthrough
+	case 1:
+		c.refs[0] = b.refs[0]
+	}
+	return finishOrdinaryParent(c)
+}
+
+// finishOrdinaryLeaf completes a fresh ordinary cell with no references.
+// A payload up to 53 bytes fits a single padded block.
+func finishOrdinaryLeaf(c *Cell) {
+	if len(c.data) > 53 {
+		if err := c.calculateHashes(); err != nil {
+			panic(err)
+		}
+		return
+	}
+	c.typ = encodeCellTypeCache(OrdinaryCellType)
+	var buf [64]byte
+	buf[0], buf[1] = c.descriptors(LevelMask{})
+	n := 2 + c.SerializeBOCBodyTo(buf[2:])
+	sumSHA256Padded(&c.hash0, buf[:], n)
+}
+
+// Every reference of an ordinary zero-mask cell has the same
+// visible hash at all levels. Use the existing ordinary path once the
+// child references have been checked. Keep the general path for views.
+func finishOrdinaryParent(c *Cell) error {
+	for _, ref := range c.rawRefs() {
+		if ref == nil || ref.meta != nil || ref.flags&cellFlagLevelMaskMask != 0 || ref.depth0 >= maxDepth {
+			if err := c.refreshLevelMaskForRefs(); err != nil {
+				return err
+			}
+			return c.calculateHashes()
+		}
+	}
+	c.typ = encodeCellTypeCache(OrdinaryCellType)
+	var buf cellHashBuf
+	return c.calculateHashesOrdinary(&buf)
+}
+
+// fillCellShell sets up references and the level mask without hashing.
+// The deferred decompressor also needs ordinary cells in this state.
 func fillCellShell(c *Cell, refs []*Cell, builder *Builder, special bool) error {
 	c.bitsSz = uint16(builder.bitsSz)
 	c.setSpecial(special)
@@ -122,12 +170,8 @@ func fillCellShell(c *Cell, refs []*Cell, builder *Builder, special bool) error 
 	return validateBoundaryCell(c)
 }
 
-// finalizeCellInto finalizes a builder into a cell and a data window the
-// caller owns, instead of the size-classed allocation buildCellShellFromBuilder
-// makes. It is what lets a bulk dictionary build carve all of its nodes out of
-// two slabs; the aliasing is safe for the same reason the cellWithBuf* types
-// are, since a finalized cell is immutable and its data slice is capped to its
-// length.
+// finalizeCellInto uses space supplied by the caller. A bulk
+// dictionary build can allocate nodes and payloads in two slabs.
 func finalizeCellInto(dst *Cell, buf []byte, builder *Builder, special bool) error {
 	usedBytes := builder.usedBytes()
 	if usedBytes > len(buf) {
@@ -139,10 +183,7 @@ func finalizeCellInto(dst *Cell, buf []byte, builder *Builder, special bool) err
 		copy(buf, builder.data[:usedBytes])
 		dst.data = buf[:usedBytes:usedBytes]
 	}
-	if err := fillCellShell(dst, builder.rawRefs(), builder, special); err != nil {
-		return err
-	}
-	return dst.calculateHashes()
+	return finalizeBuilder(dst, builder, special)
 }
 
 func refreshSpecialCellLevelMask(c *Cell) error {

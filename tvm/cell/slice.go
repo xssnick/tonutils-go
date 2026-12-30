@@ -56,6 +56,9 @@ func (c *Slice) boundaryRefCellAt(i int) *Cell {
 }
 
 func (c *Slice) peekRefCellAt(i int) (*Cell, error) {
+	if i >= 0 && i < c.RefsNum() && c.trace == nil && !c.cell.IsVirtualized() {
+		return c.cell.refs[int(c.refStart)+i], nil
+	}
 	ref, trace, err := c.refAndTraceAt(i)
 	if err != nil || c.trace == nil {
 		return ref, err
@@ -71,18 +74,21 @@ func (c *Slice) refAndTraceAt(i int) (*Cell, *Trace, error) {
 		return nil, nil, ErrNoMoreRefs
 	}
 
-	ref, err := c.refCellAt(i)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var trace *Trace
-	if c.trace != nil {
-		trace = c.trace.Child(int(c.refStart) + i)
+	j := int(c.refStart) + i
+	var ref *Cell
+	if !c.cell.IsVirtualized() {
+		ref = c.cell.refs[j]
 	} else {
-		trace = ref.Trace()
+		var err error
+		ref, err = c.refCellAt(i)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	return ref, trace, nil
+	if c.trace != nil {
+		return ref, c.trace.Child(j), nil
+	}
+	return ref, ref.Trace(), nil
 }
 
 func (c *Slice) withChildTrace(ref *Cell, refIdx int) *Cell {
@@ -93,6 +99,13 @@ func (c *Slice) withChildTrace(ref *Cell, refIdx int) *Cell {
 }
 
 func (c *Slice) loadRefCell(advance bool) (*Cell, error) {
+	if c.refStart < c.refEnd && c.trace == nil && !c.cell.IsVirtualized() {
+		ref := c.cell.refs[c.refStart]
+		if advance {
+			c.refStart++
+		}
+		return ref, nil
+	}
 	ref, err := c.peekRefCellAt(0)
 	if err != nil {
 		return nil, err
@@ -105,6 +118,17 @@ func (c *Slice) loadRefCell(advance bool) (*Cell, error) {
 }
 
 func (c *Slice) loadRefInto(dst *Slice, advance bool) error {
+	if c.refStart < c.refEnd && c.trace == nil && !c.cell.IsVirtualized() {
+		ref := c.cell.refs[c.refStart]
+		if advance {
+			c.refStart++
+		}
+		// A child can carry its own trace even when the parent has none.
+		if ref.tryParseOrdinary(dst, ref.Trace()) {
+			return nil
+		}
+		return ref.BeginParseInto(dst)
+	}
 	ref, trace, err := c.refAndTraceAt(0)
 	if err != nil {
 		return err
@@ -321,35 +345,60 @@ func (c *Slice) MustLoadCoins() uint64 {
 }
 
 func (c *Slice) LoadCoins() (uint64, error) {
-	cp := *c
-	ln, err := cp.LoadUInt(4)
-	if err != nil {
-		return 0, err
-	}
-	if ln >= 16 {
-		return 0, ErrTooBigValue
+	left := c.BitsLeft()
+	if left < 4 {
+		return 0, ErrNotEnoughData(int(left), 4)
 	}
 
-	if ln <= 8 {
-		value, err := cp.LoadUInt(uint(ln * 8))
-		if err != nil {
-			return 0, err
+	start := uint(c.bitStart)
+	data := c.cell.data
+	shift := start & 7
+	var word uint64
+	if start/8+8 <= uint(len(data)) {
+		p := data[start/8:]
+		word = binary.BigEndian.Uint64(p) << shift
+		// Four length bits and at most 56 payload bits can cross the
+		// word boundary only at offsets 5, 6 and 7.
+		if shift > 4 && len(p) > 8 {
+			word |= uint64(p[8]) >> (8 - shift)
 		}
-		c.bitStart = cp.bitStart
-		c.refStart = cp.refStart
-		return value, nil
+	} else {
+		word = loadEndingWord(data) << endingWordShift(data, start)
 	}
 
-	value, err := cp.LoadBigUInt(uint(ln * 8))
-	if err != nil {
-		return 0, err
+	// The first four bits give the byte length. At most seven payload
+	// bytes fit in the rest of the window.
+	n := uint(word>>60) * 8
+	if left < 4+n {
+		return 0, ErrNotEnoughData(int(left-4), int(n))
 	}
-	if !value.IsUint64() {
+	if n == 0 {
+		c.bitStart += 4
+		return 0, nil
+	}
+	if n <= 56 {
+		c.bitStart += uint16(4 + n)
+		return word << 4 >> ((64 - n) & 63), nil
+	}
+	return c.loadLongCoins(n, word)
+}
+
+// loadLongCoins reads the low 64 bits after checking any leading bytes.
+func (c *Slice) loadLongCoins(n uint, word uint64) (uint64, error) {
+	start := uint(c.bitStart)
+	data := c.cell.data
+	if n > 64 && word<<4>>((128-n)&63) != 0 {
 		return 0, ErrTooBigValue
 	}
-	c.bitStart = cp.bitStart
-	c.refStart = cp.refStart
-	return value.Uint64(), nil
+	pos := start + 4 + n - 64
+	raw := data[pos/8:]
+	off := pos & 7
+	v := binary.BigEndian.Uint64(raw)
+	if off != 0 {
+		v = v<<off | uint64(raw[8])>>(8-off)
+	}
+	c.bitStart += uint16(n + 4)
+	return v, nil
 }
 
 func (c *Slice) MustLoadBigCoins() *big.Int {
@@ -392,70 +441,121 @@ func (c *Slice) MustPreloadUInt(sz uint) uint64 {
 	return res
 }
 
-func (c *Slice) LoadUInt(sz uint) (uint64, error) {
-	if sz <= 64 {
-		return c.loadUintFast(sz, false)
+func (c *Slice) LoadUInt(sz uint) (uint64, error)    { return c.loadUintFast(sz, false) }
+func (c *Slice) PreloadUInt(sz uint) (uint64, error) { return c.loadUintFast(sz, true) }
+
+// loadExtendedWord reads a field wider than 64 bits. It fits in the
+// requested machine word if every discarded bit is zero (unsigned)
+// or equal to bit 63 of the result (signed). Check before advancing.
+// Restrict the width to 256 bits, or 257 for a signed value.
+func (c *Slice) loadExtendedWord(sz uint, signed, preload bool) (uint64, error) {
+	if sz > 256 && (!signed || sz > 257) {
+		return 0, ErrTooBigSize
+	}
+	if uint(c.bitStart)+sz > uint(c.bitEnd) {
+		left := c.BitsLeft()
+		return 0, ErrNotEnoughData(int(left), int(sz))
 	}
 
-	cp := *c
-	res, err := cp.LoadBigUInt(sz)
-	if err != nil {
-		return 0, err
+	start := uint(c.bitStart)
+	p := c.cell.data[start/8:]
+	skip := start & 7
+	span := sz - 64 + skip
+	q := p[span>>3:]
+	v := binary.BigEndian.Uint64(q)
+	if shift := span & 7; shift != 0 {
+		v = v<<shift | uint64(q[8])>>((-span)&7)
 	}
-	if !res.IsUint64() {
+	var sign uint64
+	if signed {
+		sign = uint64(int64(v) >> 63)
+	}
+	// Every discarded bit has to match the sign bit. The byte order
+	// of a whole word does not matter when testing for all zeros or ones.
+	bad := (binary.BigEndian.Uint64(p) ^ sign) << skip
+	if span > 64 && bad != 0 {
 		return 0, ErrTooBigValue
 	}
-	c.bitStart = cp.bitStart
-	c.refStart = cp.refStart
-	return res.Uint64(), nil
+
+	if span >= 192 {
+		// A signed field can have 193 extension bits plus up to
+		// seven leading bits. At most one byte follows three words.
+		_ = p[24]
+		bad |= (binary.NativeEndian.Uint64(p[8:]) ^ sign) | (binary.NativeEndian.Uint64(p[16:]) ^ sign)
+		bad |= uint64(p[24]^byte(sign)) >> ((25*8 - span) & 15)
+	} else if span <= 64 {
+		bad >>= (-sz) & 63
+	} else {
+		if span > 128 {
+			bad |= binary.NativeEndian.Uint64(p[8:]) ^ sign
+		}
+		bad |= (binary.BigEndian.Uint64(p[(span-1)/64*8:]) ^ sign) >> ((-span) & 63)
+	}
+	if bad != 0 {
+		return 0, ErrTooBigValue
+	}
+	if !preload {
+		c.bitStart = uint16(start + sz)
+	}
+	return v, nil
 }
 
-func (c *Slice) PreloadUInt(sz uint) (uint64, error) {
-	if sz <= 64 {
-		return c.loadUintFast(sz, true)
+// PreloadUInt64Padded reads a big-endian prefix without advancing c.
+// Bits past the current window are zero.
+func (c *Slice) PreloadUInt64Padded() uint64 {
+	n := c.BitsLeft()
+	if n == 0 {
+		return 0
 	}
-
-	res, err := c.PreloadBigUInt(sz)
-	if err != nil {
-		return 0, err
+	start := uint(c.bitStart)
+	data := c.cell.data
+	shift := start & 7
+	var word uint64
+	if start/8+8 < uint(len(data)) {
+		p := data[start/8:]
+		word = binary.BigEndian.Uint64(p)
+		if shift != 0 {
+			word = word<<shift | uint64(p[8])>>(8-shift)
+		}
+	} else {
+		word = loadEndingWord(data) << endingWordShift(data, start)
 	}
-	if !res.IsUint64() {
-		return 0, ErrTooBigValue
+	if n >= 64 {
+		return word
 	}
-	return res.Uint64(), nil
+	return word & (^uint64(0) << ((-n) & 63))
 }
 
 // PreloadUInt16Padded reads a big-endian prefix without advancing c,
 // filling bits beyond the end of the current window with zeroes.
 func (c *Slice) PreloadUInt16Padded() uint16 {
-	if c.bitStart&7 == 0 && c.bitEnd-c.bitStart >= 16 {
-		return binary.BigEndian.Uint16(c.cell.data[c.bitStart/8:])
-	}
-	return c.preloadUInt16Window()
-}
-
-func (c *Slice) preloadUInt16Window() uint16 {
-	n := c.BitsLeft()
+	pos := uint(c.bitStart)
+	n := uint(c.bitEnd) - pos
 	if n == 0 {
 		return 0
 	}
-	start := c.bitStart
-	raw := c.cell.data[start/8:]
-	offset := start & 7
-	if n >= 16 {
-		// The aligned case was handled by PreloadUInt16Padded. A full
-		// unaligned word always spans three bytes in this cell.
-		word := binary.BigEndian.Uint16(raw[:2])
-		return word<<offset | uint16(raw[2])>>(8-offset)
-	}
-	word := uint32(raw[0]) << 16
-	if len(raw) >= 2 {
-		word |= uint32(raw[1]) << 8
-		if len(raw) >= 3 {
-			word |= uint32(raw[2])
+	data := c.cell.data
+	off := int(pos >> 3)
+	shift := pos & 7
+	var v uint16
+	l := len(data)
+	if off+2 < l {
+		p := data[off:]
+		_ = p[2]
+		v = binary.BigEndian.Uint16(p)
+		if shift != 0 {
+			v = v<<shift | uint16(p[2])>>((-shift)&7)
 		}
+	} else if off+1 < l {
+		v = binary.BigEndian.Uint16(data[off:]) << shift
+	} else {
+		v = uint16(data[off]) << (8 + shift)
 	}
-	return uint16(word>>(8-offset)) & (0xffff << (16 - n))
+	// The slice may end before the cell data does.
+	if n < 16 {
+		v &= 0xffff << ((-n) & 15)
+	}
+	return v
 }
 
 func (c *Slice) MustLoadInt(sz uint) int64 {
@@ -467,21 +567,33 @@ func (c *Slice) MustLoadInt(sz uint) int64 {
 }
 
 func (c *Slice) LoadInt(sz uint) (int64, error) {
-	if sz <= 64 {
-		return c.loadIntFast(sz)
+	if sz > 64 {
+		v, err := c.loadExtendedWord(sz, true, false)
+		return int64(v), err
 	}
-
-	cp := *c
-	res, err := cp.LoadBigInt(sz)
-	if err != nil {
-		return 0, err
+	if left := c.BitsLeft(); sz > left {
+		return 0, ErrNotEnoughData(int(left), int(sz))
 	}
-	if !res.IsInt64() {
-		return 0, ErrTooBigValue
+	if sz == 0 {
+		return 0, nil
 	}
-	c.bitStart = cp.bitStart
-	c.refStart = cp.refStart
-	return res.Int64(), nil
+	start := uint(c.bitStart)
+	data := c.cell.data
+	var word uint64
+	shift := start & 7
+	off := start >> 3
+	if int(off) < len(data)-8 {
+		p := data[off:]
+		word = binary.BigEndian.Uint64(p) << shift
+		// Short fields fit in one word even at a nonzero bit offset.
+		if sz > 56 {
+			word |= uint64(p[8]) >> ((8 - shift) & 15)
+		}
+	} else {
+		word = loadEndingWord(data) << endingWordShift(data, start)
+	}
+	c.bitStart += uint16(sz)
+	return int64(word) >> ((64 - sz) & 63), nil
 }
 
 func (c *Slice) MustLoadBoolBit() bool {
@@ -519,114 +631,69 @@ func (c *Slice) MustPreloadBigUInt(sz uint) *big.Int {
 	return r
 }
 
+// loadEndingWord reads the last eight bytes as a big-endian integer.
+// Shorter cells are left-padded with zeros. Two overlapping reads
+// cover 2..7 bytes and stay inside the backing slice.
+func loadEndingWord(data []byte) uint64 {
+	n := len(data)
+	if n >= 8 {
+		return binary.BigEndian.Uint64(data[n-8:])
+	}
+	if n >= 4 {
+		return uint64(binary.BigEndian.Uint32(data[n-4:])) | uint64(binary.BigEndian.Uint32(data))<<((n*8)&31)
+	}
+	if n >= 2 {
+		return uint64(binary.BigEndian.Uint16(data[n-2:])) | uint64(data[0])<<(((n-1)*8)&31)
+	}
+	return uint64(data[0])
+}
+
+// endingWordShift locates start in the last word, including its left
+// padding. The distance to the end of data is in [1,64], so subtracting
+// that distance modulo 64 also handles a start on the word boundary.
+func endingWordShift(data []byte, start uint) uint {
+	return (start - uint(len(data))*8) & 63
+}
+
+// readHighWord returns up to 64 bits at the high end of a word.
+// The caller has checked that the requested field fits the slice.
+func readHighWord(p []byte, shift, n uint) uint64 {
+	v := binary.BigEndian.Uint64(p) << shift
+	if shift+n > 64 {
+		v |= uint64(p[8]) >> ((8 - shift) & 7)
+	}
+	return v
+}
+
 func (c *Slice) loadUintFast(sz uint, preload bool) (uint64, error) {
-	left := c.BitsLeft()
-	if left < sz {
+	if sz > 64 {
+		return c.loadExtendedWord(sz, false, preload)
+	}
+	if left := c.BitsLeft(); left < sz {
 		return 0, ErrNotEnoughData(int(left), int(sz))
 	}
-
 	if sz == 0 {
 		return 0, nil
 	}
-
-	startBit := uint(c.bitStart)
-	if sz == 1 {
-		value := uint64((c.cell.data[startBit/8] >> (7 - (startBit % 8))) & 1)
-		if !preload {
-			c.bitStart++
-		}
-		return value, nil
-	}
-
-	startBitOffset := startBit % 8
-	byteStart := int(startBit / 8)
-
-	// One unaligned big-endian word covers the read whenever the cell has eight
-	// bytes at this position, which replaces the byte loop below.
-	if raw := c.cell.data; len(raw)-byteStart >= 8 {
-		word := binary.BigEndian.Uint64(raw[byteStart:])
-		var value uint64
-		if startBitOffset+sz <= 64 {
-			value = word << startBitOffset >> (64 - sz)
-		} else {
-			value = (word<<startBitOffset | uint64(raw[byteStart+8])>>(8-startBitOffset)) >> (64 - sz)
-		}
-		if !preload {
-			c.bitStart += uint16(sz)
-		}
-		return value, nil
-	}
-
-	bytesNeeded := int((startBitOffset + sz + 7) / 8)
-	data := c.cell.data[byteStart : byteStart+bytesNeeded]
-
-	var value uint64
-	if startBitOffset == 0 && sz%8 == 0 {
-		switch sz {
-		case 8:
-			value = uint64(data[0])
-		case 16:
-			value = uint64(binary.BigEndian.Uint16(data))
-		case 32:
-			value = uint64(binary.BigEndian.Uint32(data))
-		case 64:
-			value = binary.BigEndian.Uint64(data)
-		default:
-			for _, b := range data {
-				value = (value << 8) | uint64(b)
-			}
-		}
-		if !preload {
-			c.bitStart += uint16(sz)
-		}
-		return value, nil
-	}
-
-	if bytesNeeded <= 8 {
-		for _, b := range data {
-			value = (value << 8) | uint64(b)
-		}
-		value >>= uint(bytesNeeded*8) - startBitOffset - sz
-		if sz < 64 {
-			value &= (uint64(1) << sz) - 1
+	start := uint(c.bitStart)
+	data := c.cell.data
+	var word uint64
+	shift := start & 7
+	off := start >> 3
+	if int(off) < len(data)-8 {
+		p := data[off:]
+		word = binary.BigEndian.Uint64(p) << shift
+		// Short fields fit in one word even at a nonzero bit offset.
+		if sz > 56 {
+			word |= uint64(p[8]) >> ((8 - shift) & 15)
 		}
 	} else {
-		for _, b := range data[:8] {
-			value = (value << 8) | uint64(b)
-		}
-		value <<= startBitOffset
-		value |= uint64(data[8] >> (8 - startBitOffset))
-		if sz < 64 {
-			value >>= 64 - sz
-		}
+		word = loadEndingWord(data) << endingWordShift(data, start)
 	}
-
 	if !preload {
 		c.bitStart += uint16(sz)
 	}
-
-	return value, nil
-}
-
-func (c *Slice) loadIntFast(sz uint) (int64, error) {
-	u, err := c.loadUintFast(sz, false)
-	if err != nil {
-		return 0, err
-	}
-
-	if sz == 0 {
-		return 0, nil
-	}
-
-	if sz == 64 {
-		return int64(u), nil
-	}
-
-	signBit := uint64(1) << (sz - 1)
-	if u&signBit != 0 {
-		u |= ^((uint64(1) << sz) - 1)
-	}
-	return int64(u), nil
+	return word >> ((64 - sz) & 63), nil
 }
 
 func (c *Slice) LoadBigUInt(sz uint) (*big.Int, error) {
@@ -666,11 +733,14 @@ func (c *Slice) PreloadBigUIntInto(dst *big.Int, sz uint) error {
 }
 
 func (c *Slice) readBigNumber(sz uint, preload bool) (*big.Int, error) {
-	value := bigint.New()
-	if err := c.readBigNumberInto(value, sz, preload); err != nil {
-		return nil, err
+	if sz <= 64 {
+		v, err := c.loadUintFast(sz, preload)
+		if err != nil {
+			return nil, err
+		}
+		return bigint.FromUint64(v), nil
 	}
-	return value, nil
+	return c.readBigField(sz, preload, false)
 }
 
 func (c *Slice) readBigNumberInto(dst *big.Int, sz uint, preload bool) error {
@@ -682,24 +752,26 @@ func (c *Slice) readBigNumberInto(dst *big.Int, sz uint, preload bool) error {
 		dst.SetUint64(v)
 		return nil
 	}
-
-	var buf [33]byte
-	b := buf[:int((sz+7)/8)]
-	if err := c.loadSliceInto(b, sz, preload); err != nil {
-		return err
+	if left := c.BitsLeft(); left < sz {
+		return ErrNotEnoughData(int(left), int(sz))
 	}
-
-	// Shift partial-byte values down before converting the buffer to an integer.
-	if offset := sz % 8; offset > 0 {
-		for i := len(b) - 1; i >= 0; i-- {
-			b[i] >>= 8 - offset
-			if i > 0 {
-				b[i] += b[i-1] << offset
-			}
+	if (uint(c.bitStart)|sz)&7 == 0 {
+		start := uint(c.bitStart) / 8
+		dst.SetBytes(c.cell.data[start : start+sz/8])
+	} else {
+		count := (sz + bits.UintSize - 1) / bits.UintSize
+		words := dst.Bits()
+		if cap(words) < int(count) {
+			words = make([]big.Word, count)
+		} else {
+			words = words[:count]
 		}
+		readMagnitude(words, c.cell.data, uint(c.bitStart), sz, false)
+		dst.SetBits(words)
 	}
-
-	dst.SetBytes(b)
+	if !preload {
+		c.bitStart += uint16(sz)
+	}
 	return nil
 }
 
@@ -708,23 +780,14 @@ func (c *Slice) LoadBigInt(sz uint) (*big.Int, error) {
 		return nil, ErrTooBigSize
 	}
 	if sz <= 64 {
-		v, err := c.loadIntFast(sz)
+		v, err := c.LoadInt(sz)
 		if err != nil {
 			return nil, err
 		}
 		return bigint.FromInt64(v), nil
 	}
 
-	u, err := c.readBigNumber(sz, false)
-	if err != nil {
-		return nil, err
-	}
-
-	if u.Bit(int(sz-1)) != 0 {
-		return u.Sub(u, new(big.Int).Lsh(bigIntOne, sz)), nil
-	}
-
-	return u, nil
+	return c.readBigField(sz, false, true)
 }
 
 func (c *Slice) PreloadBigInt(sz uint) (*big.Int, error) {
@@ -840,6 +903,22 @@ func (c *Slice) loadSlice(sz uint, preload bool) ([]byte, error) {
 		return []byte{}, nil
 	}
 
+	// Reject a short source before allocating the result.
+	if left := c.BitsLeft(); left < sz {
+		return nil, ErrNotEnoughData(int(left), int(sz))
+	}
+
+	start := uint(c.bitStart)
+	if (start|sz)&7 == 0 {
+		n := int(sz / 8)
+		data := c.cell.data[start/8:][:n]
+		dst := make([]byte, n)
+		copy(dst, data)
+		if !preload {
+			c.bitStart += uint16(sz)
+		}
+		return dst, nil
+	}
 	loadedData := make([]byte, int((sz+7)/8))
 	if err := c.loadSliceInto(loadedData, sz, preload); err != nil {
 		return nil, err
@@ -866,41 +945,105 @@ func (c *Slice) loadSliceInto(loadedData []byte, sz uint, preload bool) error {
 	startBitOffset := startBit % 8
 	data := c.cell.data[startBit/8:]
 	loadedData = loadedData[:outLen]
+	if !preload {
+		c.bitStart += uint16(sz)
+	}
 
 	if startBitOffset == 0 {
 		copy(loadedData, data[:outLen])
+	} else if outLen == 1 {
+		v := data[0] << startBitOffset
+		if startBitOffset+sz > 8 {
+			v |= data[1] >> ((8 - startBitOffset) & 7)
+		}
+		loadedData[0] = v
+	} else if outLen == 2 {
+		v := binary.BigEndian.Uint16(data) << startBitOffset
+		if startBitOffset+sz > 16 {
+			v |= uint16(data[2]) >> ((8 - startBitOffset) & 7)
+		}
+		binary.BigEndian.PutUint16(loadedData, v)
+	} else if outLen > 8 && outLen <= 16 && sz&7 == 0 {
+		dst, src, shift, l := loadedData, data, startBitOffset, outLen
+		// Read both ends before writing, including for an in-place shift.
+		// If the halves overlap, the second half replaces the carry byte
+		// at the end of the first. Otherwise the next word supplies it.
+		x0 := binary.BigEndian.Uint64(src)
+		x1 := binary.BigEndian.Uint64(src[l-8:])
+		back := (-shift) & 63
+		y0 := x0<<shift | x1>>back
+		y1 := x1 << shift
+		y1 |= uint64(src[l]) >> ((-shift) & 7)
+		binary.BigEndian.PutUint64(dst, y0)
+		binary.BigEndian.PutUint64(dst[l-8:], y1)
+		return nil
+	} else if outLen == 32 {
+		_ = data[31]
+		_ = loadedData[31]
+		last := readHighWord(data[24:], startBitOffset, sz-192)
+		binary.BigEndian.PutUint64(loadedData, shiftedFull(data, startBitOffset))
+		binary.BigEndian.PutUint64(loadedData[8:], shiftedFull(data[8:], startBitOffset))
+		binary.BigEndian.PutUint64(loadedData[16:], shiftedFull(data[16:], startBitOffset))
+		binary.BigEndian.PutUint64(loadedData[24:], last)
+	} else if outLen == 8 {
+		binary.BigEndian.PutUint64(loadedData, readHighWord(data, startBitOffset, sz))
+	} else if outLen < 8 {
+		var v uint64
+		if len(data) >= 8 {
+			v = binary.BigEndian.Uint64(data)
+		} else {
+			v = loadShortWord(data)
+		}
+		v <<= startBitOffset
+		if outLen >= 4 {
+			binary.BigEndian.PutUint32(loadedData, uint32(v>>32))
+			binary.BigEndian.PutUint32(loadedData[outLen-4:], uint32(v>>uint((8-outLen)*8)))
+		} else {
+			binary.BigEndian.PutUint16(loadedData, uint16(v>>48))
+			loadedData[2] = byte(v >> 40)
+		}
 	} else {
-		shift := uint8(startBitOffset)
-		invShift := uint8(8 - startBitOffset)
-		last := outLen - 1
-		sourceBytesNeeded := int((startBitOffset + sz + 7) / 8)
-
-		// word-wise path: each step consumes 8 source bytes plus one byte of
-		// lookahead; intermediate bytes use the same formula as the tail loop
-		i := 0
-		for ; i+8 <= outLen && i+9 <= sourceBytesNeeded; i += 8 {
-			v := binary.BigEndian.Uint64(data[i:])<<shift | uint64(data[i+8])>>invShift
-			binary.BigEndian.PutUint64(loadedData[i:], v)
+		dst, src, shift, n := loadedData, data, startBitOffset, sz
+		end := len(dst) - 8
+		tail := dst[end:]
+		last := binary.BigEndian.Uint64(src[end:]) << shift
+		if len(src) > len(dst) {
+			last |= uint64(src[len(dst)]) >> ((-shift) & 7)
 		}
-
-		for ; i < last; i++ {
-			loadedData[i] = data[i]<<shift | data[i+1]>>invShift
+		last &= ^uint64(0) << (-n & 7)
+		// The final word may overlap the first one. Load both before storing.
+		if end > 0 && end <= 7 {
+			first := binary.BigEndian.Uint64(src) << shift
+			binary.BigEndian.PutUint64(dst, first)
+			binary.BigEndian.PutUint64(tail, last)
+			return nil
 		}
-
-		if i == last {
-			loadedData[last] = data[last] << shift
-			if sourceBytesNeeded > outLen {
-				loadedData[last] |= data[last+1] >> invShift
+		if &dst[0] == &src[0] {
+			for len(dst) > 8 {
+				binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(src)<<shift|uint64(src[8])>>((-shift)&7))
+				dst, src = dst[8:], src[8:]
+			}
+		} else {
+			// The following word replaces the incomplete byte of this word.
+			for len(dst) > 28 {
+				_ = src[28]
+				binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(src)<<shift)
+				binary.BigEndian.PutUint64(dst[7:], binary.BigEndian.Uint64(src[7:])<<shift)
+				binary.BigEndian.PutUint64(dst[14:], binary.BigEndian.Uint64(src[14:])<<shift)
+				binary.BigEndian.PutUint64(dst[21:], binary.BigEndian.Uint64(src[21:])<<shift)
+				dst, src = dst[28:], src[28:]
+			}
+			for len(dst) > 8 {
+				binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(src)<<shift)
+				dst, src = dst[7:], src[7:]
 			}
 		}
+		binary.BigEndian.PutUint64(tail, last)
+		return nil
 	}
 
 	if rem := sz % 8; rem != 0 {
 		loadedData[outLen-1] &= byte(0xFF << (8 - rem))
-	}
-
-	if !preload {
-		c.bitStart += uint16(sz)
 	}
 
 	return nil
@@ -915,6 +1058,30 @@ func (c *Slice) MustLoadAddr() *address.Address {
 }
 
 func (c *Slice) LoadAddr() (*address.Address, error) {
+	// A full addr_std without anycast has an 11-bit header and 256 bits
+	// of data. Short inputs keep the individual reads and error positions.
+	if c.BitsLeft() >= 267 {
+		header := binary.BigEndian.Uint32(c.cell.data[c.bitStart/8:]) << (c.bitStart % 8) >> 21
+		if header>>8 == 0b100 {
+			addr, data := address.NewStdAddressBuffer(0, byte(header))
+			start := c.bitStart + 11
+			p := c.cell.data[start/8:]
+			shift := uint(start & 7)
+			if shift == 0 {
+				*(*[32]byte)(data) = *(*[32]byte)(p)
+			} else {
+				_ = data[31]
+				_ = p[32]
+				binary.BigEndian.PutUint64(data, shiftedFull(p, shift))
+				binary.BigEndian.PutUint64(data[8:], shiftedFull(p[8:], shift))
+				binary.BigEndian.PutUint64(data[16:], shiftedFull(p[16:], shift))
+				binary.BigEndian.PutUint64(data[24:], shiftedFull(p[24:], shift))
+			}
+			c.bitStart = start + 256
+			return addr, nil
+		}
+	}
+
 	typ, err := c.LoadUInt(2)
 	if err != nil {
 		return nil, err

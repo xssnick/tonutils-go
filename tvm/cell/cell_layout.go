@@ -19,6 +19,7 @@ const (
 // to a dedicated slot since Type(0xFF)+1 would wrap to the unresolved marker.
 const (
 	cellTypeCacheNone    uint8 = 0
+	cellTypeCachePruned        = uint8(PrunedCellType) + 1
 	cellTypeCacheUnknown uint8 = 6
 )
 
