@@ -2,7 +2,6 @@ package tvm
 
 import (
 	"bytes"
-	"errors"
 	"math/big"
 	"testing"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	vmcore "github.com/xssnick/tonutils-go/tvm/vm"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 // A persisted storage dictionary must be updated through its authenticated
@@ -75,9 +75,14 @@ func TestStorageStatRequiresBoundProofForPersistedDictionary(t *testing.T) {
 
 	runBuild := func(bound *cell.Cell) (*builtTransactionAccount, error) {
 		prepared := prepare(tlb.StorageExtraInfo{DictHash: trueDict.Hash()}, oldUsage.cells, oldUsage.bits)
+		if bound != nil {
+			if err := transactionBindAccountStorageStat(&prepared.runtime, bound, cfg); err != nil {
+				t.Fatalf("bind storage dictionary: %v", err)
+			}
+		}
 		return buildTransactionAccountCell(
 			&prepared.runtime, tlb.AccountStatusActive, big.NewInt(1_000_000_000),
-			nil, 2, now, nil, code, newData, nil, nil, false, cfg, bound, nil,
+			nil, 2, now, nil, code, newData, nil, nil, false, cfg, vmcore.LoadedCells{},
 		)
 	}
 
@@ -85,12 +90,10 @@ func TestStorageStatRequiresBoundProofForPersistedDictionary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("control build with the full dict: %v", err)
 	}
-	if control.storageStatRecomputed {
-		t.Fatal("control build reported a recompute with the full dict bound")
-	}
 	if control.storageStat == nil {
 		t.Fatal("control build produced no storage dict")
 	}
+	controlDict := control.storageStat.dict.AsCell()
 
 	// The direct walk of the new state and the incremental update of the old
 	// dict must be the same function.
@@ -98,7 +101,7 @@ func TestStorageStatRequiresBoundProofForPersistedDictionary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("direct build without a bound dict: %v", err)
 	}
-	if !bytes.Equal(direct.storageStat.Hash(), control.storageStat.Hash()) ||
+	if !bytes.Equal(direct.storageStat.dict.AsCell().Hash(), controlDict.Hash()) ||
 		!bytes.Equal(direct.cell.Hash(), control.cell.Hash()) {
 		t.Fatal("direct walk and incremental update disagree, the control proves nothing")
 	}
@@ -135,22 +138,19 @@ func TestStorageStatRequiresBoundProofForPersistedDictionary(t *testing.T) {
 		}
 
 		built, err := runBuild(virtual)
-		if errors.Is(err, cell.ErrDictHasSpecialCells) {
+		if code, ok := vmerr.ErrorCode(err); ok && code == vmerr.CodeVirtualization {
 			rejected++
 			continue
 		}
 		if err != nil {
 			t.Fatalf("prune %x: unexpected build error: %v", excluded, err)
 		}
-		if !bytes.Equal(built.storageStat.Hash(), control.storageStat.Hash()) {
+		if builtDict := built.storageStat.dict.AsCell(); !bytes.Equal(builtDict.Hash(), controlDict.Hash()) {
 			t.Fatalf("prune %x: storage dict %x differs from control %x",
-				excluded, built.storageStat.Hash(), control.storageStat.Hash())
+				excluded, builtDict.Hash(), controlDict.Hash())
 		}
 		if !bytes.Equal(built.cell.Hash(), control.cell.Hash()) {
 			t.Fatalf("prune %x: account cell diverged from control", excluded)
-		}
-		if built.storageStatRecomputed {
-			t.Fatalf("prune %x: persisted dictionary was recomputed from an insufficient proof", excluded)
 		}
 		accepted++
 	}

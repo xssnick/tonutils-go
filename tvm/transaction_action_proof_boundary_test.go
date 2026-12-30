@@ -603,29 +603,21 @@ func TestTransactionAccountStorageStatProofBoundary(t *testing.T) {
 
 	// A cell whose last reference goes away is loaded as well, to release its
 	// children.
-	stat, err := transactionInitAccountStorageStat(dict, virtual, tlb.StorageUsed{
+	used := tlb.StorageUsed{
 		CellsUsed: new(big.Int).SetUint64(full.cells),
 		BitsUsed:  new(big.Int).SetUint64(full.bits),
-	}, dict.Hash(), true)
-	if err != nil || stat == nil {
-		t.Fatalf("init storage stat: %v", err)
 	}
+	stat := transactionBoundStorageStat(t, dict, virtual, used)
 	emptied := cell.BeginCell().MustStoreRef(code).MustStoreRef(cell.BeginCell().MustStoreUInt(0xBEEF, 16).EndCell()).EndCell()
-	_, _, err = stat.replaceStorage(emptied)
+	_, err = stat.replaceStorage(emptied)
 	assertProofBoundaryError(t, err)
 
 	// A cell the dictionary already knows is not loaded: the same update over
 	// a proof that prunes only what stays is the update of the full state.
-	stat, err = transactionInitAccountStorageStat(dict, virtual, tlb.StorageUsed{
-		CellsUsed: new(big.Int).SetUint64(full.cells),
-		BitsUsed:  new(big.Int).SetUint64(full.bits),
-	}, dict.Hash(), true)
-	if err != nil || stat == nil {
-		t.Fatalf("init storage stat: %v", err)
-	}
+	stat = transactionBoundStorageStat(t, dict, virtual, used)
 	virtualData := virtual.MustPeekRef(1)
 	recoded := cell.BeginCell().MustStoreRef(cell.BeginCell().MustStoreUInt(0xC0DF, 16).EndCell()).MustStoreRef(virtualData).EndCell()
-	kept, _, err := stat.replaceStorage(recoded)
+	kept, err := stat.replaceStorage(recoded)
 	if err != nil {
 		t.Fatalf("update that keeps the pruned subtree: %v", err)
 	}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 func TestV18ExternalMessageStorageLimitAndStateInit(t *testing.T) {
@@ -136,7 +137,7 @@ func TestV18FormerGovernanceAccountRecountsUnchangedState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	built, err := buildTransactionAccountCell(&p.runtime, tlb.AccountStatusActive, big.NewInt(1000), nil, 2, 0, nil, code, data, nil, nil, false, transactionTestConfigWithGlobalVersion(t, 18), nil, nil)
+	built, err := buildTransactionAccountCell(&p.runtime, tlb.AccountStatusActive, big.NewInt(1000), nil, 2, 0, nil, code, data, nil, nil, false, transactionTestConfigWithGlobalVersion(t, 18), vm.LoadedCells{})
 	if err != nil {
 		t.Fatal(err)
 	}

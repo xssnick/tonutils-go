@@ -326,13 +326,12 @@ func TestTVMCrossEmulatorTransactionAnycastFrozenHashUsesOriginalAddress(t *test
 			})
 			secondLT := transactionTestLogicalTime + 10
 			secondParams := testTxParams{
-				Address:            exactAddr,
-				Now:                now,
-				BlockLT:            secondLT,
-				LogicalTime:        secondLT,
-				RandSeed:           append([]byte(nil), tonopsTestSeed...),
-				ConfigRoot:         configRoot,
-				AccountStorageStat: goRes.AccountStorageStat,
+				Address:     exactAddr,
+				Now:         now,
+				BlockLT:     secondLT,
+				LogicalTime: secondLT,
+				RandSeed:    append([]byte(nil), tonopsTestSeed...),
+				ConfigRoot:  configRoot,
 			}
 			block, err := secondParams.blockContext()
 			if err != nil {

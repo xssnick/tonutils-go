@@ -2,7 +2,6 @@ package tvm
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"testing"
 
@@ -10,6 +9,7 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	vmcore "github.com/xssnick/tonutils-go/tvm/vm"
+	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
 
 // C++ compute_state materializes the storage dictionary only when its hash
@@ -113,8 +113,8 @@ func TestTransactionStorageStatProofRequirement(t *testing.T) {
 				if err != nil {
 					t.Fatalf("full dictionary: %v", err)
 				}
-				if !full.Accepted || full.TransactionCell == nil || full.NextAccount == nil || full.StorageStatRecomputed {
-					t.Fatal("full dictionary must commit without recovery")
+				if !full.Accepted || full.TransactionCell == nil || full.NextAccount == nil {
+					t.Fatal("full dictionary must commit")
 				}
 				nextCells := full.NextAccount.runtime.storageInfo.StorageUsed.CellsUsed.Uint64()
 				if usage.cells != uint64(tc.depth+5) || nextCells != uint64(tc.depth+4) {
@@ -138,15 +138,12 @@ func TestTransactionStorageStatProofRequirement(t *testing.T) {
 					t.Fatalf("omitted dictionary: %v", err)
 				}
 				compare(direct)
-				if direct.StorageStatRecomputed {
-					t.Fatal("omitted dictionary must not report proof recovery")
-				}
 
 				result, err := run(partial)
 				requiresHash := version >= 11 && tc.workchain == 0 && nextCells >= uint64(tc.threshold)
 				if requiresHash {
-					if !errors.Is(err, cell.ErrDictHasSpecialCells) {
-						t.Fatalf("insufficient persisted-dictionary proof: got %v, want %v", err, cell.ErrDictHasSpecialCells)
+					if code, ok := vmerr.ErrorCode(err); !ok || code != vmerr.CodeVirtualization {
+						t.Fatalf("insufficient persisted-dictionary proof: got %v, want a virtualization error", err)
 					}
 					return
 				}
@@ -154,8 +151,13 @@ func TestTransactionStorageStatProofRequirement(t *testing.T) {
 					t.Fatalf("non-persisted dictionary: %v", err)
 				}
 				compare(result)
-				if !result.StorageStatRecomputed {
-					t.Fatal("partial dictionary did not exercise recovery")
+				stat := result.NextAccount.runtime.storageStat
+				if result.AccountStorageStat != nil || stat == nil || !stat.dirty {
+					t.Fatal("dictionary changes were not deferred")
+				}
+				_, err = stat.child(nil).materialize()
+				if code, ok := vmerr.ErrorCode(err); !ok || code != vmerr.CodeVirtualization {
+					t.Fatalf("the proof covers the deferred changes, so nothing was exercised: %v", err)
 				}
 			})
 		}

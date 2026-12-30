@@ -8,6 +8,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 func TestFinalAccountExtraCurrencyBudget(t *testing.T) {
@@ -22,7 +23,7 @@ func TestFinalAccountExtraCurrencyBudget(t *testing.T) {
 				}
 				acc := &transactionRuntimeAccount{addr: tonopsTestAddr}
 				_, err := buildTransactionAccountCell(acc, tlb.AccountStatusUninit, big.NewInt(1000), extra,
-					1, 1, nil, nil, nil, nil, nil, false, transactionTestConfigWithGlobalVersion(t, 13), nil, nil)
+					1, 1, nil, nil, nil, nil, nil, false, transactionTestConfigWithGlobalVersion(t, 13), vm.LoadedCells{})
 				if count <= 512 {
 					if err != nil {
 						t.Fatal(err)
@@ -47,7 +48,7 @@ func TestFinalAccountBudgetKeepsStateInitOpaque(t *testing.T) {
 	}
 	acc := &transactionRuntimeAccount{addr: tonopsTestAddr}
 	_, err := buildTransactionAccountCell(acc, tlb.AccountStatusActive, big.NewInt(1000), transactionHistoricalBudgetCurrencies(t, 512),
-		1, 1, nil, payload, payload, libs, nil, false, transactionTestConfigWithGlobalVersion(t, 13), nil, nil)
+		1, 1, nil, payload, payload, libs, nil, false, transactionTestConfigWithGlobalVersion(t, 13), vm.LoadedCells{})
 	if err != nil {
 		t.Fatalf("opaque code/data/library payload consumed the Account validation budget: %v", err)
 	}

@@ -297,7 +297,6 @@ func historicalReplayAccount(t *testing.T, ctx *BlockContext, account historical
 		t.Fatal(err)
 	}
 	previous := &initial
-	var storageStat *cell.Cell
 	for _, witness := range account.Txs {
 		tx := witness.Tx
 		if !bytes.Equal(previous.Account.Hash(0), tx.StateUpdate.OldHash) ||
@@ -305,7 +304,6 @@ func historicalReplayAccount(t *testing.T, ctx *BlockContext, account historical
 			t.Fatalf("invalid pre-state or previous transaction chain at LT %d", tx.LT)
 		}
 		options.LogicalTime = int64(tx.LT)
-		options.AccountStorageStat = storageStat
 		var result *TransactionExecutionResult
 		var compute tlb.ComputePhase
 		switch description := tx.Description.(type) {
@@ -377,7 +375,7 @@ func historicalReplayAccount(t *testing.T, ctx *BlockContext, account historical
 			t.Fatalf("historical replay mismatch LT=%d: transaction got=%x want=%x; account got=%x want=%x",
 				tx.LT, result.TransactionCell.Hash(0), witness.Cell.Hash(0), next.Account.Hash(0), tx.StateUpdate.NewHash)
 		}
-		current, previous, storageStat = result.NextAccount, next, result.AccountStorageStat
+		current, previous = result.NextAccount, next
 	}
 	if !bytes.Equal(previous.Account.Hash(0), account.FinalHash) {
 		t.Fatal("final account-block hash mismatch")

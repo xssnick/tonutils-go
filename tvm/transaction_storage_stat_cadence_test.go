@@ -81,13 +81,19 @@ func TestBoundStorageStatSurvivesDipBelowThreshold(t *testing.T) {
 	build := func(t *testing.T, bound *cell.Cell) *builtTransactionAccount {
 		t.Helper()
 		prepared, boundTo := prepareDipped(t)
-		// Bind the dictionary the way this executor's own previous transaction
+		// Carry the dictionary the way this executor's own previous transaction
 		// leaves it: for exactly this storage cell, with no dict hash to lean on.
-		prepared.runtime.accountStorageStat = bound
-		prepared.runtime.statBoundTo = boundTo.HashKey()
+		stat, err := transactionInitAccountStorageStat(bound, boundTo, tlb.StorageUsed{
+			CellsUsed: new(big.Int).SetUint64(usage.cells),
+			BitsUsed:  new(big.Int).SetUint64(usage.bits),
+		})
+		if err != nil {
+			t.Fatalf("init dipped storage stat: %v", err)
+		}
+		prepared.runtime.storageStat = stat
 		built, err := buildTransactionAccountCell(
 			&prepared.runtime, tlb.AccountStatusActive, big.NewInt(1_000_000_000),
-			nil, 2, now, nil, code, grownData, nil, nil, false, cfg, bound, nil,
+			nil, 2, now, nil, code, grownData, nil, nil, false, cfg, vmcore.LoadedCells{},
 		)
 		if err != nil {
 			t.Fatalf("build grown account: %v", err)
@@ -116,12 +122,8 @@ func TestBoundStorageStatSurvivesDipBelowThreshold(t *testing.T) {
 	if built.storageStat == nil {
 		t.Fatal("the grown transaction produced no storage dictionary")
 	}
-	if !bytes.Equal(built.storageStat.Hash(), truth.Hash()) {
-		t.Fatalf("carried dictionary %x differs from the direct walk %x",
-			built.storageStat.Hash(), truth.Hash())
-	}
-	if !built.storageStatBound {
-		t.Fatal("the carried dictionary lost its binding")
+	if carried := built.storageStat.dict.AsCell(); !bytes.Equal(carried.Hash(), truth.Hash()) {
+		t.Fatalf("carried dictionary %x differs from the direct walk %x", carried.Hash(), truth.Hash())
 	}
 }
 

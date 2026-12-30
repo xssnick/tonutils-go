@@ -7,6 +7,7 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 // storageStatBindingData builds a contract data cell holding a dictionary with
@@ -120,123 +121,75 @@ func storageStatBindingNextStorage(t *testing.T, payload uint64, chain int, newL
 }
 
 // storageStatBindingInfo runs the storage-info step for a changed state, which
-// is the branch that either applies the carried stat incrementally or falls
-// back to a full recompute.
-func storageStatBindingInfo(t *testing.T, acc *PreparedAccount, newStorage *cell.Cell, carried *cell.Cell) (transactionUsage, *cell.Cell, bool) {
+// either applies the stat the account carries incrementally or counts the state
+// from scratch.
+func storageStatBindingInfo(t *testing.T, acc *PreparedAccount, newStorage *cell.Cell) (transactionUsage, *transactionAccountStorageStat) {
 	t.Helper()
 
 	runtime := acc.runtime
-	usage, _, _, next, bound, err := transactionAccountStorageInfo(&runtime, newStorage, emptyPreparedTestConfig(), carried, nil)
+	usage, _, next, err := transactionAccountStorageInfo(&runtime, newStorage, emptyPreparedTestConfig(), vm.LoadedCells{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return usage, next, bound
+	return usage, next
 }
 
 // The incremental path must produce byte-identical results to the full
 // recompute -- that recompute is the one already checked against the C++
 // emulator, so equality is what carries the parity guarantee over.
-func TestStorageStatBoundHintMatchesFullRecompute(t *testing.T) {
-	// Above the storage-dict threshold, where the incremental path is enabled.
+func TestStorageStatIncrementalMatchesFullRecompute(t *testing.T) {
+	// Above the storage-dict threshold, where the account keeps its stat.
 	const chain = 40
 	acc, _ := storageStatBindingAccountSized(t, 1, chain)
 	next := storageStatBindingNextStorage(t, 1, chain, 0xDD)
 
-	wantUsage, wantDict, wantBound := storageStatBindingInfo(t, acc, next, nil)
-	if !wantBound {
-		t.Fatal("a freshly computed stat must be reported as bound")
+	wantUsage, wantStat := storageStatBindingInfo(t, acc, next)
+	if wantStat == nil {
+		t.Fatal("a freshly counted state above the threshold must keep its stat")
 	}
-
-	// Feed the account's own stat back in with the binding the executor sets.
-	bound := acc
-	statRoot := bound.runtime.storageCellForStat
-	if statRoot == nil {
-		statRoot = bound.runtime.storageCell
-	}
-	if statRoot == nil {
-		t.Skip("account has no storage cell to bind to")
-	}
-	_, carried, err := transactionComputeAccountStorageStat(statRoot, 0)
+	wantDict, err := wantStat.child(nil).materialize()
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound.runtime.statBoundTo = statRoot.HashKey()
 
-	gotUsage, gotDict, gotBound := storageStatBindingInfo(t, bound, next, carried)
-	if !gotBound {
-		t.Fatal("a bound stat must stay bound after being applied")
+	ctx := &BlockContext{cfg: emptyPreparedTestConfig()}
+	if _, err = ctx.ComputeAccountStorageStat(acc); err != nil {
+		t.Fatal(err)
 	}
+	gotUsage, gotStat := storageStatBindingInfo(t, acc, next)
 	if gotUsage != wantUsage {
 		t.Fatalf("incremental usage = %+v, want %+v (full recompute)", gotUsage, wantUsage)
+	}
+	gotDict, err := gotStat.child(nil).materialize()
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !transactionCellEqual(gotDict, wantDict) {
 		t.Fatal("incremental storage stat dictionary does not match full recompute")
 	}
 }
 
-// A stat that this executor did not bind to exactly this state must be ignored,
-// otherwise a caller could hand back a stale or foreign dictionary and get a
-// wrong storage_used -- and therefore a wrong storage fee.
-func TestStorageStatUnboundHintIsIgnored(t *testing.T) {
-	const chain = 40
-	acc, _ := storageStatBindingAccountSized(t, 1, chain)
-	other, _ := storageStatBindingAccountSized(t, 7, chain)
-	next := storageStatBindingNextStorage(t, 1, chain, 0xDD)
-
-	wantUsage, wantDict, _ := storageStatBindingInfo(t, acc, next, nil)
-
-	// A dictionary describing a different account state, offered without a
-	// binding: it must be dropped, not applied.
-	foreignRoot := other.runtime.storageCell
-	_, foreign, err := transactionComputeAccountStorageStat(foreignRoot, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	gotUsage, gotDict, _ := storageStatBindingInfo(t, acc, next, foreign)
-	if gotUsage != wantUsage {
-		t.Fatalf("unbound hint changed the usage: got %+v, want %+v", gotUsage, wantUsage)
-	}
-	if !transactionCellEqual(gotDict, wantDict) {
-		t.Fatal("unbound hint changed the storage stat dictionary")
-	}
-
-	// The same dictionary with a binding that names a different state is also
-	// rejected: the binding is checked against the state, not merely present.
-	stale := acc
-	stale.runtime.statBoundTo = foreignRoot.HashKey()
-	staleUsage, staleDict, _ := storageStatBindingInfo(t, stale, next, foreign)
-	if staleUsage != wantUsage {
-		t.Fatalf("stale binding changed the usage: got %+v, want %+v", staleUsage, wantUsage)
-	}
-	if !transactionCellEqual(staleDict, wantDict) {
-		t.Fatal("stale binding changed the storage stat dictionary")
-	}
-}
-
 func BenchmarkStorageStatIncrementalVsRecompute(b *testing.B) {
 	t := &testing.T{}
+	ctx := &BlockContext{cfg: emptyPreparedTestConfig()}
 	for _, chain := range []int{3, 40, 400, 2000} {
 		acc, _ := storageStatBindingAccountSized(t, 1, chain)
 		next := storageStatBindingNextStorage(t, 1, chain, 0xDD)
-		statRoot := acc.runtime.storageCell
-		_, carried, err := transactionComputeAccountStorageStat(statRoot, 0)
-		if err != nil {
+		bound := *acc
+		if _, err := ctx.ComputeAccountStorageStat(&bound); err != nil {
 			b.Fatal(err)
 		}
-		bound := acc
-		bound.runtime.statBoundTo = statRoot.HashKey()
 
 		b.Run("cells="+itoa(chain)+"/recompute", func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				storageStatBindingInfo(t, acc, next, nil)
+				storageStatBindingInfo(t, acc, next)
 			}
 		})
 		b.Run("cells="+itoa(chain)+"/incremental", func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				storageStatBindingInfo(t, bound, next, carried)
+				storageStatBindingInfo(t, &bound, next)
 			}
 		})
 	}

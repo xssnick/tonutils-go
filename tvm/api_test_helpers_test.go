@@ -38,7 +38,6 @@ type testTxParams struct {
 	Gas                         vm.Gas
 	SignatureCheckAlwaysSucceed bool
 	BuildProof                  bool
-	AccountStorageStat          *cell.Cell
 	TraceHook                   vm.TraceHook
 }
 
@@ -68,7 +67,6 @@ func (p testTxParams) txOptions() TransactionOptions {
 		LogicalTimeUint64:           p.LogicalTimeUint64,
 		RandSeed:                    p.AccountRandSeed,
 		Gas:                         p.Gas,
-		AccountStorageStat:          p.AccountStorageStat,
 		BuildProof:                  p.BuildProof,
 		SignatureCheckAlwaysSucceed: p.SignatureCheckAlwaysSucceed,
 		TraceHook:                   p.TraceHook,

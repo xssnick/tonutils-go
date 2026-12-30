@@ -146,7 +146,7 @@ func TestHistoricalReplayActionWitnesses(t *testing.T) {
 									next.LastTransLT != witness.Tx.LT || !bytes.Equal(next.LastTransHash, witness.Cell.Hash(0)) {
 									t.Fatal("modern preceding transaction mismatch")
 								}
-								current, options.AccountStorageStat = result.NextAccount, result.AccountStorageStat
+								current = result.NextAccount
 								continue
 							}
 							if tc.modernRejected {

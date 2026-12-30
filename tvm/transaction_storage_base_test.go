@@ -15,15 +15,16 @@ func TestComputedStorageBaseReplay(t *testing.T) {
 		t.Run(fmt.Sprintf("State%d", i), func(t *testing.T) {
 			sample := prepareStateReplay(t, fixture, false)
 			cold := *sample.account
-			if cold.runtime.storageStatEntries != nil {
-				t.Fatal("unexpected storage index before explicit computation")
+			if cold.runtime.storageStat != nil {
+				t.Fatal("unexpected storage stat before explicit computation")
 			}
 			root, err := sample.ctx.ComputeAccountStorageStat(sample.account)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if root == nil || sample.account.runtime.storageStatEntries == nil {
-				t.Fatal("missing storage index for large bound account")
+			base := sample.account.runtime.storageStat
+			if root == nil || base == nil || !base.complete || len(base.layers) != 1 {
+				t.Fatal("missing storage counts for a large account")
 			}
 			machine := NewTVM()
 			var start uint64
@@ -44,16 +45,13 @@ func TestComputedStorageBaseReplay(t *testing.T) {
 				if step == 0 {
 					start = a.StartLT
 				}
-				if b.NextAccount.runtime.storageStatEntries != nil {
-					t.Fatal("storage index leaked to next account")
-				}
 				if a.TransactionCell.HashKey() != b.TransactionCell.HashKey() ||
 					a.NextAccount.ShardAccountCell().HashKey() != b.NextAccount.ShardAccountCell().HashKey() ||
-					!transactionCellEqual(a.AccountStorageStat, b.AccountStorageStat) ||
-					a.StorageStatRecomputed != b.StorageStatRecomputed || a.StartLT != b.StartLT || a.EndLT != b.EndLT ||
+					!transactionCellEqual(transactionStorageStatDict(t, a.NextAccount), transactionStorageStatDict(t, b.NextAccount)) ||
+					a.StartLT != b.StartLT || a.EndLT != b.EndLT ||
 					a.Gas != b.Gas || a.GasUsed != b.GasUsed || a.ExitCode != b.ExitCode || a.Steps != b.Steps ||
 					a.Accepted != b.Accepted || len(a.OutMessages) != len(b.OutMessages) {
-					t.Fatalf("full walk and prepared storage index diverged at %d", step)
+					t.Fatalf("full walk and prepared storage counts diverged at %d", step)
 				}
 				for j, out := range a.OutMessages {
 					if b.OutMessages[j].Cell.HashKey() != out.Cell.HashKey() {
@@ -66,11 +64,14 @@ func TestComputedStorageBaseReplay(t *testing.T) {
 				seen[b.TransactionCell.HashKey()] = true
 			}
 			proof, _, err := sample.account.runtimeForExecution(true)
-			if err != nil || proof.storageStatEntries != nil || proof.accountStorageStat != root {
-				t.Fatalf("proof execution must use the original walk: %v", err)
+			if err != nil || proof.storageStat == nil || proof.storageStat.roots[0].Trace() == nil {
+				t.Fatalf("proof execution does not record the walks of the state: %v", err)
 			}
-			if cold.runtime.storageStatEntries != nil || cold.runtime.accountStorageStat != nil || cold.runtime.statBoundTo != (cell.Hash{}) {
-				t.Fatal("unbound executions prepared a storage index")
+			if sample.account.runtime.storageStat != base || base.roots[0].Trace() != nil {
+				t.Fatal("proof execution changed the stat of the prepared account")
+			}
+			if cold.runtime.storageStat != nil {
+				t.Fatal("executions without a stat prepared one for their account")
 			}
 		})
 	}
@@ -121,11 +122,10 @@ func TestComputedStorageBaseChanges(t *testing.T) {
 			next = cell.BeginCell().MustStoreRef(build(500+i, 5))
 		}
 		nextCell := next.EndCell()
-		checker, err := newTransactionAccountStateLimitChecker(&account.runtime, ctx.cfg)
-		if err != nil || checker.stat.baseEntries == nil {
-			t.Fatalf("change %d: missing storage index: %v", i, err)
+		if !account.runtime.storageStat.complete {
+			t.Fatalf("change %d: missing storage counts", i)
 		}
-		got, root, err := checker.stat.replaceStorage(nextCell)
+		got, root, err := transactionReplaceStorageStat(account.runtime.storageStat.child(nil), nextCell)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -139,57 +139,47 @@ func TestComputedStorageBaseChanges(t *testing.T) {
 func TestComputedStorageBaseBinding(t *testing.T) {
 	ctx := &BlockContext{cfg: emptyPreparedTestConfig()}
 	small, _ := storageStatBindingAccountSized(t, 1, 40)
-	if _, err := ctx.ComputeAccountStorageStat(small); err != nil || small.runtime.storageStatEntries != nil {
-		t.Fatalf("small account unexpectedly indexed: %v", err)
+	if _, err := ctx.ComputeAccountStorageStat(small); err != nil || small.runtime.storageStat == nil || small.runtime.storageStat.complete {
+		t.Fatalf("a small account must answer from its dictionary: %v", err)
 	}
 
 	acc, _ := storageStatBindingAccountSized(t, 1, 128)
 	root, err := ctx.ComputeAccountStorageStat(acc)
-	if err != nil || acc.runtime.storageStatEntries == nil {
-		t.Fatalf("missing storage index: %v", err)
+	if err != nil || acc.runtime.storageStat == nil || !acc.runtime.storageStat.complete {
+		t.Fatalf("missing storage counts: %v", err)
 	}
 	next := storageStatBindingNextStorage(t, 1, 128, 0xDD)
-	wantUsage, wantRoot, _ := storageStatBindingInfo(t, acc, next, root)
-
-	// A caller can supply a different view of exactly the same root.
-	// Its dictionary lookups must still reach its trace.
-	n := 0
-	traced := root.WithTrace(cell.NewTrace(cell.TraceHooks{OnLoad: func(*cell.Cell) { n++ }}))
-	runtime := acc.runtime
-	if err := transactionUseAccountStorageStat(&runtime, traced, ctx.cfg); err != nil || runtime.storageStatEntries != nil {
-		t.Fatalf("explicit traced view retained a private index: %v", err)
-	}
-	checker, err := newTransactionAccountStateLimitChecker(&runtime, ctx.cfg)
-	if err != nil || checker.stat.baseEntries != nil {
-		t.Fatalf("traced view used a private index: %v", err)
-	}
-	gotUsage, gotRoot, err := checker.stat.replaceStorage(next)
-	if err != nil || n == 0 || gotUsage != wantUsage || !transactionCellEqual(gotRoot, wantRoot) {
-		t.Fatalf("trace changed result or missed dictionary lookup: %d loads, err=%v", n, err)
+	wantUsage, wantStat := storageStatBindingInfo(t, acc, next)
+	wantRoot, err := wantStat.child(nil).materialize()
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	stale := acc.runtime
-	stale.statBoundTo = next.HashKey()
-	if _, err := newTransactionAccountStateLimitChecker(&stale, ctx.cfg); err == nil {
-		t.Fatal("stale binding accepted")
-	}
-
+	// The counts are the ones of the state, whatever size it declares.
 	badUsage := *acc
 	badUsage.runtime.storageInfo.StorageUsed.CellsUsed = big.NewInt(512)
-	if _, err := ctx.ComputeAccountStorageStat(&badUsage); err != nil || badUsage.runtime.storageStatEntries != nil {
-		t.Fatalf("indexed an incorrect cell count: %v", err)
+	if _, err = ctx.ComputeAccountStorageStat(&badUsage); err != nil ||
+		badUsage.runtime.storageStat.totalCells != acc.runtime.storageStat.totalCells {
+		t.Fatalf("the declared cell count replaced the computed one: %v", err)
 	}
 
 	empty := *acc
 	empty.runtime.storageCell = nil
-	if dict, err := ctx.ComputeAccountStorageStat(&empty); err != nil || dict != nil ||
-		empty.runtime.accountStorageStat != nil || empty.runtime.statBoundTo != (cell.Hash{}) || empty.runtime.storageStatEntries != nil {
-		t.Fatalf("empty storage kept a previous binding: %v", err)
+	if dict, err := ctx.ComputeAccountStorageStat(&empty); err != nil || dict != nil || empty.runtime.storageStat != nil {
+		t.Fatalf("empty storage kept a previous stat: %v", err)
 	}
 
+	// A caller can bind a different view of exactly the same root.
+	// Its dictionary lookups must reach its trace instead of the counts.
+	n := 0
+	traced := root.WithTrace(cell.NewTrace(cell.TraceHooks{OnLoad: func(*cell.Cell) { n++ }}))
 	acc.runtime.storageInfo.StorageExtra = tlb.StorageExtraInfo{DictHash: root.Hash()}
-	if err := ctx.BindAccountStorageStat(acc, traced); err != nil || acc.runtime.storageStatEntries != nil {
-		t.Fatalf("explicit rebind retained a private index: %v", err)
+	if err = ctx.BindAccountStorageStat(acc, traced); err != nil || acc.runtime.storageStat.complete {
+		t.Fatalf("explicit traced view retained the computed counts: %v", err)
+	}
+	gotUsage, gotRoot, err := transactionReplaceStorageStat(acc.runtime.storageStat.child(nil), next)
+	if err != nil || n == 0 || gotUsage != wantUsage || !transactionCellEqual(gotRoot, wantRoot) {
+		t.Fatalf("trace changed result or missed dictionary lookup: %d loads, err=%v", n, err)
 	}
 }
 
@@ -218,7 +208,7 @@ func TestComputedStorageBaseLazyMerkleDepthAndTrace(t *testing.T) {
 		}},
 	}}
 	root, err := ctx.ComputeAccountStorageStat(account)
-	if err != nil || !transactionCellEqual(root, dict) || account.runtime.storageStatEntries == nil {
+	if err != nil || !transactionCellEqual(root, dict) || account.runtime.storageStat == nil {
 		t.Fatalf("lazy storage stat mismatch: %v", err)
 	}
 
@@ -227,22 +217,24 @@ func TestComputedStorageBaseLazyMerkleDepthAndTrace(t *testing.T) {
 	loads := 0
 	wrapper := cell.BeginCell().MustStoreRef(proof).EndCell().WithTrace(
 		cell.NewTrace(cell.TraceHooks{OnLoad: func(*cell.Cell) { loads++ }}))
-	checker, err := newTransactionAccountStateLimitChecker(&account.runtime, ctx.cfg)
+	stat := account.runtime.storageStat.child(nil)
+	if err = stat.replaceRoots([4]*cell.Cell{wrapper}, 1, true); err != nil || loads != 1 {
+		t.Fatalf("loads=%d, err=%v", loads, err)
+	}
+	if entry := stat.entries[wrapper.HashKey()]; entry == nil || entry.maxMerkleDepth != 1 {
+		t.Fatal("the wrapper did not take the Merkle depth of the known proof")
+	}
+	next := cell.BeginCell().MustStoreRef(wrapper).EndCell()
+	got, gotRoot, err := transactionReplaceStorageStat(account.runtime.storageStat.child(nil), next)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats, err := checker.measure(wrapper)
-	if err != nil || loads != 1 || stats.merkleDepth != 1 {
-		t.Fatalf("loads=%d, depth=%d, err=%v", loads, stats.merkleDepth, err)
-	}
-	next := cell.BeginCell().MustStoreRef(wrapper).EndCell()
-	got, gotRoot, _ := storageStatBindingInfo(t, account, next, root)
 	if loads != 2 {
 		t.Fatalf("storage update skipped the new cell trace, loads=%d", loads)
 	}
 	want, wantRoot, err := transactionComputeAccountStorageStat(next, 0)
 	if err != nil || got != want || !transactionCellEqual(gotRoot, wantRoot) {
-		t.Fatalf("indexed Merkle proof update mismatch: usage=%v want=%v err=%v", got, want, err)
+		t.Fatalf("Merkle proof update mismatch: usage=%v want=%v err=%v", got, want, err)
 	}
 }
 
@@ -258,7 +250,7 @@ func TestComputedStorageBaseConcurrent(t *testing.T) {
 		group.Go(func() {
 			for range 8 {
 				r, err := m.EmulateTransaction(x.ctx, x.account, x.msg, x.opts)
-				if err != nil || r.TransactionCell.HashKey() != first.TransactionCell.HashKey() || r.AccountStorageStat.HashKey() != first.AccountStorageStat.HashKey() {
+				if err != nil || r.TransactionCell.HashKey() != first.TransactionCell.HashKey() || r.NextAccount.ShardAccount().Account.HashKey() != first.NextAccount.ShardAccount().Account.HashKey() {
 					t.Errorf("concurrent reuse: %v", err)
 					return
 				}
@@ -266,7 +258,7 @@ func TestComputedStorageBaseConcurrent(t *testing.T) {
 		})
 	}
 	group.Wait()
-	if x.account.runtime.storageStatEntries == nil {
-		t.Fatal("missing computed storage index")
+	if x.account.runtime.storageStat == nil {
+		t.Fatal("missing computed storage stat")
 	}
 }

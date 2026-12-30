@@ -421,9 +421,16 @@ const (
 	maxStorageBaseCells = 4096
 )
 
-// ComputeAccountStorageStat builds and binds the content-addressed storage-stat
-// dictionary for account. The binding records that this executor computed the
-// dictionary from this exact state, including states without storage_dict_hash.
+// HasStorageStat reports whether the account carries a storage stat. The state
+// walks of its next transaction then stop at every cell the stat knows; without
+// one they visit the whole resulting state.
+func (a *PreparedAccount) HasStorageStat() bool {
+	return a.runtime.storageStat != nil
+}
+
+// ComputeAccountStorageStat counts the state of account, gives it the resulting
+// storage stat and returns the storage-stat dictionary. A state without
+// referenced cells has neither, and the returned root is nil.
 // For snapshots of 128 to 4096 cells it also keeps the computed counts for
 // repeated execution. Call this before sharing account with concurrent readers.
 func (b *BlockContext) ComputeAccountStorageStat(account *PreparedAccount) (*cell.Cell, error) {
@@ -432,63 +439,52 @@ func (b *BlockContext) ComputeAccountStorageStat(account *PreparedAccount) (*cel
 		return nil, err
 	}
 
-	var stat transactionAccountStorageStat
-	used := account.runtime.storageInfo.StorageUsed
-	cells := transactionStorageUsedUint64(used.CellsUsed)
-	usage, root, err := stat.computeStorage(storage, cells)
+	stat := newTransactionAccountStorageStat(transactionStorageUsedUint64(account.runtime.storageInfo.StorageUsed.CellsUsed))
+	usage, err := stat.replaceStorage(storage)
+	if err != nil {
+		return nil, err
+	}
+	root, err := stat.materialize()
 	if err != nil {
 		return nil, err
 	}
 
-	account.runtime.accountStorageStat = root
-	account.runtime.storageStatEntries = nil
+	account.runtime.storageStat = nil
 	if root == nil {
-		account.runtime.statBoundTo = cell.Hash{}
 		return nil, nil
 	}
 
-	account.runtime.statBoundTo = storage.HashKey()
-	if cells >= minStorageBaseCells && cells <= maxStorageBaseCells &&
-		usage.cells == cells && usage.bits == transactionStorageUsedUint64(used.BitsUsed) {
-		account.runtime.storageStatEntries = stat.entries
+	if usage.cells < minStorageBaseCells || usage.cells > maxStorageBaseCells {
+		// The dictionary answers the lookups instead: it is as fast for a small
+		// state, and the counts of a large one are too much memory to keep.
+		stat.entries = nil
+		stat.complete = false
 	}
+	stat.commit()
+	account.runtime.storageStat = stat
 	return root, nil
 }
 
 func transactionBindAccountStorageStat(acc *transactionRuntimeAccount, root *cell.Cell, cfg *PreparedBlockchainConfig) error {
+	dictHash := transactionStorageExtraDictHash(acc.storageInfo.StorageExtra)
+	if dictHash == nil || transactionHashIsZero(dictHash) {
+		return errors.New("account state does not authenticate the storage stat")
+	}
+	rootHash := root.HashKey()
+	if !bytes.Equal(rootHash[:], dictHash) {
+		return errors.New("account storage stat root hash does not match account storage extra")
+	}
+
 	storage, err := transactionOldAccountStorageForConfig(acc, cfg)
 	if err != nil {
 		return err
 	}
-	stat, err := transactionInitAccountStorageStat(
-		root,
-		storage,
-		acc.storageInfo.StorageUsed,
-		transactionStorageExtraDictHash(acc.storageInfo.StorageExtra),
-		false,
-	)
+	stat, err := transactionInitAccountStorageStat(root, storage, acc.storageInfo.StorageUsed)
 	if err != nil {
 		return err
 	}
-	if stat == nil {
-		return errors.New("account state does not authenticate the storage stat")
-	}
-
-	acc.accountStorageStat = root
-	acc.statBoundTo = storage.HashKey()
-	acc.storageStatEntries = nil
+	acc.storageStat = stat
 	return nil
-}
-
-func transactionUseAccountStorageStat(acc *transactionRuntimeAccount, root *cell.Cell, cfg *PreparedBlockchainConfig) error {
-	if acc.accountStorageStat != nil && acc.accountStorageStat.HashKey() == root.HashKey() {
-		// Keep the established state binding, but use the caller's traced view
-		// so storage-stat dictionary reads enter its Merkle proof.
-		acc.accountStorageStat = root
-		acc.storageStatEntries = nil
-		return nil
-	}
-	return transactionBindAccountStorageStat(acc, root, cfg)
 }
 
 func transactionOldAccountStorageForConfig(acc *transactionRuntimeAccount, cfg *PreparedBlockchainConfig) (*cell.Cell, error) {
@@ -511,11 +507,12 @@ func (a *PreparedAccount) runtimeForExecution(buildProof bool) (*transactionRunt
 	proof := cell.NewMerkleProofBuilder(a.shard.Account)
 
 	var state tlb.AccountState
-	if err := parseTransactionAccountStateExact(&state, proof.Root()); err != nil {
+	err := parseTransactionAccountStateExact(&state, proof.Root())
+	if err != nil {
 		return nil, nil, err
 	}
 	runtime := new(transactionRuntimeAccount)
-	if err := runtime.loadState(a.shard, &state, a.runtime.addr, true); err != nil {
+	if err = runtime.loadState(a.shard, &state, a.runtime.addr, true); err != nil {
 		return nil, nil, err
 	}
 	if !state.IsValid {
@@ -526,8 +523,11 @@ func (a *PreparedAccount) runtimeForExecution(buildProof bool) (*transactionRunt
 	}
 	// The serialized account_none state cannot carry this lane-local bound.
 	runtime.storageLT = a.runtime.storageLT
-	runtime.accountStorageStat = a.runtime.accountStorageStat
-	runtime.statBoundTo = a.runtime.statBoundTo
+	if a.runtime.storageStat != nil {
+		if runtime.storageStat, err = a.runtime.storageStat.withRootsOf(runtime.storageCell); err != nil {
+			return nil, nil, err
+		}
+	}
 	return runtime, proof, nil
 }
 
@@ -800,26 +800,19 @@ func (p *transactionPreparedPhases) applyStoragePhase(acc *transactionRuntimeAcc
 // along with its parsed form and the pieces needed to prepare the follow-up
 // account without re-parsing.
 type builtTransactionAccount struct {
-	cell        *cell.Cell
-	state       *tlb.AccountState
-	storageStat *cell.Cell
+	cell  *cell.Cell
+	state *tlb.AccountState
+	// storageStat is the committed stat the next transaction starts from.
+	storageStat *transactionAccountStorageStat
 	// account_none omits these fields, but committing a transaction preserves
 	// them in the in-memory account until the block ends.
-	lastPaid   uint32
-	duePayment *tlb.Coins
-	// storageStatBound says storageStat was computed by this executor for
-	// exactly storageCellForStat, so the next transaction may reuse it even
-	// when the account carries no storage_dict_hash.
-	storageStatBound bool
-	// storageStatRecomputed says the bound dict could not serve this update
-	// (its proof was pruned short of this walk) and the stat came from the
-	// direct state walk instead.
-	storageStatRecomputed bool
-	storageCell           *cell.Cell
-	storageCellForStat    *cell.Cell
+	lastPaid           uint32
+	duePayment         *tlb.Coins
+	storageCell        *cell.Cell
+	storageCellForStat *cell.Cell
 }
 
-func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.AccountStatus, balance *big.Int, extraCurrencies *cell.Dictionary, endLT uint64, lastPaid uint32, duePayment *tlb.Coins, code, data *cell.Cell, libs *cell.Dictionary, stateHash []byte, removeAnycast bool, cfg *PreparedBlockchainConfig, accountStorageStat *cell.Cell, loaded *vm.LoadedCells) (*builtTransactionAccount, error) {
+func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.AccountStatus, balance *big.Int, extraCurrencies *cell.Dictionary, endLT uint64, lastPaid uint32, duePayment *tlb.Coins, code, data *cell.Cell, libs *cell.Dictionary, stateHash []byte, removeAnycast bool, cfg *PreparedBlockchainConfig, loaded vm.LoadedCells) (*builtTransactionAccount, error) {
 	if status == tlb.AccountStatusNonExist {
 		accountState := &tlb.AccountState{
 			IsValid: false,
@@ -828,11 +821,20 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 				Balance: tlb.FromNanoTON(bigint.FromInt64(0)),
 			},
 		}
+		// A deleted account keeps its stat until the block ends: the next
+		// message may deploy the same state again, and the reference counts that
+		// state against the stat it already has.
+		storageStat := acc.storageStat
+		if acc.pendingStorageStat != nil {
+			storageStat = acc.pendingStorageStat
+			storageStat.commit()
+		}
 		return &builtTransactionAccount{
-			cell:       cell.BeginCell().MustStoreBoolBit(false).EndCell(),
-			state:      accountState,
-			lastPaid:   lastPaid,
-			duePayment: duePayment,
+			cell:        cell.BeginCell().MustStoreBoolBit(false).EndCell(),
+			state:       accountState,
+			storageStat: storageStat,
+			lastPaid:    lastPaid,
+			duePayment:  duePayment,
 		}, nil
 	}
 	if acc.nonCanonicalMyAddr {
@@ -899,11 +901,15 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 		}
 	}
 
-	usage, storageExtra, storageExtraDictHash, nextStorageStat, nextStorageStatBound, err := transactionAccountStorageInfo(acc, storageCellForStat, cfg, accountStorageStat, loaded)
+	usage, storageExtraDictHash, nextStorageStat, err := transactionAccountStorageInfo(acc, storageCellForStat, cfg, loaded)
 	if err != nil {
 		return nil, err
 	}
 
+	storageExtra := any(tlb.StorageExtraNone{})
+	if storageExtraDictHash != nil {
+		storageExtra = tlb.StorageExtraInfo{DictHash: storageExtraDictHash}
+	}
 	storageInfo := tlb.StorageInfo{
 		StorageUsed: tlb.StorageUsed{
 			CellsUsed: bigint.FromUint64(usage.cells),
@@ -935,12 +941,10 @@ func buildTransactionAccountCell(acc *transactionRuntimeAccount, status tlb.Acco
 	}
 
 	built := &builtTransactionAccount{
-		cell:                  accountCell,
-		state:                 accountState,
-		storageStat:           nextStorageStat,
-		storageStatBound:      nextStorageStatBound,
-		storageStatRecomputed: acc.storageStatRecomputed,
-		storageCell:           storageCell,
+		cell:        accountCell,
+		state:       accountState,
+		storageStat: nextStorageStat,
+		storageCell: storageCell,
 	}
 	if extraCurrencyV2 {
 		// Thread the extra-currency-free storage forward so the next
@@ -966,16 +970,12 @@ func transactionAccountIDAddr(addr *address.Address) (*address.Address, error) {
 	return out, nil
 }
 
-// transactionAccountStorageInfo returns, besides the storage info, whether the
-// storage-stat dict it hands back is bound to the state it describes, i.e.
-// whether the next transaction of this account may reuse it without a
-// storage_dict_hash.
-func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellForStat *cell.Cell, cfg *PreparedBlockchainConfig, accountStorageStat *cell.Cell, loaded *vm.LoadedCells) (transactionUsage, any, []byte, *cell.Cell, bool, error) {
-	// The flag describes this transaction only; the runtime copy it sits on
-	// can be a reused snapshot of the account.
-	acc.storageStatRecomputed = false
+// transactionAccountStorageInfo returns the usage of the new account state, the
+// storage dictionary hash the account stores for it, if any, and the stat its
+// next transaction starts from.
+func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellForStat *cell.Cell, cfg *PreparedBlockchainConfig, loaded vm.LoadedCells) (transactionUsage, []byte, *transactionAccountStorageStat, error) {
 	if storageCellForStat == nil {
-		return transactionUsage{}, tlb.StorageExtraNone{}, nil, nil, false, nil
+		return transactionUsage{}, nil, nil, nil
 	}
 
 	version := cfg.globalVersion()
@@ -983,121 +983,70 @@ func transactionAccountStorageInfo(acc *transactionRuntimeAccount, storageCellFo
 
 	oldStorageForStat, err := transactionOldAccountStorageForStat(acc, version >= 10)
 	if err != nil {
-		return transactionUsage{}, nil, nil, nil, false, err
+		return transactionUsage{}, nil, nil, err
 	}
-
-	// The carried binding names the state the dict was computed for; it is
-	// meaningless once the account state has moved on some other way.
-	//
-	// An authenticated dict is then carried on regardless of how small the
-	// state has become, which is what the reference does: it keeps
-	// account_storage_stat across transactions with no size test at all and
-	// gates only the dict hash on the threshold (crypto/block/transaction.cpp,
-	// Transaction::compute_state, storage section). Gating the carry on size
-	// instead is a divergence with teeth: an account that dips under the
-	// threshold mid-block and then changes storage again drops to a full
-	// recompute and reads no dictionary cell, so the proof this collation
-	// ships covers none of them, while a reference validator keeps walking the
-	// dict and rejects the candidate over the pruned branches it finds. The
-	// size test would only ever fire on that dipped state — a dict exists at
-	// all only above the threshold — so all it bought was a cheaper walk of a
-	// state small enough for the difference to be immaterial.
 	oldDictHash := transactionStorageExtraDictHash(acc.storageInfo.StorageExtra)
-	var zeroHash cell.Hash
-	bindingMatches := accountStorageStat != nil && acc.statBoundTo != zeroHash &&
-		oldStorageForStat != nil && acc.statBoundTo == oldStorageForStat.HashKey()
-	hashMatches := false
-	if accountStorageStat != nil && oldDictHash != nil && !transactionHashIsZero(oldDictHash) {
-		rootHash := accountStorageStat.HashKey()
-		hashMatches = bytes.Equal(rootHash[:], oldDictHash)
-	}
-	statAuthenticated := bindingMatches || hashMatches
-	useIncrementalStat := statAuthenticated
-
 	oldCells := transactionStorageUsedUint64(acc.storageInfo.StorageUsed.CellsUsed)
 	recomputeStorage := oldCells == 0
 	if !recomputeStorage {
 		unchanged, err := transactionAccountStorageRefsUnchanged(oldStorageForStat, storageCellForStat)
 		if err != nil {
-			return transactionUsage{}, nil, nil, nil, false, err
+			return transactionUsage{}, nil, nil, err
 		}
 		recomputeStorage = !unchanged
 	}
+
 	needMissingDict := storeStorageDictHash && oldDictHash == nil && oldCells > 25
-	if recomputeStorage || needMissingDict {
-		stat, err := transactionInitAccountStorageStat(accountStorageStat, oldStorageForStat, acc.storageInfo.StorageUsed, oldDictHash, useIncrementalStat)
+	if !recomputeStorage && !needMissingDict {
+		usage, err := transactionAccountStorageUsageWithSameRefs(acc.storageInfo.StorageUsed, oldStorageForStat, storageCellForStat)
 		if err != nil {
-			return transactionUsage{}, nil, nil, nil, false, err
+			return transactionUsage{}, nil, nil, err
 		}
-
-		var usage transactionUsage
-		var nextStorageStat *cell.Cell
-		if stat != nil {
-			if bindingMatches && accountStorageStat == acc.accountStorageStat {
-				stat.baseEntries = acc.storageStatEntries
-			}
-			if loaded != nil {
-				err = stat.addHint(*loaded)
-			}
-			if err == nil {
-				usage, nextStorageStat, err = stat.replaceStorage(storageCellForStat)
-			}
-			if err != nil && errors.Is(err, cell.ErrDictHasSpecialCells) {
-				proofErr := err
-				usage, nextStorageStat, err = transactionComputeAccountStorageStat(storageCellForStat,
-					transactionStorageUsedUint64(acc.storageInfo.StorageUsed.CellsUsed))
-				// C++ compute_state must materialize the authenticated dictionary
-				// when persisting its hash. A full state walk cannot replace a
-				// missing proof branch in that case. Below the configured threshold
-				// C++ can retain deferred dictionary changes without loading it.
-				if err == nil && storeStorageDictHash && usage.cells >= transactionGetSizeLimits(cfg).accStateCellsForStorageDict {
-					return transactionUsage{}, nil, nil, nil, false, proofErr
-				}
-				acc.storageStatRecomputed = true
-			}
-		} else {
-			// Measure first and build the dictionary only if this state turns
-			// out to be one that keeps it. The threshold decides both whether
-			// the account records a dict hash and whether the next transaction
-			// may go incremental, so below it the dictionary has no reader;
-			// above it the measurement is repeated once, which is the rare
-			// case and still leaves the common one a single cheap walk.
-			dictThreshold := transactionGetSizeLimits(cfg).accStateCellsForStorageDict
-			var needsDict bool
-			usage, needsDict, err = transactionCountAccountStorageUsage(storageCellForStat, dictThreshold)
-			if err == nil && needsDict {
-				usage, nextStorageStat, err = transactionComputeAccountStorageStat(storageCellForStat,
-					transactionStorageUsedUint64(acc.storageInfo.StorageUsed.CellsUsed))
-			}
+		if !storeStorageDictHash {
+			oldDictHash = nil
 		}
-		if err != nil {
-			return transactionUsage{}, nil, nil, nil, false, err
-		}
-
-		storageExtra := any(tlb.StorageExtraNone{})
-		var storageExtraDictHash []byte
-		if storeStorageDictHash && usage.cells >= transactionGetSizeLimits(cfg).accStateCellsForStorageDict {
-			storageExtraDictHash = transactionAccountStorageStatRootHash(nextStorageStat)
-			storageExtra = tlb.StorageExtraInfo{DictHash: storageExtraDictHash}
-		}
-		// Either path above produced the dict from this state, so the result is
-		// bound regardless of how the input got here.
-		return usage, storageExtra, storageExtraDictHash, nextStorageStat, nextStorageStat != nil, nil
+		return usage, oldDictHash, acc.storageStat, nil
 	}
 
-	usage, err := transactionAccountStorageUsageWithSameRefs(acc.storageInfo.StorageUsed, oldStorageForStat, storageCellForStat)
+	dictThreshold := transactionGetSizeLimits(cfg).accStateCellsForStorageDict
+	stat := acc.pendingStorageStat
+	if stat == nil && acc.storageStat != nil {
+		stat = acc.storageStat.child(acc.onStorageStatLoad)
+		// A skipped compute phase loaded nothing, but the hint still looks the
+		// roots up.
+		if err = stat.addHint(loaded); err != nil {
+			return transactionUsage{}, nil, nil, err
+		}
+	}
+	if stat == nil {
+		// Measure first and keep a stat only for a state that may store its
+		// dictionary. A smaller one is counted again by the next transaction,
+		// which is cheaper than carrying its counts and loads the same cells:
+		// everything in it was loaded by the transaction that stored it.
+		usage, reachesThreshold, err := transactionCountAccountStorageUsage(storageCellForStat, dictThreshold)
+		if err != nil {
+			return transactionUsage{}, nil, nil, err
+		}
+		if !reachesThreshold {
+			return usage, nil, nil, nil
+		}
+		stat = newTransactionAccountStorageStat(oldCells)
+	}
+
+	usage, err := stat.replaceStorage(storageCellForStat)
 	if err != nil {
-		return transactionUsage{}, nil, nil, nil, false, err
+		return transactionUsage{}, nil, nil, err
 	}
-	storageExtra := any(tlb.StorageExtraNone{})
-	var storageExtraDictHash []byte
-	if storeStorageDictHash && oldDictHash != nil {
-		storageExtraDictHash = append([]byte(nil), oldDictHash...)
-		storageExtra = tlb.StorageExtraInfo{DictHash: storageExtraDictHash}
+	var dictHash []byte
+	if storeStorageDictHash && usage.cells >= dictThreshold {
+		root, err := stat.materialize()
+		if err != nil {
+			return transactionUsage{}, nil, nil, err
+		}
+		dictHash = transactionAccountStorageStatRootHash(root)
 	}
-	// The refs are identical, so the dict still describes the new state --
-	// but only re-point the binding when the dict was trusted coming in.
-	return usage, storageExtra, storageExtraDictHash, accountStorageStat, statAuthenticated, nil
+	stat.commit()
+	return usage, dictHash, stat, nil
 }
 
 func transactionOldAccountStorageForStat(acc *transactionRuntimeAccount, extraCurrencyV2 bool) (*cell.Cell, error) {
@@ -1170,54 +1119,63 @@ type transactionAccountStorageStatEntry struct {
 	refCountKnown       bool
 	refCount            uint32
 	refCountDiff        int64
+	dictDiff            int64
 	maxMerkleDepthKnown bool
 	maxMerkleDepth      uint32
 	hintGeneration      uint32
 }
 
+// transactionAccountStorageStat is block::AccountStorageStat of the reference
+// node. An account owns one, and every transaction works on a child of it: what
+// one transaction learned about the dictionary stays known to the next, and the
+// dictionary itself is updated only when the account has to store its hash. Both
+// decide which cells a proof of the account contains, so a stat that is dropped,
+// or that asks the dictionary again, makes the two nodes reject each other.
+//
+// A committed stat is immutable. Speculative executions of one prepared account
+// share it, and each of them changes only its own child.
 type transactionAccountStorageStat struct {
-	dict           *cell.Dictionary
-	roots          [4]*cell.Cell
-	rootsNum       int
-	entries        map[cell.Hash]*transactionAccountStorageStatEntry
-	baseEntries    map[cell.Hash]*transactionAccountStorageStatEntry
+	dict     *cell.Dictionary
+	roots    [4]*cell.Cell
+	rootsNum int
+	// dirty says that some entries changed since dict was updated: dictDiff is
+	// the difference. layersDirty says that some of them are in layers.
+	dirty       bool
+	layersDirty bool
+	// complete says that the entries describe every cell of the state, so a
+	// cell without one is absent and the dictionary is not asked for it.
+	complete bool
+	// entries belong to this child until commit makes them the last layer.
+	entries map[cell.Hash]*transactionAccountStorageStatEntry
+	// layers hold what the previous transactions know. A later layer replaces
+	// the entries of an earlier one.
+	layers         []map[cell.Hash]*transactionAccountStorageStatEntry
 	spare          []transactionAccountStorageStatEntry
 	totalCells     uint64
 	totalBits      uint64
 	hintGeneration uint32
+	// onLoad observes the state cells the walks load.
+	onLoad func(*cell.Cell)
 }
 
-// transactionInitAccountStorageStat adopts a carried-in storage-stat dict.
-//
-// The dict is only safe to reuse when it provably describes storageCell: a
-// wrong one makes replaceStorage skip or double-count subtrees and silently
-// produces the wrong storage_used, i.e. the wrong storage fee. Two independent
-// proofs are accepted:
-//
-//   - the account records storage_dict_hash (global version >= 11, basechain)
-//     and it matches the dict root, or
-//   - this executor computed the dict itself for exactly this state, which
-//     bound reports. That mirrors block::Account::account_storage_stat, which
-//     the reference carries across transactions without revalidating because it
-//     owns the object (crypto/block/transaction.cpp, Transaction::compute_state).
-//
-// Anything else -- a hand-made dict, or one persisted next to a different state
-// -- falls back to a full recompute.
-func transactionInitAccountStorageStat(dictRoot, storageCell *cell.Cell, storageUsed tlb.StorageUsed, dictHash []byte, bound bool) (*transactionAccountStorageStat, error) {
-	if dictRoot == nil {
-		return nil, nil
+// newTransactionAccountStorageStat returns the stat of an empty state. The first
+// roots it receives are counted by a full walk.
+func newTransactionAccountStorageStat(cellsHint uint64) *transactionAccountStorageStat {
+	// Keep the common case contiguous, with an ordinary allocation for any spill.
+	capacity := storageStatEntryCapacity(cellsHint)
+	return &transactionAccountStorageStat{
+		dict:     cell.NewDict(256),
+		complete: true,
+		entries:  make(map[cell.Hash]*transactionAccountStorageStatEntry, capacity),
+		spare:    make([]transactionAccountStorageStatEntry, min(capacity, maxStorageBaseCells)),
 	}
-	if dictHash == nil || transactionHashIsZero(dictHash) {
-		if !bound {
-			return nil, nil
-		}
-	} else {
-		rootHash := dictRoot.HashKey()
-		if !bytes.Equal(rootHash[:], dictHash) {
-			return nil, errors.New("account storage stat root hash does not match account storage extra")
-		}
-	}
+}
 
+// transactionInitAccountStorageStat returns the committed stat of storageCell
+// described by dictRoot. The caller guarantees that the dictionary belongs to
+// this state: a wrong one makes replaceStorage skip or double-count subtrees and
+// silently produces the wrong storage_used, i.e. the wrong storage fee.
+func transactionInitAccountStorageStat(dictRoot, storageCell *cell.Cell, storageUsed tlb.StorageUsed) (*transactionAccountStorageStat, error) {
 	totalCells := transactionStorageUsedUint64(storageUsed.CellsUsed)
 	if totalCells > 0 {
 		totalCells--
@@ -1240,16 +1198,69 @@ func transactionInitAccountStorageStat(dictRoot, storageCell *cell.Cell, storage
 	}
 
 	return &transactionAccountStorageStat{
-		dict:     dictRoot.AsDict(256),
-		roots:    roots,
-		rootsNum: rootsNum,
-		// This is an incremental update. Only paths touched by the diff or
-		// the load hint get entries, even for an account with many thousands
-		// of cells. Full walks retain the account-sized hint below.
-		entries:    make(map[cell.Hash]*transactionAccountStorageStatEntry, min(storageStatEntryCapacity(totalCells), 48)),
+		dict:       dictRoot.AsDict(256),
+		roots:      roots,
+		rootsNum:   rootsNum,
 		totalCells: totalCells,
 		totalBits:  totalBits,
 	}, nil
+}
+
+// child starts the stat of the next transaction of the account.
+func (s *transactionAccountStorageStat) child(onLoad func(*cell.Cell)) *transactionAccountStorageStat {
+	next := *s
+	next.layersDirty = s.dirty
+	// Only paths touched by the diff or the load hint get entries, even for an
+	// account with many thousands of cells.
+	next.entries = make(map[cell.Hash]*transactionAccountStorageStatEntry, min(storageStatEntryCapacity(s.totalCells), 48))
+	next.onLoad = onLoad
+	return &next
+}
+
+// commit makes the stat immutable: from here on the account owns it.
+func (s *transactionAccountStorageStat) commit() {
+	// Absorb the layers that are not much larger than this one. An account with
+	// many transactions then keeps a logarithmic number of layers without
+	// copying everything it knows for each of them.
+	layers := s.layers
+	for len(layers) > 0 && len(layers[len(layers)-1]) <= 2*len(s.entries) {
+		for key, entry := range layers[len(layers)-1] {
+			if s.entries[key] == nil {
+				s.entries[key] = entry
+			}
+		}
+		layers = layers[:len(layers)-1]
+	}
+	if len(s.entries) != 0 {
+		// The clipped capacity keeps the append out of the array the parent
+		// shares with its other children.
+		layers = append(slices.Clip(layers), s.entries)
+	}
+
+	s.layers = layers
+	s.entries = nil
+	s.spare = nil
+	s.hintGeneration = 0
+	s.onLoad = nil
+}
+
+// withRootsOf returns the committed stat with its roots taken from storage, so
+// that the walks starting there are recorded in the proof storage belongs to.
+func (s *transactionAccountStorageStat) withRootsOf(storage *cell.Cell) (*transactionAccountStorageStat, error) {
+	_, refs, refsNum, err := transactionLoadAccountStorageRootRefs(storage)
+	if err != nil {
+		return nil, err
+	}
+
+	next := *s
+	for i := range next.rootsNum {
+		for _, ref := range refs[:refsNum] {
+			if ref.HashKey() == next.roots[i].HashKey() {
+				next.roots[i] = ref
+			}
+		}
+	}
+	return &next, nil
 }
 
 // storageStatEntryHintCap bounds what a cell-count hint is allowed to
@@ -1279,56 +1290,12 @@ func storageStatEntryCapacity(cells uint64) int {
 	return int(cells) + 8
 }
 
-func transactionComputeAccountStorageStat(storageCell *cell.Cell, cellsHint uint64) (transactionUsage, *cell.Cell, error) {
-	var stat transactionAccountStorageStat
-	return stat.computeStorage(storageCell, cellsHint)
-}
-
-func (stat *transactionAccountStorageStat) computeStorage(storageCell *cell.Cell, cellsHint uint64) (transactionUsage, *cell.Cell, error) {
-	// Keep the common case contiguous, with an ordinary allocation for any spill.
-	capacity := storageStatEntryCapacity(cellsHint)
-	*stat = transactionAccountStorageStat{
-		entries: make(map[cell.Hash]*transactionAccountStorageStatEntry, capacity),
-		spare:   make([]transactionAccountStorageStatEntry, min(capacity, maxStorageBaseCells)),
-	}
-	if storageCell != nil {
-		loadedStorage, roots, rootsNum, err := transactionLoadAccountStorageRootRefs(storageCell)
-		if err != nil {
-			return transactionUsage{}, nil, err
-		}
-
-		for i := 0; i < rootsNum; i++ {
-			if _, err := stat.addCell(roots[i]); err != nil {
-				return transactionUsage{}, nil, err
-			}
-		}
-		storageCell = loadedStorage
-	}
-
-	usage := transactionUsage{
-		cells: stat.totalCells,
-		bits:  stat.totalBits,
-	}
-	if storageCell != nil {
-		usage.cells++
-		usage.bits += uint64(storageCell.BitsSize())
-	}
-
-	dictRoot, err := stat.dictRoot()
-	if err != nil {
-		return transactionUsage{}, nil, err
-	}
-	return usage, dictRoot, nil
-}
-
-// transactionCountAccountStorageUsage measures the account state the way
-// transactionComputeAccountStorageStat does, without assembling the
-// storage-stat dictionary that measurement normally carries along.
+// transactionCountAccountStorageUsage measures the account state the way a
+// fresh transactionAccountStorageStat does, without keeping the counts.
 //
-// Only a state at or above accStateCellsForStorageDict keeps such a dictionary:
-// below that the account records StorageExtraNone, and the following
-// transaction refuses the incremental path on the very same threshold, so the
-// dictionary built for a small account is written nowhere and read by nobody.
+// Only a state at or above accStateCellsForStorageDict stores its dictionary:
+// below that the account records StorageExtraNone, so the counts of a small
+// account that has no stat yet are written nowhere and are cheap to repeat.
 // Real accounts sit far below the threshold — a wallet is a handful of cells —
 // which makes that the common case rather than the exceptional one.
 //
@@ -1337,10 +1304,10 @@ func (stat *transactionAccountStorageStat) computeStorage(storageCell *cell.Cell
 // candidate's proof is built from, so measuring the state must touch exactly
 // the cells the full computation touches or the proof changes.
 // The walk stops as soon as the state is known to reach the threshold, because
-// from there the dictionary has to be built anyway and the exact count comes
-// from that build. Bounding it that way bounds the set of visited hashes too,
-// so it fits an array the walk carries on its stack and the measurement costs
-// no allocation at all. A fixed-size table indexes these keys by hash prefix.
+// from there the stat has to be built anyway and the exact count comes from it.
+// Bounding it that way bounds the set of visited hashes too, so it fits an array
+// the walk carries on its stack and the measurement costs no allocation at all.
+// A fixed-size table indexes these keys by hash prefix.
 const transactionStorageCountInlineCap = 48
 
 func transactionCountAccountStorageUsage(storageCell *cell.Cell, limit uint64) (transactionUsage, bool, error) {
@@ -1439,53 +1406,90 @@ func (c *transactionStorageUsageCounter) add(cl *cell.Cell) error {
 	return nil
 }
 
-func (s *transactionAccountStorageStat) replaceStorage(storageCell *cell.Cell) (transactionUsage, *cell.Cell, error) {
+// replaceStorage moves the stat to the state in storageCell and returns its
+// usage, which counts the storage root as well.
+func (s *transactionAccountStorageStat) replaceStorage(storageCell *cell.Cell) (transactionUsage, error) {
 	loadedStorage, newRoots, newRootsNum, err := transactionLoadAccountStorageRootRefs(storageCell)
 	if err != nil {
-		return transactionUsage{}, nil, err
+		return transactionUsage{}, err
 	}
-	storageCell = loadedStorage
-
-	if _, err = s.replaceRoots(newRoots, newRootsNum); err != nil {
-		return transactionUsage{}, nil, err
+	if err = s.replaceRoots(newRoots, newRootsNum, false); err != nil {
+		return transactionUsage{}, err
 	}
 
 	usage := transactionUsage{cells: s.totalCells, bits: s.totalBits}
-	if storageCell != nil {
+	if loadedStorage != nil {
 		usage.cells++
-		usage.bits += uint64(storageCell.BitsSize())
+		usage.bits += uint64(loadedStorage.BitsSize())
 	}
-
-	dictRoot, err := s.dictRoot()
-	if err != nil {
-		return transactionUsage{}, nil, err
-	}
-	return usage, dictRoot, nil
+	return usage, nil
 }
 
+// errTransactionStateMerkleDepth reports a new root nested deeper in Merkle
+// cells than an account state may be. The stat it came from is unusable.
+var errTransactionStateMerkleDepth = errors.New("account state Merkle depth exceeds the limit")
+
 // replaceRoots applies the same hash-sorted root diff as the reference
-// AccountStorageStat and returns the greatest Merkle depth among added roots.
-// Unchanged roots are deliberately never traversed.
-func (s *transactionAccountStorageStat) replaceRoots(newRoots [4]*cell.Cell, newRootsNum int) (uint32, error) {
+// AccountStorageStat. Unchanged roots are deliberately never traversed.
+func (s *transactionAccountStorageStat) replaceRoots(newRoots [4]*cell.Cell, newRootsNum int, checkMerkleDepth bool) error {
+	if newRootsNum == 0 {
+		// The state is dropped rather than walked: a proof needs none of it,
+		// and nothing known about it applies to a state deployed later.
+		*s = transactionAccountStorageStat{
+			dict:           cell.NewDict(256),
+			complete:       true,
+			entries:        make(map[cell.Hash]*transactionAccountStorageStatEntry),
+			hintGeneration: s.hintGeneration,
+			onLoad:         s.onLoad,
+		}
+		return nil
+	}
+
 	toAdd, toAddNum, toDel, toDelNum := transactionAccountStorageRootDiff(s.roots, s.rootsNum, newRoots, newRootsNum)
-	var maxMerkleDepth uint32
+	if toAddNum == 0 && toDelNum == 0 {
+		return nil
+	}
 	for i := 0; i < toAddNum; i++ {
 		depth, err := s.addCell(toAdd[i])
 		if err != nil {
-			return 0, err
+			return err
 		}
-		if depth > maxMerkleDepth {
-			maxMerkleDepth = depth
+		if checkMerkleDepth && depth > transactionMaxStateMerkleDepth {
+			return errTransactionStateMerkleDepth
 		}
 	}
 	for i := 0; i < toDelNum; i++ {
 		if err := s.removeCell(toDel[i]); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	s.roots = newRoots
 	s.rootsNum = newRootsNum
-	return maxMerkleDepth, nil
+	s.dirty = true
+
+	// The new counts are settled here even if no dictionary is stored for this
+	// state. The reference does the same, so a proof has to contain the lookups
+	// this makes for the cells that were counted without one.
+	for key, entry := range s.entries {
+		if entry.refCountDiff == 0 {
+			continue
+		}
+		if err := s.fetchEntry(key, entry); err != nil {
+			return err
+		}
+		refCount := int64(entry.refCount) + entry.refCountDiff
+		if refCount < 0 || refCount > math.MaxUint32 {
+			return fmt.Errorf("invalid account storage stat refcount for cell %x", key)
+		}
+		if refCount != 0 && !entry.maxMerkleDepthKnown {
+			return fmt.Errorf("unknown account storage stat Merkle depth for cell %x", key)
+		}
+		entry.exists = refCount != 0
+		entry.refCount = uint32(refCount)
+		entry.dictDiff += entry.refCountDiff
+		entry.refCountDiff = 0
+	}
+	return nil
 }
 
 // addHint mirrors AccountStorageStat::add_hint. A VM-loaded zero-depth
@@ -1580,6 +1584,9 @@ func (s *transactionAccountStorageStat) addCell(c *cell.Cell) (uint32, error) {
 		return 0, err
 	}
 	loaded := sl.BaseCell()
+	if s.onLoad != nil {
+		s.onLoad(loaded)
+	}
 	// A cell the dictionary does not know is loaded to be counted
 	// (load_cell_slice_special in AccountStorageStat::add_cell): a proof
 	// boundary there is a virtualization error, not a leaf of the state.
@@ -1647,6 +1654,9 @@ func (s *transactionAccountStorageStat) removeCell(c *cell.Cell) error {
 		return err
 	}
 	loaded := sl.BaseCell()
+	if s.onLoad != nil {
+		s.onLoad(loaded)
+	}
 	// AccountStorageStat::remove_cell loads the cell whose last reference
 	// goes away the same way add_cell loads a new one.
 	if sl.IsSpecial() && transactionProofBoundary(sl.RawCell()) {
@@ -1691,6 +1701,13 @@ func (s *transactionAccountStorageStat) entry(key cell.Hash) *transactionAccount
 	} else {
 		entry = &transactionAccountStorageStatEntry{}
 	}
+	for i := len(s.layers) - 1; i >= 0; i-- {
+		if known := s.layers[i][key]; known != nil {
+			*entry = *known
+			entry.hintGeneration = 0
+			break
+		}
+	}
 	s.entries[key] = entry
 	return entry
 }
@@ -1699,26 +1716,11 @@ func (s *transactionAccountStorageStat) fetchEntry(key cell.Hash, entry *transac
 	if entry.existsKnown && entry.refCountKnown && (!entry.exists || entry.maxMerkleDepthKnown) {
 		return nil
 	}
-	if s.dict == nil || s.dict.IsEmpty() {
+	if s.complete || s.dict.IsEmpty() {
 		entry.existsKnown = true
 		entry.exists = false
 		entry.refCountKnown = true
 		entry.refCount = 0
-		return nil
-	}
-
-	// A privately computed base is complete and has no proof listeners.
-	// External dictionaries always go through the cell walk below.
-	if s.baseEntries != nil {
-		prev := s.baseEntries[key]
-		entry.existsKnown = true
-		entry.refCountKnown = true
-		entry.exists = prev != nil
-		if prev != nil {
-			entry.refCount = prev.refCount
-			entry.maxMerkleDepth = prev.maxMerkleDepth
-			entry.maxMerkleDepthKnown = true
-		}
 		return nil
 	}
 
@@ -1729,6 +1731,9 @@ func (s *transactionAccountStorageStat) fetchEntry(key cell.Hash, entry *transac
 		entry.refCountKnown = true
 		entry.refCount = 0
 		return nil
+	}
+	if transactionDictProofBoundary(err) {
+		return vmerr.Virtualization(1)
 	}
 	if err != nil {
 		return fmt.Errorf("load account storage stat record %x: %w", key, err)
@@ -1765,21 +1770,24 @@ func storageStatValue(refs, depth uint64) *cell.Builder {
 	return cell.BeginCell().MustStoreUInt(refs, 32).MustStoreUInt(depth, 2)
 }
 
-func (s *transactionAccountStorageStat) dictRoot() (*cell.Cell, error) {
-	if s.dict == nil || s.dict.IsEmpty() {
-		return s.dictRootFromScratch()
+// materialize brings the dictionary up to date and returns its root, which is
+// nil for a state without referenced cells.
+func (s *transactionAccountStorageStat) materialize() (*cell.Cell, error) {
+	if !s.dirty {
+		return s.dict.AsCell(), nil
 	}
 
-	dirtyKeys := make([]cell.Hash, 0, min(len(s.entries), 16))
-	for key, entry := range s.entries {
-		if entry.refCountDiff == 0 {
-			continue
+	if s.layersDirty {
+		// Transactions that stored no dictionary hash left their changes for
+		// the first one that does.
+		for _, layer := range s.layers {
+			for key, entry := range layer {
+				if entry.dictDiff != 0 {
+					s.entry(key)
+				}
+			}
 		}
-		dirtyKeys = append(dirtyKeys, key)
 	}
-	slices.SortFunc(dirtyKeys, func(left, right cell.Hash) int {
-		return bytes.Compare(left[:], right[:])
-	})
 
 	// The whole commit goes in as one batch, which is what the reference does
 	// (AccountStorageStat::get_dict_root -> vm::Dictionary::multiset). Besides
@@ -1790,79 +1798,55 @@ func (s *transactionAccountStorageStat) dictRoot() (*cell.Cell, error) {
 	// more — a delete that empties a fork merges its sibling in even when a
 	// later key of the same commit lands right back under it — and a proof cut
 	// to a batch walk cannot serve that.
-	updates := make([]cell.DictBulkKV, 0, len(dirtyKeys))
-	for i := range dirtyKeys {
-		key := dirtyKeys[i]
-		entry := s.entries[key]
-		if err := s.fetchEntry(key, entry); err != nil {
-			return nil, err
+	fromScratch := s.dict.IsEmpty()
+	changes := 0
+	for _, entry := range s.entries {
+		if entry.dictDiff != 0 {
+			changes++
 		}
-		refCount := int64(entry.refCount) + entry.refCountDiff
-		if refCount < 0 || refCount > math.MaxUint32 {
-			return nil, fmt.Errorf("invalid account storage stat refcount for cell %x", key)
-		}
-		if refCount == 0 {
-			updates = append(updates, cell.DictBulkKV{Key: dirtyKeys[i][:]})
-			entry.exists = false
-			entry.refCount = 0
-			entry.refCountDiff = 0
-			continue
-		}
-		if !entry.maxMerkleDepthKnown {
-			return nil, fmt.Errorf("unknown account storage stat Merkle depth for cell %x", key)
-		}
-		updates = append(updates, cell.DictBulkKV{
-			Key:   dirtyKeys[i][:],
-			Value: storageStatValue(uint64(refCount), uint64(entry.maxMerkleDepth)),
-		})
-		entry.exists = true
-		entry.refCount = uint32(refCount)
-		entry.refCountKnown = true
-		entry.refCountDiff = 0
 	}
-	if err := s.dict.Multiset(updates); err != nil {
-		return nil, err
-	}
-	return s.dict.AsCell(), nil
-}
-
-// dictRootFromScratch serializes all live entries in one bottom-up bulk build:
-// with an empty dict every entry has to be inserted anyway, and the bulk build
-// finalizes (hashes) each tree node exactly once instead of re-hashing the
-// whole insert path per entry.
-func (s *transactionAccountStorageStat) dictRootFromScratch() (*cell.Cell, error) {
-	keys := make([]cell.Hash, 0, len(s.entries))
-	items := make([]cell.DictBulkKV, 0, len(s.entries))
+	keys := make([]cell.Hash, 0, changes)
+	updates := make([]cell.DictBulkKV, 0, changes)
 	for key, entry := range s.entries {
-		if err := s.fetchEntry(key, entry); err != nil {
-			return nil, err
-		}
-		refCount := int64(entry.refCount) + entry.refCountDiff
-		if refCount < 0 || refCount > math.MaxUint32 {
-			return nil, fmt.Errorf("invalid account storage stat refcount for cell %x", key)
-		}
-		entry.refCountDiff = 0
-		entry.refCount = uint32(refCount)
-		entry.refCountKnown = true
-		entry.exists = refCount != 0
-		if refCount == 0 {
+		if entry.dictDiff == 0 {
 			continue
 		}
-		if !entry.maxMerkleDepthKnown {
-			return nil, fmt.Errorf("unknown account storage stat Merkle depth for cell %x", key)
+		entry.dictDiff = 0
+		if !entry.exists && fromScratch {
+			continue
 		}
 
 		keys = append(keys, key)
-		value := storageStatValue(uint64(refCount), uint64(entry.maxMerkleDepth))
-		items = append(items, cell.DictBulkKV{Key: keys[len(keys)-1][:], Value: value})
+		update := cell.DictBulkKV{Key: keys[len(keys)-1][:]}
+		if entry.exists {
+			update.Value = storageStatValue(uint64(entry.refCount), uint64(entry.maxMerkleDepth))
+		}
+		updates = append(updates, update)
 	}
 
-	dict, err := cell.NewDictFromItems(256, items)
-	if err != nil {
-		return nil, err
+	// The committed parent shares its dictionary with other children, so the
+	// update goes into a new one.
+	var dict *cell.Dictionary
+	if fromScratch {
+		// With an empty dictionary every entry has to be inserted anyway, and
+		// the bulk build finalizes (hashes) each tree node exactly once.
+		var err error
+		if dict, err = cell.NewDictFromItems(256, updates); err != nil {
+			return nil, err
+		}
+	} else {
+		dict = s.dict.Copy()
+		if err := dict.Multiset(updates); err != nil {
+			if transactionDictProofBoundary(err) {
+				return nil, vmerr.Virtualization(1)
+			}
+			return nil, err
+		}
 	}
 	s.dict = dict
-	return s.dict.AsCell(), nil
+	s.dirty = false
+	s.layersDirty = false
+	return dict.AsCell(), nil
 }
 
 func transactionAccountStorageStatRootHash(root *cell.Cell) []byte {
@@ -2185,7 +2169,7 @@ func transactionPrepareComputeAccount(acc *transactionRuntimeAccount, status tlb
 			return acc, false, &tlb.ComputeSkipReason{Type: tlb.ComputeSkipReasonBadState}, nil
 		}
 	}
-	exceedsLimits, err := transactionAccountStateExceedsLimits(acc, stateInit.Code, stateInit.Data, stateInit.Lib, cfg, false)
+	exceedsLimits, err := transactionAccountStateExceedsLimits(acc, stateInit.Code, stateInit.Data, stateInit.Lib, cfg)
 	if err != nil {
 		return nil, false, nil, err
 	}
@@ -2210,6 +2194,7 @@ func transactionPrepareComputeAccount(acc *transactionRuntimeAccount, status tlb
 		next.addrVM.SetAnycast(address.NewAnycast(uint(*stateInit.Depth), acc.addr.Data()))
 	}
 	next.status = tlb.AccountStatusActive
+	next.activated = true
 	next.code = stateInit.Code
 	next.data = stateInit.Data
 	next.libraries = stateInit.Lib

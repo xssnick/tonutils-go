@@ -7,6 +7,7 @@ import (
 
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 func TestAccountNoneContinuationStorageContext(t *testing.T) {
@@ -19,7 +20,7 @@ func TestAccountNoneContinuationStorageContext(t *testing.T) {
 			const now, startLT, endLT = 1234567, 200, 208
 			due := transactionCoinsPtr(new(big.Int).SetUint64(debt))
 			next, err := buildTransactionAccountCell(&previous.runtime, tlb.AccountStatusNonExist,
-				big.NewInt(0), nil, endLT, now, due, nil, nil, nil, nil, false, nil, nil, nil)
+				big.NewInt(0), nil, endLT, now, due, nil, nil, nil, nil, false, nil, vm.LoadedCells{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -123,7 +124,6 @@ func TestDeletedAccountContinuationStorageDebt(t *testing.T) {
 
 					remainingBalance := initialDebt + 1_000_000
 					message := accountContinuationMessage(t, remainingDebt+remainingBalance)
-					opts.AccountStorageStat = first.AccountStorageStat
 					second, err := machine.EmulateTransaction(block, first.NextAccount, message, opts)
 					if err != nil {
 						t.Fatal(err)

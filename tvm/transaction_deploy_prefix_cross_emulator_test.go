@@ -77,7 +77,7 @@ func TestTVMCrossEmulatorTransactionDeploymentPrefixAddress(t *testing.T) {
 			}
 			second, err := testEmulateTransaction(NewTVM(), result.NextAccount.ShardAccount(), message, testTxParams{
 				Address: addr, Now: now, BlockLT: transactionTestLogicalTime, LogicalTime: transactionTestLogicalTime + 10,
-				RandSeed: tonopsTestSeed, ConfigRoot: config, AccountStorageStat: result.AccountStorageStat,
+				RandSeed: tonopsTestSeed, ConfigRoot: config,
 			})
 			if err != nil {
 				t.Fatal(err)

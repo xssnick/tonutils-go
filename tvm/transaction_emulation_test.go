@@ -794,7 +794,7 @@ func TestTransactionMasterchainStateCellLimitStartsAtV12(t *testing.T) {
 				code:   cell.BeginCell().EndCell(),
 			}
 
-			exceeds, err := transactionAccountStateExceedsLimits(acc, newCode, nil, nil, cfg, true)
+			exceeds, err := transactionFinalStateExceedsLimits(acc, newCode, nil, nil, cfg, vmcore.LoadedCells{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -877,7 +877,7 @@ func TestTransactionAccountAddressAnycastSerializationDisabledFromV10(t *testing
 				status:  tlb.AccountStatusActive,
 				balance: big.NewInt(1000),
 			}
-			built, err := buildTransactionAccountCell(acc, tlb.AccountStatusActive, big.NewInt(1000), nil, 1, uint32(tonopsTestTime.Unix()), nil, cell.BeginCell().EndCell(), nil, nil, nil, tc.removeAnycast, transactionTestConfigWithGlobalVersion(t, tc.version), nil, nil)
+			built, err := buildTransactionAccountCell(acc, tlb.AccountStatusActive, big.NewInt(1000), nil, 1, uint32(tonopsTestTime.Unix()), nil, cell.BeginCell().EndCell(), nil, nil, nil, tc.removeAnycast, transactionTestConfigWithGlobalVersion(t, tc.version), vmcore.LoadedCells{})
 			if err != nil {
 				t.Fatal(err)
 			}

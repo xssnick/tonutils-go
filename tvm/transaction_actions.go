@@ -218,7 +218,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 
 	failAction := func(resultCode int32, idx int, bounceOnFail bool, noFunds bool, valid bool) error {
 		if checkStateLimits {
-			stateLimitExceeded, stateLimitErr := transactionAccountStateExceedsLimitsWithHint(acc, acc.code, acc.data, nextLibraries, cfg, true, &res.loadedCells)
+			stateLimitExceeded, stateLimitErr := transactionFinalStateExceedsLimits(acc, acc.code, acc.data, nextLibraries, cfg, res.loadedCells)
 			if stateLimitErr != nil {
 				return stateLimitErr
 			}
@@ -391,7 +391,7 @@ func transactionApplyActions(acc *transactionRuntimeAccount, res *MessageExecuti
 
 	var stateLimitExceeded bool
 	if checkStateLimits {
-		stateLimitExceeded, err = transactionAccountStateExceedsLimitsWithHint(acc, nextCode, res.Data, nextLibraries, cfg, true, &res.loadedCells)
+		stateLimitExceeded, err = transactionFinalStateExceedsLimits(acc, nextCode, res.Data, nextLibraries, cfg, res.loadedCells)
 		if err != nil {
 			return nil, err
 		}

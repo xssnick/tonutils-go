@@ -817,122 +817,126 @@ func transactionComputeSendActionFineForUsage(cfg *PreparedBlockchainConfig, src
 	return fine, maxCells, limitedByFunds
 }
 
-func transactionAccountStateExceedsLimits(acc *transactionRuntimeAccount, code, data *cell.Cell, libs *cell.Dictionary, cfg *PreparedBlockchainConfig, exemptSpecial bool) (bool, error) {
-	return transactionAccountStateExceedsLimitsWithHint(acc, code, data, libs, cfg, exemptSpecial, nil)
-}
+// transactionMaxStateMerkleDepth is how deep the cells of an account state may
+// be nested in Merkle proofs and updates.
+const transactionMaxStateMerkleDepth = 2
 
-func transactionAccountStateExceedsLimitsWithHint(acc *transactionRuntimeAccount, code, data *cell.Cell, libs *cell.Dictionary, cfg *PreparedBlockchainConfig, exemptSpecial bool, loaded *vm.LoadedCells) (bool, error) {
-	if exemptSpecial && acc.isSpecial {
-		return false, nil
-	}
+// transactionAccountStateExceedsLimits checks the StateInit an inbound message
+// brings for acc. It is always counted from scratch: the message is accepted or
+// refused before the account changes, so the storage stat must not learn of it.
+func transactionAccountStateExceedsLimits(acc *transactionRuntimeAccount, code, data *cell.Cell, libs *cell.Dictionary, cfg *PreparedBlockchainConfig) (bool, error) {
 	if transactionCellEqual(acc.code, code) && transactionCellEqual(acc.data, data) && transactionDictEqual(acc.libraries, libs) {
 		return false, nil
 	}
 
+	cells, err := transactionCountStateCells(code, data, libs)
+	if errors.Is(err, errTransactionStateMerkleDepth) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return transactionStateSizeExceedsLimits(acc, cells, acc.libraries, libs, cfg)
+}
+
+// transactionFinalStateExceedsLimits checks the state the action phase leaves.
+// An account with a storage stat counts it there, and keeps the result for the
+// final account state unless the check refuses it.
+func transactionFinalStateExceedsLimits(acc *transactionRuntimeAccount, code, data *cell.Cell, libs *cell.Dictionary, cfg *PreparedBlockchainConfig, loaded vm.LoadedCells) (bool, error) {
+	if acc.isSpecial {
+		return false, nil
+	}
+	oldCode, oldData, oldLibraries := acc.code, acc.data, acc.libraries
+	if acc.activated && acc.storageStat != nil {
+		// The stat describes the account before activation, which had no state
+		// of its own. Without a stat the StateInit was already checked.
+		oldCode, oldData, oldLibraries = nil, nil, nil
+	}
+	if transactionCellEqual(oldCode, code) && transactionCellEqual(oldData, data) && transactionDictEqual(oldLibraries, libs) {
+		return false, nil
+	}
+
+	var stat *transactionAccountStorageStat
+	var cells uint64
+	var err error
+	if acc.storageStat != nil {
+		stat = acc.storageStat.child(acc.onStorageStatLoad)
+		if err = stat.addHint(loaded); err != nil {
+			return false, err
+		}
+		roots, rootsNum := transactionStateRoots(code, data, libs)
+		err = stat.replaceRoots(roots, rootsNum, true)
+		cells = stat.totalCells
+	} else {
+		cells, err = transactionCountStateCells(code, data, libs)
+	}
+	if err != nil && !errors.Is(err, errTransactionStateMerkleDepth) {
+		return false, err
+	}
+
+	exceeds := err != nil
+	if !exceeds {
+		if exceeds, err = transactionStateSizeExceedsLimits(acc, cells, oldLibraries, libs, cfg); err != nil {
+			return false, err
+		}
+	}
+	if exceeds {
+		// The old state stays, so the final account starts from the old stat.
+		stat = nil
+	}
+	acc.pendingStorageStat = stat
+	return exceeds, nil
+}
+
+func transactionStateRoots(code, data *cell.Cell, libs *cell.Dictionary) ([4]*cell.Cell, int) {
+	var roots [4]*cell.Cell
+	rootsNum := 0
+	for _, root := range [...]*cell.Cell{code, data, transactionLibrariesRoot(libs)} {
+		if root != nil {
+			roots[rootsNum] = root
+			rootsNum++
+		}
+	}
+	return roots, rootsNum
+}
+
+func transactionLibrariesRoot(libs *cell.Dictionary) *cell.Cell {
+	if libs == nil || libs.IsEmpty() {
+		return nil
+	}
+	return libs.AsCell()
+}
+
+// transactionCountStateCells counts a state from scratch.
+func transactionCountStateCells(code, data *cell.Cell, libs *cell.Dictionary) (uint64, error) {
+	stats, err := transactionCellStatsForRoots(true, code, data, transactionLibrariesRoot(libs))
+	if err != nil {
+		return 0, err
+	}
+	if stats.merkleDepth > transactionMaxStateMerkleDepth {
+		return 0, errTransactionStateMerkleDepth
+	}
+	return stats.usage.cells, nil
+}
+
+func transactionStateSizeExceedsLimits(acc *transactionRuntimeAccount, cells uint64, oldLibraries, libs *cell.Dictionary, cfg *PreparedBlockchainConfig) (bool, error) {
 	limits := transactionGetSizeLimits(cfg)
 	maxCells := limits.maxAccStateCells
 	if transactionIsMasterchain(acc.addr) && cfg.globalVersion() >= 12 {
 		maxCells = limits.maxMCAccStateCells
 	}
-
-	var libCell *cell.Cell
-	if libs != nil && !libs.IsEmpty() {
-		libCell = libs.AsCell()
-	}
-
-	checker, err := newTransactionAccountStateLimitChecker(acc, cfg)
-	if err != nil {
-		return false, err
-	}
-	if loaded != nil && checker.stat != nil {
-		if err = checker.stat.addHint(*loaded); err != nil {
-			return false, err
-		}
-	}
-	stats, err := checker.measure(code, data, libCell)
-	if err != nil {
-		return false, err
-	}
-	if stats.usage.cells > maxCells {
-		return true, nil
-	}
-	if stats.merkleDepth > 2 {
+	if cells > maxCells {
 		return true, nil
 	}
 
-	if transactionIsMasterchain(acc.addr) && !transactionDictEqual(acc.libraries, libs) {
+	if transactionIsMasterchain(acc.addr) && !transactionDictEqual(oldLibraries, libs) {
 		publicLibraries, err := transactionPublicLibrariesCountChecked(libs)
 		if err != nil {
 			return false, fmt.Errorf("failed to validate account libraries: %w", err)
 		}
-		if publicLibraries > limits.maxAccPublicLibraries {
-			return true, nil
-		}
+		return publicLibraries > limits.maxAccPublicLibraries, nil
 	}
-
 	return false, nil
-}
-
-type transactionAccountStateLimitChecker struct {
-	stat *transactionAccountStorageStat
-}
-
-func newTransactionAccountStateLimitChecker(acc *transactionRuntimeAccount, cfg *PreparedBlockchainConfig) (*transactionAccountStateLimitChecker, error) {
-	checker := &transactionAccountStateLimitChecker{}
-	if acc.accountStorageStat == nil {
-		return checker, nil
-	}
-
-	storage, err := transactionOldAccountStorageForConfig(acc, cfg)
-	if err != nil {
-		return nil, err
-	}
-	bound := storage != nil && acc.statBoundTo == storage.HashKey()
-	stat, err := transactionInitAccountStorageStat(
-		acc.accountStorageStat,
-		storage,
-		acc.storageInfo.StorageUsed,
-		transactionStorageExtraDictHash(acc.storageInfo.StorageExtra),
-		bound,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if stat == nil {
-		return nil, errors.New("bound account storage stat has no valid provenance")
-	}
-	if bound {
-		stat.baseEntries = acc.storageStatEntries
-	}
-	checker.stat = stat
-	return checker, nil
-}
-
-func (c *transactionAccountStateLimitChecker) measure(roots ...*cell.Cell) (transactionCellStatsResult, error) {
-	if c.stat == nil {
-		return transactionCellStatsForRoots(true, roots...)
-	}
-
-	var compact [4]*cell.Cell
-	compactNum := 0
-	for _, root := range roots {
-		if root == nil {
-			continue
-		}
-		compact[compactNum] = root
-		compactNum++
-	}
-	maxMerkleDepth, err := c.stat.replaceRoots(compact, compactNum)
-	if err != nil {
-		return transactionCellStatsResult{}, err
-	}
-	return transactionCellStatsResult{
-		usage: transactionUsage{
-			cells: c.stat.totalCells,
-			bits:  c.stat.totalBits,
-		},
-		merkleDepth: uint16(maxMerkleDepth),
-	}, nil
 }
 
 func transactionCellEqual(a, b *cell.Cell) bool {

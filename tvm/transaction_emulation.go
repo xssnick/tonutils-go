@@ -43,10 +43,11 @@ type TransactionOptions struct {
 	// machine has to distinguish a first load from a repeat for gas anyway, so
 	// this is an exact record of what execution read, and it holds even when the
 	// cell reached the machine through a route that lost the recording trace.
+	// RUNVM with isolated gas counts first loads anew, so a cell can be reported
+	// more than once.
+	// The state cells loaded outside the machine, by the storage stat, are in
+	// TransactionExecutionResult.StorageStatLoads.
 	OnCellLoad func(*cell.Cell)
-	// AccountStorageStat is the account storage-stat dictionary carried in
-	// from the previous transaction result of the same account.
-	AccountStorageStat *cell.Cell
 	// BuildProof builds a Merkle usage proof over the account state covering
 	// the compute-phase reads (returned in ExecutionResult.Proof).
 	BuildProof bool
@@ -133,16 +134,22 @@ type TransactionExecutionResult struct {
 	// EndLT is the logical time after the transaction (start LT + 1 + number
 	// of emitted messages).
 	EndLT uint64
-	// AccountStorageStat is the account storage-stat dictionary to pass to the
-	// next transaction of the same account.
+	// AccountStorageStat is the storage-stat dictionary whose hash NextAccount
+	// stores, or nil when it stores none or the dictionary is not known. Bind it
+	// with BlockContext.BindAccountStorageStat when this state is prepared again
+	// for a later block; within this block NextAccount carries it already.
 	AccountStorageStat *cell.Cell
-	// StorageStatRecomputed reports that the storage-stat dict bound for this
-	// transaction was pruned short of this update's walk, and the stat was
-	// recomputed from the account state directly. Recovery is allowed only when
-	// the resulting account need not persist a storage dictionary hash; otherwise
-	// an insufficient bound proof fails the transaction. An omitted dictionary
-	// requests a direct state walk and does not set this flag.
-	StorageStatRecomputed bool
+	// StorageStatLoads are the state cells the storage stat of the account
+	// loaded to count what the transaction added and removed. A cell moved into
+	// the state by reference carries no recording trace, so a collator has to
+	// add these to its proof. They are collected only with OnCellLoad and are
+	// kept apart from it because most of them are new: a collator estimating the
+	// block size must charge them before its record of the old state holds them.
+	StorageStatLoads []*cell.Cell
+}
+
+func (r *TransactionExecutionResult) addStorageStatLoad(loaded *cell.Cell) {
+	r.StorageStatLoads = append(r.StorageStatLoads, loaded)
 }
 
 // ParseTransaction parses the built transaction cell into its tlb form. The
@@ -328,26 +335,23 @@ type transactionRuntimeAccount struct {
 	// extra-currency v2 stat form), threaded from the previous transaction of
 	// the account so it is not re-derived per transaction; nil when unknown.
 	storageCellForStat *cell.Cell
-	// statBoundTo names the storage-for-stat cell that the storage-stat dict
-	// emitted alongside this account describes. It is what lets the next
-	// transaction reuse the dict incrementally without a storage_dict_hash,
-	// which masterchain accounts and pre-v11 configs never have. Only this
-	// executor sets it, so a dict that arrived from anywhere else stays
-	// untrusted. Zero means "no provenance".
-	accountStorageStat *cell.Cell
-	statBoundTo        cell.Hash
-	// Read-only entries of a locally built dictionary. They only replace
-	// dictionary lookups, never walks of the account's own cells.
-	storageStatEntries map[cell.Hash]*transactionAccountStorageStatEntry
-	// storageStatRecomputed is set when a bound storage-stat dict could not
-	// serve this transaction's update — its Merkle-proof pruning followed the
-	// producer's own walk — and the stat was recomputed from the state by the
-	// direct walk instead.
-	storageStatRecomputed bool
-	prevTxHash            []byte
-	prevTxLT              uint64
-	originalCell          *cell.Cell
-	isSpecial             bool
+	// storageStat is the committed stat of the account, shared by every
+	// execution that starts from this state. An account without one is counted
+	// from scratch.
+	storageStat *transactionAccountStorageStat
+	// pendingStorageStat is the child the state-limit check of this transaction
+	// left for the final account state.
+	pendingStorageStat *transactionAccountStorageStat
+	// onStorageStatLoad observes the cells the storage stat loads; nil when
+	// nobody asked for them.
+	onStorageStatLoad func(*cell.Cell)
+	// activated says that code, data and libraries come from the StateInit of
+	// the inbound message.
+	activated    bool
+	prevTxHash   []byte
+	prevTxLT     uint64
+	originalCell *cell.Cell
+	isSpecial    bool
 }
 
 func (a *transactionRuntimeAccount) rawAddress() *address.Address {
@@ -609,7 +613,7 @@ func transactionExecutionLibraries(acc *transactionRuntimeAccount, blockLibrarie
 
 // EmulateTransaction executes an ordinary transaction of acc with the inbound
 // message msg. The result feeds the next transaction of the same account
-// within this block through NextAccount and AccountStorageStat.
+// within this block through NextAccount.
 func (tvm *TVM) EmulateTransaction(block *BlockContext, acc *PreparedAccount, msg *PreparedMessage, opts TransactionOptions) (*TransactionExecutionResult, error) {
 	if block == nil {
 		return nil, errors.New("block context is required")
@@ -628,11 +632,6 @@ func (tvm *TVM) EmulateTransaction(block *BlockContext, acc *PreparedAccount, ms
 	runtimeAcc, proof, err := acc.runtimeForExecution(opts.BuildProof)
 	if err != nil {
 		return nil, err
-	}
-	if opts.AccountStorageStat != nil {
-		if err = transactionUseAccountStorageStat(runtimeAcc, opts.AccountStorageStat, blockchainCfg); err != nil {
-			return nil, fmt.Errorf("invalid account storage stat: %w", err)
-		}
 	}
 
 	now := block.now
@@ -718,6 +717,9 @@ func (tvm *TVM) EmulateTransaction(block *BlockContext, acc *PreparedAccount, ms
 	}
 
 	out := &TransactionExecutionResult{StartLT: startLT}
+	if opts.OnCellLoad != nil && computeAcc.storageStat != nil {
+		computeAcc.onStorageStatLoad = out.addStorageStatLoad
+	}
 	if prepared.blackholeBurned != nil {
 		out.Burned.Coins = tlb.FromNanoTON(prepared.blackholeBurned)
 	}
@@ -834,11 +836,11 @@ func (tvm *TVM) EmulateTransaction(block *BlockContext, acc *PreparedAccount, ms
 	if err = transactionValidateLogicalTimeRange(runtimeAcc.storageLT, startLT, endLT); err != nil {
 		return nil, err
 	}
-	var loadedCells *vm.LoadedCells
+	var loadedCells vm.LoadedCells
 	if msgRes != nil {
-		loadedCells = &msgRes.loadedCells
+		loadedCells = msgRes.loadedCells
 	}
-	nextAccount, err := buildTransactionAccountCell(computeAcc, accountStatus, finalBalance, nextExtraCurrencies, endLT, prepared.lastPaid, prepared.duePayment, nextCode, nextData, nextLibraries, nextStateHash, removeAnycast, blockchainCfg, runtimeAcc.accountStorageStat, loadedCells)
+	nextAccount, err := buildTransactionAccountCell(computeAcc, accountStatus, finalBalance, nextExtraCurrencies, endLT, prepared.lastPaid, prepared.duePayment, nextCode, nextData, nextLibraries, nextStateHash, removeAnycast, blockchainCfg, loadedCells)
 	if err != nil {
 		return nil, err
 	}
@@ -899,11 +901,6 @@ func (tvm *TVM) EmulateTickTockTransaction(block *BlockContext, acc *PreparedAcc
 	runtimeAcc, proof, err := acc.runtimeForExecution(opts.BuildProof)
 	if err != nil {
 		return nil, err
-	}
-	if opts.AccountStorageStat != nil {
-		if err = transactionUseAccountStorageStat(runtimeAcc, opts.AccountStorageStat, blockchainCfg); err != nil {
-			return nil, fmt.Errorf("invalid account storage stat: %w", err)
-		}
 	}
 
 	now := block.now
@@ -966,6 +963,9 @@ func (tvm *TVM) EmulateTickTockTransaction(block *BlockContext, acc *PreparedAcc
 	}
 
 	out := &TransactionExecutionResult{StartLT: startLT}
+	if opts.OnCellLoad != nil && runtimeAcc.storageStat != nil {
+		runtimeAcc.onStorageStatLoad = out.addStorageStatLoad
+	}
 	if msgRes != nil {
 		out.ExecutionResult = msgRes.ExecutionResult
 		out.Accepted = msgRes.Accepted
@@ -1039,11 +1039,11 @@ func (tvm *TVM) EmulateTickTockTransaction(block *BlockContext, acc *PreparedAcc
 	if err = transactionValidateLogicalTimeRange(runtimeAcc.storageLT, startLT, endLT); err != nil {
 		return nil, err
 	}
-	var loadedCells *vm.LoadedCells
+	var loadedCells vm.LoadedCells
 	if msgRes != nil {
-		loadedCells = &msgRes.loadedCells
+		loadedCells = msgRes.loadedCells
 	}
-	nextAccount, err := buildTransactionAccountCell(runtimeAcc, accountStatus, finalBalance, nextExtraCurrencies, endLT, prepared.lastPaid, prepared.duePayment, nextCode, nextData, nextLibraries, nextStateHash, removeAnycast, blockchainCfg, runtimeAcc.accountStorageStat, loadedCells)
+	nextAccount, err := buildTransactionAccountCell(runtimeAcc, accountStatus, finalBalance, nextExtraCurrencies, endLT, prepared.lastPaid, prepared.duePayment, nextCode, nextData, nextLibraries, nextStateHash, removeAnycast, blockchainCfg, loadedCells)
 	if err != nil {
 		return nil, err
 	}
@@ -1177,7 +1177,7 @@ func (tvm *TVM) executeTransactionMessage(acc *transactionRuntimeAccount, env *t
 		proof:                       env.proof,
 		traceHook:                   env.opts.TraceHook,
 		onCellLoad:                  env.opts.OnCellLoad,
-		retainCellLoads:             env.acc.accountStorageStat != nil || acc.accountStorageStat != nil,
+		retainCellLoads:             acc.storageStat != nil,
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,
@@ -1220,7 +1220,7 @@ func (tvm *TVM) executeTickTockTransaction(acc *transactionRuntimeAccount, isToc
 		proof:                       env.proof,
 		traceHook:                   env.opts.TraceHook,
 		onCellLoad:                  env.opts.OnCellLoad,
-		retainCellLoads:             env.acc.accountStorageStat != nil || acc.accountStorageStat != nil,
+		retainCellLoads:             acc.storageStat != nil,
 		signatureCheckAlwaysSucceed: env.opts.SignatureCheckAlwaysSucceed,
 		maxVMDataDepth:              env.cfg.sizeLimits.maxVMDataDepth,
 		libraryLoadLimit:            env.cfg.sizeLimits.maxTransactionLibraryLoads,

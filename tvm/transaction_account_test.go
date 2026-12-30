@@ -9,6 +9,7 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 func TestPrepareAccountRequiresExactAccountCell(t *testing.T) {
@@ -268,15 +269,12 @@ func TestTransactionAccountStorageStatReplaceSharedRef(t *testing.T) {
 		t.Fatalf("old storage usage = %+v, want 2 cells and 12 bits", oldUsage)
 	}
 
-	stat, err := transactionInitAccountStorageStat(oldDict, oldStorage, tlb.StorageUsed{
+	stat := transactionBoundStorageStat(t, oldDict, oldStorage, tlb.StorageUsed{
 		CellsUsed: new(big.Int).SetUint64(oldUsage.cells),
 		BitsUsed:  new(big.Int).SetUint64(oldUsage.bits),
-	}, transactionAccountStorageStatRootHash(oldDict), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 
-	gotUsage, gotDict, err := stat.replaceStorage(newStorage)
+	gotUsage, gotDict, err := transactionReplaceStorageStat(stat, newStorage)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,8 +489,7 @@ func TestTransactionFinalAccountAnycastWorkchainBoundary(t *testing.T) {
 						nil,
 						false,
 						cfg,
-						nil,
-						nil,
+						vm.LoadedCells{},
 					)
 					if (err != nil) != wantReject {
 						t.Fatalf("non-empty final account error = %v, want rejection %t", err, wantReject)
@@ -513,8 +510,7 @@ func TestTransactionFinalAccountAnycastWorkchainBoundary(t *testing.T) {
 							nil,
 							false,
 							cfg,
-							nil,
-							nil,
+							vm.LoadedCells{},
 						)
 						if err != nil {
 							t.Fatalf("account_none final state should remain serializable: %v", err)

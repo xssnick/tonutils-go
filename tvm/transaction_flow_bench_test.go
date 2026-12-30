@@ -205,7 +205,7 @@ func TestLargeStateReplay(t *testing.T) {
 				t.Fatalf("case %d duplicate result at %d", i, offset)
 			}
 			seen[tx] = true
-			if tx != b.TransactionCell.HashKey() || post != b.NextAccount.ShardAccount().Account.HashKey() || a.Gas != b.Gas || a.GasUsed != b.GasUsed || a.Steps != b.Steps || a.ExitCode != b.ExitCode || a.EndLT != b.EndLT || b.StorageStatRecomputed || a.AccountStorageStat == nil || b.AccountStorageStat == nil || a.AccountStorageStat.HashKey() != b.AccountStorageStat.HashKey() {
+			if tx != b.TransactionCell.HashKey() || post != b.NextAccount.ShardAccount().Account.HashKey() || a.Gas != b.Gas || a.GasUsed != b.GasUsed || a.Steps != b.Steps || a.ExitCode != b.ExitCode || a.EndLT != b.EndLT || transactionStorageStatDict(t, a.NextAccount).HashKey() != transactionStorageStatDict(t, b.NextAccount).HashKey() {
 				t.Fatalf("full/incremental mismatch for case %d, offset %d", i, offset)
 			}
 		}

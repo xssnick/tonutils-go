@@ -96,7 +96,7 @@ func TestHotKeyMix(t *testing.T) {
 func BenchmarkHotStateLT(b *testing.B) {
 	for i, c := range largeStateInputs(b) {
 		m := NewTVM()
-		var hashes [64][3]cell.Hash
+		var hashes [64][2]cell.Hash
 		var start uint64
 		for j := range hashes {
 			single := prepareStateReplay(b, c, false)
@@ -110,7 +110,7 @@ func BenchmarkHotStateLT(b *testing.B) {
 			if j == 0 {
 				start = r.StartLT
 			}
-			hashes[j] = [3]cell.Hash{r.TransactionCell.HashKey(), r.NextAccount.ShardAccount().Account.HashKey(), r.AccountStorageStat.HashKey()}
+			hashes[j] = [2]cell.Hash{r.TransactionCell.HashKey(), r.NextAccount.ShardAccount().Account.HashKey()}
 		}
 		for _, mode := range []string{"Prepared", "Bound"} {
 			b.Run(fmt.Sprintf("State%d/%s", i, mode), func(b *testing.B) {
@@ -122,7 +122,7 @@ func BenchmarkHotStateLT(b *testing.B) {
 					if err != nil {
 						b.Fatal(err)
 					}
-					got := [3]cell.Hash{r.TransactionCell.HashKey(), r.NextAccount.ShardAccount().Account.HashKey(), r.AccountStorageStat.HashKey()}
+					got := [2]cell.Hash{r.TransactionCell.HashKey(), r.NextAccount.ShardAccount().Account.HashKey()}
 					if got != hashes[pos] {
 						b.Fatalf("wrong result at %d", pos)
 					}

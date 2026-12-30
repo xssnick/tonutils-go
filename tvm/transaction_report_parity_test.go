@@ -387,10 +387,10 @@ func TestTransactionLayoutRetryRepeatsAbsoluteSizeChecks(t *testing.T) {
 	}
 }
 
-// An unauthenticated hint -- no storage_dict_hash and no provenance from this
-// executor -- must not be reused; a matching hash, or a hint this executor
-// bound to exactly this state, must be.
-func TestTransactionStorageStatHintRequiresAuthenticatedHash(t *testing.T) {
+// A dictionary from outside describes the account only if the account stores its
+// hash: a foreign one must not be bound, and neither must one the state does not
+// vouch for.
+func TestTransactionStorageStatRequiresAuthenticatedHash(t *testing.T) {
 	storage := cell.BeginCell().MustStoreUInt(0xA, 4).
 		MustStoreRef(cell.BeginCell().MustStoreUInt(0xBB, 8).EndCell()).
 		EndCell()
@@ -398,39 +398,38 @@ func TestTransactionStorageStatHintRequiresAuthenticatedHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	storageUsed := tlb.StorageUsed{
-		CellsUsed: new(big.Int).SetUint64(usage.cells),
-		BitsUsed:  new(big.Int).SetUint64(usage.bits),
+	bind := func(extra any) (*transactionRuntimeAccount, error) {
+		acc := &transactionRuntimeAccount{
+			storageCell: storage,
+			storageInfo: tlb.StorageInfo{
+				StorageUsed: tlb.StorageUsed{
+					CellsUsed: new(big.Int).SetUint64(usage.cells),
+					BitsUsed:  new(big.Int).SetUint64(usage.bits),
+				},
+				StorageExtra: extra,
+			},
+		}
+		return acc, transactionBindAccountStorageStat(acc, dictRoot, emptyPreparedTestConfig())
 	}
-	for _, hash := range [][]byte{nil, make([]byte, 32)} {
-		stat, err := transactionInitAccountStorageStat(dictRoot, storage, storageUsed, hash, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if stat != nil {
-			t.Fatal("unauthenticated account storage stat hint was reused")
-		}
 
-		bound, err := transactionInitAccountStorageStat(dictRoot, storage, storageUsed, hash, true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bound == nil {
-			t.Fatal("executor-bound account storage stat hint was ignored")
-		}
-	}
 	wrong := make([]byte, 32)
 	wrong[0] = 1
-	if _, err = transactionInitAccountStorageStat(dictRoot, storage, storageUsed, wrong, true); err == nil {
-		t.Fatal("account storage stat hint with a mismatching hash was accepted")
+	for _, extra := range []any{
+		tlb.StorageExtraNone{},
+		tlb.StorageExtraInfo{DictHash: make([]byte, 32)},
+		tlb.StorageExtraInfo{DictHash: wrong},
+	} {
+		if acc, err := bind(extra); err == nil || acc.storageStat != nil {
+			t.Fatalf("storage stat bound to an account with %+v", extra)
+		}
 	}
-	hash := dictRoot.HashKey()
-	stat, err := transactionInitAccountStorageStat(dictRoot, storage, storageUsed, hash[:], false)
+
+	acc, err := bind(tlb.StorageExtraInfo{DictHash: dictRoot.Hash()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stat == nil {
-		t.Fatal("authenticated account storage stat hint was ignored")
+	if acc.storageStat == nil || acc.storageStat.totalCells != usage.cells-1 {
+		t.Fatal("authenticated account storage stat was not bound")
 	}
 }
 

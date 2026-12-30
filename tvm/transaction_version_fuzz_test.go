@@ -4552,8 +4552,7 @@ func FuzzTransactionVersionedStorageExtraDictHash(f *testing.F) {
 			nil,
 			version >= 10,
 			cfg,
-			nil,
-			nil,
+			vmcore.LoadedCells{},
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -5075,7 +5074,7 @@ func FuzzTransactionVersionedAccountStateLimitBoundaries(f *testing.F) {
 			acc.libraries = libs
 		}
 
-		got, err := transactionAccountStateExceedsLimits(acc, code, data, libs, cfg, true)
+		got, err := transactionFinalStateExceedsLimits(acc, code, data, libs, cfg, vmcore.LoadedCells{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -5150,7 +5149,7 @@ func FuzzTransactionVersionedAccountStateLimitShortCircuits(f *testing.F) {
 			acc.libraries = libs
 		}
 
-		got, err := transactionAccountStateExceedsLimits(acc, code, data, libs, cfg, true)
+		got, err := transactionFinalStateExceedsLimits(acc, code, data, libs, cfg, vmcore.LoadedCells{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6009,8 +6008,7 @@ func checkAccountSerializationVersion(t *testing.T, addr *address.Address, rawDa
 		nil,
 		version >= 10,
 		transactionTestConfigWithGlobalVersion(t, version),
-		nil,
-		nil,
+		vmcore.LoadedCells{},
 	)
 	if err != nil {
 		t.Fatal(err)

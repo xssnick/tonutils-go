@@ -69,13 +69,13 @@ func TestBindAccountStorageStatValidatesAndAvoidsPrunedStateWalk(t *testing.T) {
 	}
 
 	runtime := account.runtime
-	exceeds, err := transactionAccountStateExceedsLimits(
+	exceeds, err := transactionFinalStateExceedsLimits(
 		&runtime,
 		prunedCode,
 		prunedNewData,
 		nil,
 		block.cfg,
-		true,
+		vmcore.LoadedCells{},
 	)
 	if err != nil {
 		t.Fatalf("check state limits through bound stat: %v", err)

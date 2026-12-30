@@ -368,25 +368,21 @@ func (p *preparedFatBlockReplay) replayAccount(account *fatBlockAccountWork, val
 		return fmt.Errorf("prepare account %s: %w", account.id, err)
 	}
 
-	var accountStorageStat *cell.Cell
 	for _, tx := range account.txs {
-		opts := tx.opts
-		opts.AccountStorageStat = accountStorageStat
-
 		var res *TransactionExecutionResult
 		if tx.parsed.IO.In == nil || tx.inMsgCell == nil {
 			desc, ok := tx.parsed.Description.(tlb.TransactionDescriptionTickTock)
 			if !ok {
 				return fmt.Errorf("transaction %s lt=%d has no input message", account.id, tx.parsed.LT)
 			}
-			res, err = p.machine.EmulateTickTockTransaction(p.blockCtx, current, desc.IsTock, opts)
+			res, err = p.machine.EmulateTickTockTransaction(p.blockCtx, current, desc.IsTock, tx.opts)
 		} else {
 			var msg *PreparedMessage
 			msg, err = PrepareMessage(tx.inMsgCell)
 			if err != nil {
 				return fmt.Errorf("prepare message %s lt=%d: %w", account.id, tx.parsed.LT, err)
 			}
-			res, err = p.machine.EmulateTransaction(p.blockCtx, current, msg, opts)
+			res, err = p.machine.EmulateTransaction(p.blockCtx, current, msg, tx.opts)
 		}
 		if err != nil {
 			return fmt.Errorf("emulate transaction %s lt=%d: %w", account.id, tx.parsed.LT, err)
@@ -412,7 +408,6 @@ func (p *preparedFatBlockReplay) replayAccount(account *fatBlockAccountWork, val
 		}
 
 		current = res.NextAccount
-		accountStorageStat = res.AccountStorageStat
 	}
 
 	if current == nil || current.ShardAccount().Account == nil {

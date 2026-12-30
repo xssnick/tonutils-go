@@ -51,15 +51,12 @@ func TestTransactionAccountStorageStatTracesChangedPredecessorSubtrees(t *testin
 		t.Fatal(err)
 	}
 	oldStorage := cell.BeginCell().MustStoreRef(tracedRemoved).EndCell()
-	stat, err := transactionInitAccountStorageStat(oldDict, oldStorage, tlb.StorageUsed{
+	stat := transactionBoundStorageStat(t, oldDict, oldStorage, tlb.StorageUsed{
 		CellsUsed: new(big.Int).SetUint64(oldUsage.cells),
 		BitsUsed:  new(big.Int).SetUint64(oldUsage.bits),
-	}, transactionAccountStorageStatRootHash(oldDict), false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	})
 	newStorage := cell.BeginCell().MustStoreRef(tracedAdded).EndCell()
-	if _, _, err = stat.replaceStorage(newStorage); err != nil {
+	if _, _, err = transactionReplaceStorageStat(stat, newStorage); err != nil {
 		t.Fatal(err)
 	}
 
@@ -134,23 +131,14 @@ func TestTransactionAccountStorageStatProofIncludesUnchangedOldRoot(t *testing.T
 		t.Fatal(err)
 	}
 	proofBuilder := cell.NewMerkleProofBuilder(oldDict)
-	stat, err := transactionInitAccountStorageStat(
-		proofBuilder.Root(),
-		oldStorage,
-		tlb.StorageUsed{
-			CellsUsed: new(big.Int).SetUint64(oldUsage.cells),
-			BitsUsed:  new(big.Int).SetUint64(oldUsage.bits),
-		},
-		transactionAccountStorageStatRootHash(oldDict),
-		false,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stat := transactionBoundStorageStat(t, proofBuilder.Root(), oldStorage, tlb.StorageUsed{
+		CellsUsed: new(big.Int).SetUint64(oldUsage.cells),
+		BitsUsed:  new(big.Int).SetUint64(oldUsage.bits),
+	})
 	if err = stat.addHint(vmcore.LoadedCells{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = stat.replaceStorage(newStorage); err != nil {
+	if _, _, err = transactionReplaceStorageStat(stat, newStorage); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,20 +186,11 @@ func TestTransactionAccountStorageStatHintSkipsLoadedSharedChildLookup(t *testin
 	loaded := transactionStorageStatLoadedCells(t, oldRoot.HashKey())
 
 	proofBuilder := cell.NewMerkleProofBuilder(oldDict)
-	provingStat, err := transactionInitAccountStorageStat(
-		proofBuilder.Root(),
-		oldStorage,
-		storageUsed,
-		transactionAccountStorageStatRootHash(oldDict),
-		false,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	provingStat := transactionBoundStorageStat(t, proofBuilder.Root(), oldStorage, storageUsed)
 	if err = provingStat.addHint(loaded); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = provingStat.replaceRoots([4]*cell.Cell{newRoot}, 1); err != nil {
+	if err = provingStat.replaceRoots([4]*cell.Cell{newRoot}, 1, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -223,35 +202,16 @@ func TestTransactionAccountStorageStatHintSkipsLoadedSharedChildLookup(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	withoutHint, err := transactionInitAccountStorageStat(
-		sparseDict,
-		oldStorage,
-		storageUsed,
-		transactionAccountStorageStatRootHash(oldDict),
-		false,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = withoutHint.replaceRoots([4]*cell.Cell{newRoot}, 1); err == nil {
+	withoutHint := transactionBoundStorageStat(t, sparseDict, oldStorage, storageUsed)
+	if err = withoutHint.replaceRoots([4]*cell.Cell{newRoot}, 1, false); err == nil {
 		t.Fatal("root replacement without the VM hint unexpectedly accepted the sparse proof")
 	}
 
-	withHint, err := transactionInitAccountStorageStat(
-		sparseDict,
-		oldStorage,
-		storageUsed,
-		transactionAccountStorageStatRootHash(oldDict),
-		false,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
+	withHint := transactionBoundStorageStat(t, sparseDict, oldStorage, storageUsed)
 	if err = withHint.addHint(loaded); err != nil {
 		t.Fatal(err)
 	}
-	_, err = withHint.replaceRoots([4]*cell.Cell{newRoot}, 1)
-	if err != nil {
+	if err = withHint.replaceRoots([4]*cell.Cell{newRoot}, 1, false); err != nil {
 		t.Fatalf("replace roots with VM hint: %v", err)
 	}
 	usage := transactionUsage{cells: withHint.totalCells + 1, bits: withHint.totalBits + uint64(newStorage.BitsSize())}

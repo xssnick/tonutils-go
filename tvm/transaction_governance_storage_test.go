@@ -7,6 +7,7 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	"github.com/xssnick/tonutils-go/tvm/vm"
 )
 
 func TestGovernanceStorageVersion18(t *testing.T) {
@@ -34,7 +35,7 @@ func TestGovernanceStorageVersion18(t *testing.T) {
 			t.Fatal(err)
 		}
 		prepared.runtime.isSpecial = tt.special
-		built, err := buildTransactionAccountCell(&prepared.runtime, tlb.AccountStatusActive, big.NewInt(1000), extra, 2, 0, nil, code, newData, nil, nil, false, transactionTestConfigWithGlobalVersion(t, tt.version), nil, nil)
+		built, err := buildTransactionAccountCell(&prepared.runtime, tlb.AccountStatusActive, big.NewInt(1000), extra, 2, 0, nil, code, newData, nil, nil, false, transactionTestConfigWithGlobalVersion(t, tt.version), vm.LoadedCells{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -48,7 +49,7 @@ func TestGovernanceStorageVersion18(t *testing.T) {
 		if stored.ExtraCurrencies.IsEmpty() || stored.ExtraCurrencies.AsCell().HashKey() != extra.AsCell().HashKey() {
 			t.Fatal("extra-currency balance changed")
 		}
-		if tt.zero && (built.storageStat != nil || built.storageCellForStat != nil || built.storageStatBound || transactionStorageExtraDictHash(stored.StorageInfo.StorageExtra) != nil) {
+		if tt.zero && (built.storageStat != nil || built.storageCellForStat != nil || transactionStorageExtraDictHash(stored.StorageInfo.StorageExtra) != nil) {
 			t.Fatal("governance account retained storage stat")
 		}
 	}

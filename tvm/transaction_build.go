@@ -115,27 +115,15 @@ func fillTransactionExecutionResult(out *TransactionExecutionResult, txCell *cel
 	// account_none has no field for the last transaction end LT. Keep it in
 	// the prepared lane so another transaction cannot overlap this one.
 	nextAccount.runtime.storageLT = endLT
-	if next.storageStatBound {
-		// Bind the emitted storage-stat dict to the state it describes, so the
-		// next transaction of this account can apply it incrementally instead
-		// of re-walking the whole state. transactionAccountStorageInfo derives
-		// the same cell, preferring the extra-currency-free stat form.
-		statRoot := next.storageCellForStat
-		if statRoot == nil {
-			statRoot = next.storageCell
-		}
-		if statRoot != nil {
-			nextAccount.runtime.accountStorageStat = next.storageStat
-			nextAccount.runtime.statBoundTo = statRoot.HashKey()
-		}
-	}
+	nextAccount.runtime.storageStat = next.storageStat
 
 	out.TransactionCell = txCell
 	out.NextAccount = nextAccount
 	out.OutMessages = outMessages
 	out.EndLT = endLT
-	out.AccountStorageStat = next.storageStat
-	out.StorageStatRecomputed = next.storageStatRecomputed
+	if next.storageStat != nil && transactionStorageExtraDictHash(next.state.StorageInfo.StorageExtra) != nil {
+		out.AccountStorageStat = next.storageStat.dict.AsCell()
+	}
 	return nil
 }
 
