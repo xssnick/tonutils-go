@@ -9,7 +9,11 @@ import (
 	"os"
 	"testing"
 
+	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tvm/cell"
+	execop "github.com/xssnick/tonutils-go/tvm/op/exec"
+	mathop "github.com/xssnick/tonutils-go/tvm/op/math"
+	stackop "github.com/xssnick/tonutils-go/tvm/op/stack"
 	"github.com/xssnick/tonutils-go/tvm/vm"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
 )
@@ -60,6 +64,59 @@ func TestTVMCrossEmulatorTickTockTransaction(t *testing.T) {
 		}
 		assertTickTockMatchesReference(t, goRes, refRes)
 	})
+}
+
+func TestTVMCrossEmulatorTickTockSignedAccountID(t *testing.T) {
+	cfg := testTxParams{
+		Now:        uint32(tonopsTestTime.Unix()),
+		RandSeed:   tonopsTestSeed,
+		ConfigRoot: mustReferenceTransactionConfigRoot(t),
+	}
+	data := cell.BeginCell().MustStoreUInt(0xaa, 8).EndCell()
+	negative := codeFromBuilders(t,
+		stackop.PUSHREF(cell.BeginCell().MustStoreUInt(0x22, 8).EndCell()).Serialize(),
+		execop.POPCTR(4).Serialize(),
+	)
+	// Drop the entry point and the tock flag, then branch on the account ID.
+	code := codeFromBuilders(t,
+		stackop.DROP().Serialize(),
+		stackop.DROP().Serialize(),
+		mathop.ISNEG().Serialize(),
+		execop.IFJMPREF(negative).Serialize(),
+		stackop.PUSHREF(cell.BeginCell().MustStoreUInt(0x11, 8).EndCell()).Serialize(),
+		execop.POPCTR(4).Serialize(),
+	)
+
+	for _, first := range []byte{0x00, 0x7f, 0x80, 0xff} {
+		id := bytes.Repeat([]byte{0x3c}, 32)
+		id[0] = first
+		addr := address.NewAddress(0, 0xff, id)
+		shard, err := buildTickTockShardAccountForTest(t, addr, code, data, tickTockTestBalance)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for _, tock := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%02x/tock=%t", first, tock), func(t *testing.T) {
+				got, err := testEmulateTickTockTransaction(NewTVM(), shard, tock, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ref, err := runReferenceTickTockShardAccountWithConfigRoot(shard, tock, cfg.Now, cfg.RandSeed, cfg.ConfigRoot)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				assertTickTockMatchesReference(t, got, ref)
+				if !sameCellHash(got.TransactionCell, ref.txCell) {
+					t.Fatal("transaction hash mismatch")
+				}
+				if !sameCellHash(got.NextAccount.ShardAccountCell(), ref.shardCell) {
+					t.Fatal("shard account hash mismatch")
+				}
+			})
+		}
+	}
 }
 
 func TestTVMCrossEmulatorTickTockAllGlobalVersionsSmoke(t *testing.T) {

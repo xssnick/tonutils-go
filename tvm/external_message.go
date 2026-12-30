@@ -545,7 +545,13 @@ func messageEmulationAccountAddr(addr *address.Address) (*big.Int, error) {
 	if addr.Type() != address.StdAddress || addr.BitsLen() != 256 {
 		return nil, errors.New("tick/tock emulation requires std 256-bit address")
 	}
-	return new(big.Int).SetBytes(addr.Data()), nil
+
+	// Transaction::prepare_vm_stack imports the Tick/Tock account ID as a signed 256-bit integer.
+	id := new(big.Int).SetBytes(addr.Data())
+	if id.Bit(255) != 0 {
+		id.Sub(id, new(big.Int).Lsh(big.NewInt(1), 256))
+	}
+	return id, nil
 }
 
 func messageIncomingValue(value tuple.Tuple, trace *cell.Trace) tuple.Tuple {

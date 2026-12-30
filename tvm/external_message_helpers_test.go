@@ -1,6 +1,7 @@
 package tvm
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"testing"
@@ -265,18 +266,33 @@ func assertMessageTupleSliceUInt(t *testing.T, tup tuple.Tuple, idx int, bits ui
 }
 
 func TestMessageEmulationAccountAddr(t *testing.T) {
-	addrInt, err := messageEmulationAccountAddr(tickTockTestAddr)
-	if err != nil {
-		t.Fatalf("messageEmulationAccountAddr failed: %v", err)
-	}
-	if addrInt.Cmp(new(big.Int).SetBytes(tickTockTestAddr.Data())) != 0 {
-		t.Fatalf("unexpected account int: got %s", addrInt.String())
+	limit := new(big.Int).Lsh(big.NewInt(1), 255)
+	for _, tc := range []struct {
+		first, rest byte
+		want        *big.Int
+	}{
+		{0x00, 0x00, big.NewInt(0)},
+		{0x7f, 0xff, new(big.Int).Sub(limit, big.NewInt(1))},
+		{0x80, 0x00, new(big.Int).Neg(limit)},
+		{0xff, 0xff, big.NewInt(-1)},
+	} {
+		id := bytes.Repeat([]byte{tc.rest}, 32)
+		id[0] = tc.first
+		for _, wc := range []int8{0, -1} {
+			got, err := messageEmulationAccountAddr(address.NewAddress(0, byte(wc), id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Cmp(tc.want) != 0 {
+				t.Errorf("%d:%x: got %s, want %s", wc, id, got, tc.want)
+			}
+		}
 	}
 
-	if _, err = messageEmulationAccountAddr(nil); err == nil {
+	if _, err := messageEmulationAccountAddr(nil); err == nil {
 		t.Fatal("nil address should fail")
 	}
-	if _, err = messageEmulationAccountAddr(address.NewAddressNone()); err == nil {
+	if _, err := messageEmulationAccountAddr(address.NewAddressNone()); err == nil {
 		t.Fatal("non-std address should fail")
 	}
 }
