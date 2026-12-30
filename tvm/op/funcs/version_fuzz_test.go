@@ -11,7 +11,6 @@ import (
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 	circlbls "github.com/xssnick/tonutils-go/tvm/internal/bls12381"
-	localec "github.com/xssnick/tonutils-go/tvm/internal/secp256k1"
 	"github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vm"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
@@ -636,10 +635,7 @@ func FuzzTVMVersionedCryptoV14Edges(f *testing.F) {
 			privBytes[31] = 11 + byte(seed%17)
 			nonceBytes := make([]byte, 32)
 			nonceBytes[31] = 13 + byte(seed%19)
-			v, r, s, _, ok := localec.SignRecoverable(privBytes, nonceBytes, hash[:])
-			if !ok {
-				t.Fatal("SignRecoverable failed")
-			}
+			v, r, s, _ := signSecp256k1Recoverable(privBytes, nonceBytes, hash[:])
 
 			st := newFuncTestState(t, nil)
 			st.GlobalVersion = version
@@ -866,8 +862,8 @@ func fuzzFuncsEcrecoverEthereumCase(t *testing.T, recoveryID byte, seed uint64) 
 		nonceBytes[30] = 1 + byte((seed+i*29)%251)
 		nonceBytes[31] = 1 + byte((seed*17+i*31)%251)
 
-		v, r, s, pub, ok := localec.SignRecoverable(privBytes, nonceBytes, hash[:])
-		if ok && v == recoveryID {
+		v, r, s, pub := signSecp256k1Recoverable(privBytes, nonceBytes, hash[:])
+		if v == recoveryID {
 			return fuzzFuncsEcrecoverCase{
 				hash: hash,
 				v:    v + 27,

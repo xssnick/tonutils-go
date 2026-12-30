@@ -401,10 +401,7 @@ func TestTonopsSignatureAndCurveOps(t *testing.T) {
 	privBytes[31] = 9
 	nonceBytes := make([]byte, 32)
 	nonceBytes[31] = 7
-	v, r, s, pubBytes, ok := localec.SignRecoverable(privBytes, nonceBytes, hash[:])
-	if !ok {
-		t.Fatal("SignRecoverable failed")
-	}
+	v, r, s, pubBytes := signSecp256k1Recoverable(privBytes, nonceBytes, hash[:])
 
 	st = newFuncTestState(t, nil)
 	if err := st.Stack.PushInt(new(big.Int).SetBytes(hash[:])); err != nil {
@@ -537,10 +534,7 @@ func TestECRecoverEthereumRecoveryIDsStartAtV14(t *testing.T) {
 	privBytes[31] = 11
 	nonceBytes := make([]byte, 32)
 	nonceBytes[31] = 13
-	v, r, s, pub, ok := localec.SignRecoverable(privBytes, nonceBytes, hash[:])
-	if !ok {
-		t.Fatal("SignRecoverable failed")
-	}
+	v, r, s, pub := signSecp256k1Recoverable(privBytes, nonceBytes, hash[:])
 
 	pushArgs := func(st *vm.State, recoveryID byte) {
 		t.Helper()

@@ -12,7 +12,6 @@ import (
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
-	localec "github.com/xssnick/tonutils-go/tvm/internal/secp256k1"
 	"github.com/xssnick/tonutils-go/tvm/tuple"
 	"github.com/xssnick/tonutils-go/tvm/vm"
 	"github.com/xssnick/tonutils-go/tvm/vmerr"
@@ -476,10 +475,7 @@ func TestTonGasCommitAndSignatureOps(t *testing.T) {
 		privKey[31] = 9
 		nonce := make([]byte, 32)
 		nonce[31] = 7
-		v, r, s, pubUncompressed, okRecover := localec.SignRecoverable(privKey, nonce, hash[:])
-		if !okRecover {
-			t.Fatal("SignRecoverable should succeed for test vectors")
-		}
+		v, r, s, pubUncompressed := signSecp256k1Recoverable(privKey, nonce, hash[:])
 
 		st = newFuncTestState(t, nil)
 		if err := st.Stack.PushInt(new(big.Int).SetBytes(hash[:])); err != nil {

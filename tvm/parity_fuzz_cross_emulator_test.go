@@ -19,10 +19,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
-	localec "github.com/xssnick/tonutils-go/tvm/internal/secp256k1"
 	cellsliceop "github.com/xssnick/tonutils-go/tvm/op/cellslice"
 	dictop "github.com/xssnick/tonutils-go/tvm/op/dict"
 	execop "github.com/xssnick/tonutils-go/tvm/op/exec"
@@ -10047,16 +10047,10 @@ func TestTVMDifferentialFuzzCryptoGapOps(t *testing.T) {
 	badEdSigS := ed25519.Sign(edKey, []byte("different-ed25519-slice"))
 
 	ecrecoverHash := bytes.Repeat([]byte{0x42}, 32)
-	ecrecoverV, ecrecoverR, ecrecoverS, _, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), ecrecoverHash)
-	if !ok {
-		t.Fatal("failed to build secp256k1 recovery fixture")
-	}
-	_, _, _, xonlyBasePub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x67}, 32), bytes.Repeat([]byte{0x22}, 32))
-	if !ok {
-		t.Fatal("failed to build secp256k1 xonly fixture")
-	}
+	ecrecoverV, ecrecoverR, ecrecoverS, _ := signSecp256k1Recoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), ecrecoverHash)
+	_, _, _, xonlyBasePub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x67}, 32), bytes.Repeat([]byte{0x22}, 32))
 	secpXOnlyKey := new(big.Int).SetBytes(xonlyBasePub[1:33])
-	secpTooLargeTweak := new(big.Int).SetBytes(localec.CurveOrderBytes())
+	secpTooLargeTweak := secp256k1.Params().N
 
 	p256D := big.NewInt(7)
 	p256Scalar := p256D.FillBytes(make([]byte, 32))

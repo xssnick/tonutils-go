@@ -2,217 +2,123 @@ package secp256k1
 
 import (
 	"bytes"
-	"crypto/sha256"
+	"encoding/hex"
 	"math/big"
 	"testing"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
-func pointsEqual(a, b point) bool {
-	if a.inf || b.inf {
-		return a.inf == b.inf
-	}
-	return a.x.Cmp(b.x) == 0 && a.y.Cmp(b.y) == 0
-}
+const (
+	testHash = "5e9c8e18821465cc383e4ddb2631a1849b0d0cf1d9758f64f3302490e04f560b"
+	testX    = "acd484e2f0c7f65309ad178a9f559abde09796974c57e714c35f110dfc27ccbe" // x of 9*G, whose y is odd
+	testPub  = "046930f46dd0b16d866d59d1054aa63298b357499cd1862ef16f3f55f1cafceb82f8fcdfbfe88d36edf9cd2d3c99c8d451b3b4a14091da40d00e9333c3d37fe6ab"
+	allOnes  = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+)
 
-func mustPointFromUncompressed(t *testing.T, data []byte) point {
+func mustHex(t *testing.T, s string) []byte {
 	t.Helper()
 
-	if len(data) != 65 || data[0] != 0x04 {
-		t.Fatalf("unexpected uncompressed key encoding: %x", data)
+	data, err := hex.DecodeString(s)
+	if err != nil {
+		t.Fatal(err)
 	}
-	p := point{
-		x: new(big.Int).SetBytes(data[1:33]),
-		y: new(big.Int).SetBytes(data[33:]),
-	}
-	if !isOnCurve(p) {
-		t.Fatalf("decoded point is not on curve")
-	}
-	return p
+	return data
 }
 
-func modTest(v, m *big.Int) *big.Int {
-	out := new(big.Int).Mod(v, m)
-	if out.Sign() < 0 {
-		out.Add(out, m)
-	}
-	return out
+func bytes32(v *big.Int) []byte {
+	return v.FillBytes(make([]byte, 32))
 }
 
-func TestCurveArithmeticHelpers(t *testing.T) {
-	if got := CurveOrderBytes(); len(got) != 32 || !bytes.Equal(got, curveN.FillBytes(make([]byte, 32))) {
-		t.Fatalf("unexpected curve order bytes: %x", got)
-	}
+func TestRecoverUncompressedVectors(t *testing.T) {
+	const (
+		r0 = "989c0b76cb563971fdc9bef31ec06c3560f3249d6ee9e5d83c57625596e05f6f"
+		s0 = "aeb3502dc5d5eb55168445f30affa63d76c018b17fd164610678f2154e01cd23"
+		r1 = "f991f944d1e1954a7fc8b9bf62e0d78f015f4c07762d505e20e6c45260a3661b"
+		s1 = "cabf36b5f530c0788fed7d57cae642fd71caf19a87d9cfca05f90313bd98d1b2"
+	)
+	n := curveN.Text(16)
 
-	defer func() {
-		if r := recover(); r == nil {
-			t.Fatal("mustBigHex should panic on invalid input")
+	for _, tc := range []struct {
+		name string
+		hash string
+		r, s string
+		v    byte
+		want string
+	}{
+		{"even y", testHash, r0, s0, 0, testPub},
+		{"odd y", testHash, r1, s1, 1, testPub},
+		{"x above order, even y", testHash, "2", testHash, 2, "04c6b4d51c3fb66a71bda7b6a8dc3ac16566f02ed4e4d4b1b35dc08d859d9bc51db3aa569559aec8ea348f9471c94c946012e95ba1778051da6ef245d25294acf6"},
+		{"x above order, odd y", testHash, "2", testHash, 3, "04f161edbee094e2d6b4ff987305b94543dfa3058997a92dd6f30f1f6a98ab4eb1e2c554c452f96e956ffaeaeb490e61bd9d73b893cf23b5342efe184d25c65e9f"},
+		{"hash above order", allOnes, "5cbdf0646e5db4eaa398f365f2ea7a0e3d419b7e0330e39ce92bddedcac4f9bc", "84c16df25756d293fef21f7dd00ffd254056377b6c4fa6d829f6228f92764d61", 0, "044bd98645ccda2a528ae5641e6a91e9b1aef6d90530e65a4df5e8af7bdde1658314785a1903e309eed253a232ab535f4d828c39de18019a658cfd0b14fdbe59b7"},
+		{"x above order is not on the curve", testHash, "1", testHash, 2, ""},
+		{"x above field", testHash, r0, s0, 2, ""},
+		{"unknown recovery id", testHash, r0, s0, 4, ""},
+		{"zero r", testHash, "0", s0, 0, ""},
+		{"zero s", testHash, r0, "0", 0, ""},
+		{"r equal to order", testHash, n, s0, 0, ""},
+		{"s equal to order", testHash, r0, n, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _ := new(big.Int).SetString(tc.r, 16)
+			s, _ := new(big.Int).SetString(tc.s, 16)
+
+			got, ok := RecoverUncompressed(mustHex(t, tc.hash), r, s, tc.v)
+			if ok != (tc.want != "") || !bytes.Equal(got, mustHex(t, tc.want)) {
+				t.Fatalf("recovered %x (%v), want %s", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecoverUncompressedRejectsInfinity(t *testing.T) {
+	// With R = k*G and e = s*k the recovered key is r^-1 * (s*R - e*G) = 0.
+	k := new(secp256k1.ModNScalar).SetInt(9)
+	s := new(secp256k1.ModNScalar).SetInt(12345)
+	hash := new(secp256k1.ModNScalar).Mul2(k, s).Bytes()
+
+	r := new(big.Int).SetBytes(mustHex(t, testX))
+	if got, ok := RecoverUncompressed(hash[:], r, big.NewInt(12345), 1); ok || got != nil {
+		t.Fatalf("recovered %x, want failure at infinity", got)
+	}
+}
+
+func TestXOnlyPubkeyTweakAddUncompressedVectors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		key, tweak []byte
+		want       string
+	}{
+		{"zero tweak", mustHex(t, testX), make([]byte, 32), "04" + testX + "33cc76de4f5826029bc7f68e89c49e165227775bc8a071f0fa33d9d439b05ff8"},
+		{"tweak", mustHex(t, testX), mustHex(t, testHash), "04f310f5394343b8d0e09d560054b222ea98923901183852bd46d317fe3cd6b6051210073caaa99372f448303b8252281ed8075c388d647b244b3867029657a36b"},
+		// The even-y point with this x is -9*G.
+		{"result at infinity", mustHex(t, testX), bytes32(big.NewInt(9)), ""},
+		{"tweak equal to order", mustHex(t, testX), bytes32(curveN), ""},
+		{"key equal to field prime", bytes32(curveP), make([]byte, 32), ""},
+		{"key not on the curve", make([]byte, 32), make([]byte, 32), ""},
+		{"short key", []byte{1}, make([]byte, 32), ""},
+		{"short tweak", mustHex(t, testX), []byte{1}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := XOnlyPubkeyTweakAddUncompressed(tc.key, tc.tweak)
+			if ok != (tc.want != "") || !bytes.Equal(got, mustHex(t, tc.want)) {
+				t.Fatalf("tweaked key %x (%v), want %s", got, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecoverUncompressedAllocations(t *testing.T) {
+	hash := mustHex(t, testHash)
+	r := big.NewInt(2)
+	s := new(big.Int).SetBytes(hash)
+
+	// Affine big.Int point arithmetic needs thousands of allocations per call.
+	if got := testing.AllocsPerRun(10, func() {
+		if _, ok := RecoverUncompressed(hash, r, s, 2); !ok {
+			t.Fatal("recovery failed")
 		}
-	}()
-	_ = mustBigHex("not-hex")
-}
-
-func TestCurveArithmeticAndSerialization(t *testing.T) {
-	if got := modTest(big.NewInt(-1), big.NewInt(7)); got.Int64() != 6 {
-		t.Fatalf("unexpected mod result: %v", got)
-	}
-
-	if got := scalarFromBytes(curveN.FillBytes(make([]byte, 32))); got.Sign() != 0 {
-		t.Fatalf("scalar should wrap modulo curve order, got %v", got)
-	}
-
-	if inv := inverse(big.NewInt(0), curveP); inv != nil {
-		t.Fatalf("inverse(0) should be nil, got %v", inv)
-	}
-
-	if !isOnCurve(curveG) {
-		t.Fatal("generator should be on curve")
-	}
-	if !isOnCurve(point{inf: true}) {
-		t.Fatal("point at infinity should be accepted")
-	}
-	if isOnCurve(point{x: big.NewInt(1), y: big.NewInt(1)}) {
-		t.Fatal("unexpected invalid point reported as on-curve")
-	}
-
-	cp := copyPoint(curveG)
-	cp.x.Add(cp.x, big.NewInt(1))
-	if curveG.x.Cmp(cp.x) == 0 {
-		t.Fatal("copyPoint should deep-copy coordinates")
-	}
-
-	neg := negate(curveG)
-	if !pointsEqual(add(curveG, neg), point{inf: true}) {
-		t.Fatal("point plus its negation should be infinity")
-	}
-	if !pointsEqual(add(point{inf: true}, curveG), curveG) {
-		t.Fatal("adding infinity should return the other operand")
-	}
-	if !pointsEqual(add(curveG, point{inf: true}), curveG) {
-		t.Fatal("adding infinity should return the other operand")
-	}
-
-	if !pointsEqual(double(curveG), add(curveG, curveG)) {
-		t.Fatal("double should match self-addition")
-	}
-	if !double(point{x: big.NewInt(1), y: big.NewInt(0)}).inf {
-		t.Fatal("doubling a point with y=0 should return infinity")
-	}
-
-	if !scalarMult(curveG, big.NewInt(0)).inf {
-		t.Fatal("scalar multiplication by zero should return infinity")
-	}
-	if !pointsEqual(scalarMult(curveG, big.NewInt(1)), curveG) {
-		t.Fatal("scalar multiplication by one should return the base point")
-	}
-	if !pointsEqual(scalarMult(curveG, big.NewInt(2)), double(curveG)) {
-		t.Fatal("scalar multiplication by two should match doubling")
-	}
-
-	square := modTest(new(big.Int).Mul(curveG.y, curveG.y), curveP)
-	root := modSqrt(square)
-	if root == nil || modTest(new(big.Int).Mul(root, root), curveP).Cmp(square) != 0 {
-		t.Fatal("modSqrt should recover a square root for quadratic residues")
-	}
-	if got := modSqrt(new(big.Int).Sub(curveP, big.NewInt(1))); got != nil {
-		t.Fatalf("expected no square root for -1 mod p, got %v", got)
-	}
-
-	enc := serializeUncompressed(curveG)
-	if len(enc) != 65 || enc[0] != 0x04 {
-		t.Fatalf("unexpected uncompressed encoding: %x", enc)
-	}
-	if got := serializeUncompressed(point{inf: true}); got != nil {
-		t.Fatalf("expected nil encoding for infinity, got %x", got)
-	}
-}
-
-func TestParseTweakSignAndRecover(t *testing.T) {
-	if _, ok := parseXOnlyEven([]byte{1, 2, 3}); ok {
-		t.Fatal("short x-only key should fail")
-	}
-	if _, ok := parseXOnlyEven(curveP.FillBytes(make([]byte, 32))); ok {
-		t.Fatal("x >= p should fail")
-	}
-
-	var invalidX []byte
-	for i := uint64(0); ; i++ {
-		candidate := new(big.Int).SetUint64(i).FillBytes(make([]byte, 32))
-		if _, ok := parseXOnlyEven(candidate); !ok {
-			invalidX = candidate
-			break
-		}
-	}
-	if _, ok := parseXOnlyEven(invalidX); ok {
-		t.Fatal("non-curve x-only key should fail")
-	}
-
-	xOnly := curveG.x.FillBytes(make([]byte, 32))
-	pubPoint, ok := parseXOnlyEven(xOnly)
-	if !ok {
-		t.Fatal("generator x-coordinate should parse as x-only pubkey")
-	}
-	if pubPoint.y.Bit(0) != 0 {
-		t.Fatal("parsed x-only pubkey should use the even y branch")
-	}
-
-	if _, ok = XOnlyPubkeyTweakAddUncompressed([]byte{1}, make([]byte, 32)); ok {
-		t.Fatal("invalid x-only pubkey length should fail")
-	}
-	if _, ok = XOnlyPubkeyTweakAddUncompressed(xOnly, []byte{1}); ok {
-		t.Fatal("invalid tweak length should fail")
-	}
-	if _, ok = XOnlyPubkeyTweakAddUncompressed(xOnly, curveN.FillBytes(make([]byte, 32))); ok {
-		t.Fatal("tweak >= curve order should fail")
-	}
-	tweaked, ok := XOnlyPubkeyTweakAddUncompressed(xOnly, make([]byte, 32))
-	if !ok {
-		t.Fatal("zero tweak should succeed")
-	}
-	if want := serializeUncompressed(curveG); !bytes.Equal(tweaked, want) {
-		t.Fatalf("unexpected tweak-add result:\nwant %x\ngot  %x", want, tweaked)
-	}
-
-	hash := sha256.Sum256([]byte("tonutils-go secp256k1"))
-	if _, _, _, _, ok = SignRecoverable(make([]byte, 32), []byte{1}, hash[:]); ok {
-		t.Fatal("zero private key should fail")
-	}
-	if _, _, _, _, ok = SignRecoverable([]byte{1}, make([]byte, 32), hash[:]); ok {
-		t.Fatal("zero nonce should fail")
-	}
-
-	priv := make([]byte, 32)
-	priv[31] = 9
-	nonce := make([]byte, 32)
-	nonce[31] = 7
-	v, r, s, pub, ok := SignRecoverable(priv, nonce, hash[:])
-	if !ok {
-		t.Fatal("SignRecoverable should succeed for valid inputs")
-	}
-	if len(pub) != 65 {
-		t.Fatalf("unexpected pubkey length: %d", len(pub))
-	}
-
-	recovered, ok := RecoverUncompressed(hash[:], r, s, v)
-	if !ok {
-		t.Fatal("RecoverUncompressed should recover the public key")
-	}
-	if !bytes.Equal(recovered, pub) {
-		t.Fatalf("unexpected recovered pubkey:\nwant %x\ngot  %x", pub, recovered)
-	}
-
-	pubPoint = mustPointFromUncompressed(t, pub)
-	if !verify(hash[:], r, s, pubPoint) {
-		t.Fatal("signature should verify against the recovered public key")
-	}
-	tamperedHash := sha256.Sum256([]byte("different message"))
-	if verify(tamperedHash[:], r, s, pubPoint) {
-		t.Fatal("signature should not verify for a different message")
-	}
-
-	if _, ok = RecoverUncompressed(hash[:], r, s, 4); ok {
-		t.Fatal("invalid recovery id should fail")
-	}
-	if _, ok = RecoverUncompressed(hash[:], big.NewInt(0), s, v); ok {
-		t.Fatal("invalid r should fail recovery")
+	}); got > 16 {
+		t.Fatalf("recovery made %.0f allocations, want at most 16", got)
 	}
 }

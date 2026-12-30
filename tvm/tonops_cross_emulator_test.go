@@ -14,10 +14,10 @@ import (
 	"os"
 	"testing"
 
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
-	localec "github.com/xssnick/tonutils-go/tvm/internal/secp256k1"
 	execop "github.com/xssnick/tonutils-go/tvm/op/exec"
 	funcsop "github.com/xssnick/tonutils-go/tvm/op/funcs"
 	stackop "github.com/xssnick/tonutils-go/tvm/op/stack"
@@ -212,10 +212,7 @@ func TestTVMCrossEmulatorTonOps(t *testing.T) {
 		ToSlice()
 
 	ecrecoverHash := bytes.Repeat([]byte{0x42}, 32)
-	ecrecoverV, ecrecoverR, ecrecoverS, ecrecoverPub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), ecrecoverHash)
-	if !ok {
-		t.Fatal("failed to build secp256k1 recovery fixture")
-	}
+	ecrecoverV, ecrecoverR, ecrecoverS, ecrecoverPub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), ecrecoverHash)
 	ecrecoverEthV := ecrecoverV + 27
 	ecrecoverSuccessGoStack := func() []any {
 		return []any{
@@ -225,12 +222,9 @@ func TestTVMCrossEmulatorTonOps(t *testing.T) {
 			int64(-1),
 		}
 	}
-	_, _, _, xonlyBasePub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x67}, 32), bytes.Repeat([]byte{0x22}, 32))
-	if !ok {
-		t.Fatal("failed to build secp256k1 xonly fixture")
-	}
+	_, _, _, xonlyBasePub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x41}, 32), bytes.Repeat([]byte{0x67}, 32), bytes.Repeat([]byte{0x22}, 32))
 	secpXOnlyKey := new(big.Int).SetBytes(xonlyBasePub[1:33])
-	secpTooLargeTweak := new(big.Int).SetBytes(localec.CurveOrderBytes())
+	secpTooLargeTweak := secp256k1.Params().N
 
 	p256Priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {

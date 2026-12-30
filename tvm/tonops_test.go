@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/tlb"
 	"github.com/xssnick/tonutils-go/tvm/cell"
@@ -544,10 +545,7 @@ func TestTonOpsCHKSIGN(t *testing.T) {
 func TestTonOpsCryptoPrimitives(t *testing.T) {
 	t.Run("ECRECOVERRecoversUncompressedPublicKey", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{0x42}, 32)
-		v, r, s, pub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
-		if !ok {
-			t.Fatal("failed to build secp256k1 test vector")
-		}
+		v, r, s, pub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
 
 		st := vmcore.NewStack()
 		if err := st.PushInt(new(big.Int).SetBytes(hash)); err != nil {
@@ -637,10 +635,7 @@ func TestTonOpsCryptoPrimitives(t *testing.T) {
 
 	t.Run("SECP256K1XOnlyPubkeyTweakAddReturnsTweakedPubKey", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{0x21}, 32)
-		_, _, _, pub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
-		if !ok {
-			t.Fatal("failed to build secp256k1 xonly fixture")
-		}
+		_, _, _, pub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
 
 		tweak := big.NewInt(7)
 		expected, ok := localec.XOnlyPubkeyTweakAddUncompressed(pub[1:33], tweak.FillBytes(make([]byte, 32)))
@@ -722,14 +717,11 @@ func TestTonOpsCryptoPrimitives(t *testing.T) {
 
 	t.Run("SECP256K1XOnlyPubkeyTweakAddReturnsFalseOnTooLargeTweak", func(t *testing.T) {
 		hash := bytes.Repeat([]byte{0x21}, 32)
-		_, _, _, pub, ok := localec.SignRecoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
-		if !ok {
-			t.Fatal("failed to build secp256k1 xonly fixture")
-		}
+		_, _, _, pub := signSecp256k1Recoverable(bytes.Repeat([]byte{0x31}, 32), bytes.Repeat([]byte{0x57}, 32), hash)
 
 		st := vmcore.NewStack()
 		_ = st.PushInt(new(big.Int).SetBytes(pub[1:33]))
-		_ = st.PushInt(new(big.Int).SetBytes(localec.CurveOrderBytes()))
+		_ = st.PushInt(secp256k1.Params().N)
 
 		state := &vmcore.State{
 			GlobalVersion: vmcore.MaxSupportedGlobalVersion,
