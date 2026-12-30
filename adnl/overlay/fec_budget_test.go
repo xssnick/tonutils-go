@@ -577,7 +577,7 @@ func TestProcessFECBroadcastRecontendsAfterCleanup(t *testing.T) {
 		priv,
 		CertificateEmpty{},
 		Message{Overlay: bytes.Repeat([]byte{0xD4}, 32)},
-		BroadcastFlagAnySender,
+		0,
 		WithBroadcastFECSymbolSize(8),
 	)
 	if err != nil {
@@ -657,7 +657,7 @@ func TestProcessFECBroadcastShortDoesNotContinueAfterCleanup(t *testing.T) {
 		priv,
 		CertificateEmpty{},
 		Message{Overlay: bytes.Repeat([]byte{0xD7}, 32)},
-		BroadcastFlagAnySender,
+		0,
 		WithBroadcastFECSymbolSize(256),
 	)
 	if err != nil {

@@ -1966,6 +1966,69 @@ func TestProcessBroadcastTwoStepFECRelayDoesNotDelayDecodedDelivery(t *testing.T
 	}
 }
 
+func TestProcessBroadcastTwoStepFECRelaysLateDirectPartOnce(t *testing.T) {
+	o, state, parts, sourceADNL := newTwoStepFECReceiveFixture(t, 99)
+	t.Cleanup(o.BroadcastReceiver.Close)
+	relayed := make(chan []byte, len(parts))
+	peer := &twoStepRelayTestPeer{
+		id: bytes.Repeat([]byte{0xB6}, 32),
+		send: func(_ context.Context, body []byte) error {
+			relayed <- append([]byte(nil), body...)
+			return nil
+		},
+	}
+	o.EnableBroadcastTwoStep(bytes.Repeat([]byte{106}, 32), mockBroadcastPeerSet{peers: []BroadcastPeer{peer}}, state)
+	handled := 0
+	o.SetBroadcastHandlerWithInfo(func(tl.Serializable, BroadcastInfo) BroadcastDisposition {
+		handled++
+		return BroadcastDispositionAcceptAndRelay
+	})
+
+	for i := range 2 {
+		if err := o.processBroadcastTwoStepFEC(parts[i], bytes.Repeat([]byte{byte(0xC0 + i)}, 32)); err != nil {
+			t.Fatalf("relayed part %d failed: %v", i, err)
+		}
+	}
+	if handled != 1 {
+		t.Fatalf("delivered %d broadcasts before the direct part, want 1", handled)
+	}
+
+	// Parts of other nodes and forged direct parts are never relayed, and a
+	// forged one does not use up the relay.
+	if err := o.processBroadcastTwoStepFEC(parts[2], bytes.Repeat([]byte{0xC2}, 32)); err != nil {
+		t.Fatal(err)
+	}
+	forged := *parts[3]
+	forged.Signature = make([]byte, ed25519.SignatureSize)
+	if err := o.processBroadcastTwoStepFEC(&forged, sourceADNL); err == nil {
+		t.Fatal("forged direct part was accepted")
+	}
+	if stats := o.BroadcastTwoStepRelayStats(); stats.EnqueuedTotal != 0 {
+		t.Fatalf("relayed %d parts before the direct one", stats.EnqueuedTotal)
+	}
+
+	for range 2 {
+		if err := o.processBroadcastTwoStepFEC(parts[3], sourceADNL); err != nil {
+			t.Fatalf("late direct part failed: %v", err)
+		}
+	}
+	want, err := tl.Serialize(parts[3], true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-relayed:
+		if !bytes.Equal(got, want) {
+			t.Fatal("relayed part differs from the direct one")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late direct part was not relayed")
+	}
+	if stats := o.BroadcastTwoStepRelayStats(); stats.EnqueuedTotal != 1 || handled != 1 {
+		t.Fatalf("relayed %d parts and delivered %d broadcasts, want one each", stats.EnqueuedTotal, handled)
+	}
+}
+
 func newTwoStepSimpleReceiveFixture(t *testing.T, seed byte) (*ADNLOverlayWrapper, *BroadcastTwoStepState, *BroadcastTwoStepSimple) {
 	t.Helper()
 

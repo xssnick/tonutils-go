@@ -98,28 +98,92 @@ func TestADNLOverlayCheckRules(t *testing.T) {
 	o := w.CreateOverlayWithSettings(bytes.Repeat([]byte{0x10}, 32), 10, false, false)
 	o.SetAuthorizedKeys(map[string]uint32{"auth": 5, "tiny": 1})
 
-	if res := o.checkRules("any", 0, false); res != CertCheckResultForbidden {
+	if res := o.checkRules("any", 0, false, false); res != CertCheckResultForbidden {
 		t.Fatalf("expected forbidden for zero size")
 	}
-	if res := o.checkRules("auth", 5, false); res != CertCheckResultTrusted {
+	if res := o.checkRules("auth", 5, false, false); res != CertCheckResultTrusted {
 		t.Fatalf("expected trusted for authorized key")
 	}
-	if res := o.checkRules("tiny", 5, false); res != CertCheckResultForbidden {
+	if res := o.checkRules("tiny", 5, false, false); res != CertCheckResultForbidden {
 		t.Fatalf("expected forbidden for oversized authorized payload")
 	}
-	if res := o.checkRules("unknown", 11, false); res != CertCheckResultForbidden {
+	if res := o.checkRules("unknown", 11, false, false); res != CertCheckResultForbidden {
 		t.Fatalf("expected forbidden for oversized unauthorized payload")
 	}
-	if res := o.checkRules("unknown", 5, true); res != CertCheckResultForbidden {
+	if res := o.checkRules("unknown", 5, true, false); res != CertCheckResultForbidden {
 		t.Fatalf("expected forbidden for unauthorized fec")
 	}
-	if res := o.checkRules("unknown", 5, false); res != CertCheckResultNeedCheck {
+	if res := o.checkRules("unknown", 5, false, false); res != CertCheckResultNeedCheck {
 		t.Fatalf("expected need-check for allowed unauthorized payload")
+	}
+	if res := o.checkRules("unknown", 5, false, true); res != CertCheckResultForbidden {
+		t.Fatalf("expected forbidden for unauthorized any-sender payload")
+	}
+	if res := o.checkRules("auth", 5, false, true); res != CertCheckResultTrusted {
+		t.Fatalf("expected trusted for authorized any-sender payload")
 	}
 
 	o.trustUnauthorized = true
-	if res := o.checkRules("unknown", 5, false); res != CertCheckResultTrusted {
+	if res := o.checkRules("unknown", 5, false, false); res != CertCheckResultTrusted {
 		t.Fatalf("expected trusted for trustUnauthorized")
+	}
+}
+
+func TestADNLOverlayCertificateGrantsIssuerRights(t *testing.T) {
+	overlayID := bytes.Repeat([]byte{0x11}, 32)
+	sourceID := bytes.Repeat([]byte{0x12}, 32)
+	issuerPub, issuerPriv := keyPairFromSeed(31)
+	issuerID, err := tl.Hash(keys.PublicKeyED25519{Key: issuerPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expireAt := uint32(time.Now().Add(time.Hour).Unix())
+	trusted := Certificate{
+		IssuedBy: keys.PublicKeyED25519{Key: issuerPub},
+		ExpireAt: expireAt,
+		MaxSize:  64,
+		Signature: mustSignTL(t, CertificateId{
+			OverlayID: overlayID, Node: sourceID, ExpireAt: expireAt, MaxSize: 64,
+		}, issuerPriv),
+	}
+	needCheck := CertificateV2{
+		IssuedBy: keys.PublicKeyED25519{Key: issuerPub},
+		ExpireAt: expireAt,
+		MaxSize:  64,
+		Flags:    _CertFlagAllowFEC,
+		Signature: mustSignTL(t, CertificateIdV2{
+			OverlayID: overlayID, Node: sourceID, ExpireAt: expireAt, MaxSize: 64, Flags: _CertFlagAllowFEC,
+		}, issuerPriv),
+	}
+	authorized := map[string]uint32{string(issuerID): 64}
+
+	tests := []struct {
+		name        string
+		keys        map[string]uint32
+		certificate any
+		size        uint32
+		anySender   bool
+		want        CertCheckResult
+	}{
+		{"trusted certificate", authorized, trusted, 8, false, CertCheckResultTrusted},
+		{"trusted certificate raises a forbidden source", authorized, trusted, 32, false, CertCheckResultTrusted},
+		{"trusted certificate of an any-sender broadcast", authorized, trusted, 8, true, CertCheckResultTrusted},
+		{"need-check certificate", authorized, needCheck, 32, false, CertCheckResultNeedCheck},
+		{"certificate too small", authorized, trusted, 65, false, CertCheckResultForbidden},
+		{"unauthorized issuer", nil, trusted, 8, false, CertCheckResultNeedCheck},
+		{"unauthorized issuer of an any-sender broadcast", nil, trusted, 8, true, CertCheckResultForbidden},
+		{"no certificate", authorized, CertificateEmpty{}, 8, false, CertCheckResultNeedCheck},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			o := CreateExtendedADNL(newMockADNL()).CreateOverlayWithSettings(overlayID, 16, true, false)
+			o.SetAuthorizedKeys(tt.keys)
+
+			got, err := o.checkBroadcastSourceRules(sourceID, tt.certificate, tt.size, true, tt.anySender)
+			if got != tt.want || (err != nil) != (tt.want == CertCheckResultForbidden) {
+				t.Fatalf("source result = %v (%v), want %v", got, err, tt.want)
+			}
+		})
 	}
 }
 
@@ -1011,7 +1075,7 @@ func TestBroadcastFECRelayWaitsForUntrustedCheck(t *testing.T) {
 		})
 
 		_, priv := keyPairFromSeed(72)
-		sender, err := NewBroadcastFECSenderFromTL(priv, CertificateEmpty{}, Message{Overlay: bytes.Repeat([]byte{0xB4}, 32)}, BroadcastFlagAnySender, WithBroadcastFECSymbolSize(256))
+		sender, err := NewBroadcastFECSenderFromTL(priv, CertificateEmpty{}, Message{Overlay: bytes.Repeat([]byte{0xB4}, 32)}, 0, WithBroadcastFECSymbolSize(256))
 		if err != nil {
 			t.Fatalf("sender init failed: %v", err)
 		}
@@ -1057,7 +1121,7 @@ func TestBroadcastFECRelayWaitsForUntrustedCheck(t *testing.T) {
 		})
 
 		_, priv := keyPairFromSeed(73)
-		sender, err := NewBroadcastFECSenderFromTL(priv, CertificateEmpty{}, Message{Overlay: bytes.Repeat([]byte{0xC4}, 32)}, BroadcastFlagAnySender, WithBroadcastFECSymbolSize(256))
+		sender, err := NewBroadcastFECSenderFromTL(priv, CertificateEmpty{}, Message{Overlay: bytes.Repeat([]byte{0xC4}, 32)}, 0, WithBroadcastFECSymbolSize(256))
 		if err != nil {
 			t.Fatalf("sender init failed: %v", err)
 		}
@@ -1100,7 +1164,7 @@ func TestBroadcastFECRetryDoesNotAcknowledgeOrCommit(t *testing.T) {
 		priv,
 		CertificateEmpty{},
 		Message{Overlay: bytes.Repeat([]byte{0xD2}, 32)},
-		BroadcastFlagAnySender,
+		0,
 		WithBroadcastFECSymbolSize(256),
 	)
 	if err != nil {

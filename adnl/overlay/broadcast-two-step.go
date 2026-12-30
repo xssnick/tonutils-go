@@ -360,6 +360,14 @@ func (d *broadcastTwoStepRelayDispatcher) Stats() BroadcastTwoStepRelayStats {
 	}
 }
 
+type deliveredTwoStepBroadcast struct {
+	id broadcastTwoStepIDKey
+	// partRelayed is false while the part that the source sends to this node
+	// has not arrived. It must still be relayed after the local delivery,
+	// because no other node forwards it.
+	partRelayed bool
+}
+
 type BroadcastTwoStepState struct {
 	streams          map[broadcastTwoStepIDKey]*broadcastTwoStepStream
 	simpleAdmissions map[broadcastTwoStepIDKey]*broadcastAdmission
@@ -428,7 +436,7 @@ func (s *BroadcastTwoStepState) finishSimpleAdmission(id broadcastTwoStepIDKey, 
 		return
 	}
 	if disposition == BroadcastDispositionAcceptAndRelay || disposition == BroadcastDispositionIgnore {
-		s.registerDeliveredLocked(id)
+		s.registerDeliveredLocked(id, true)
 		s.completed++
 	}
 	delete(s.simpleAdmissions, id)
@@ -537,11 +545,11 @@ func (s *BroadcastTwoStepState) removeStreamLocked(id broadcastTwoStepIDKey, str
 	delete(s.streams, id)
 	s.releaseLocked(stream.budgetBytes)
 	if delivered {
-		s.registerDeliveredLocked(id)
+		s.registerDeliveredLocked(id, stream.rebroadcastedPart)
 	}
 }
 
-func (s *BroadcastTwoStepState) registerDeliveredLocked(id broadcastTwoStepIDKey) {
+func (s *BroadcastTwoStepState) registerDeliveredLocked(id broadcastTwoStepIDKey, partRelayed bool) {
 	if s.deliveredMax == 0 {
 		return
 	}
@@ -551,7 +559,7 @@ func (s *BroadcastTwoStepState) registerDeliveredLocked(id broadcastTwoStepIDKey
 		return
 	}
 
-	s.delivered[id] = s.deliveredList.PushBack(id)
+	s.delivered[id] = s.deliveredList.PushBack(&deliveredTwoStepBroadcast{id: id, partRelayed: partRelayed})
 	s.trimDeliveredLocked()
 }
 
@@ -565,6 +573,22 @@ func (s *BroadcastTwoStepState) isDeliveredLocked(id broadcastTwoStepIDKey) bool
 	return true
 }
 
+// claimLateRelayLocked reports whether the caller has to relay the direct part
+// of a delivered broadcast. Only one caller gets the claim.
+func (s *BroadcastTwoStepState) claimLateRelayLocked(id broadcastTwoStepIDKey) bool {
+	elem := s.delivered[id]
+	if elem == nil {
+		return false
+	}
+
+	broadcast := elem.Value.(*deliveredTwoStepBroadcast)
+	if broadcast.partRelayed {
+		return false
+	}
+	broadcast.partRelayed = true
+	return true
+}
+
 func (s *BroadcastTwoStepState) trimDeliveredLocked() {
 	for len(s.delivered) > s.deliveredMax {
 		elem := s.deliveredList.Front()
@@ -572,8 +596,7 @@ func (s *BroadcastTwoStepState) trimDeliveredLocked() {
 			return
 		}
 
-		id := elem.Value.(broadcastTwoStepIDKey)
-		delete(s.delivered, id)
+		delete(s.delivered, elem.Value.(*deliveredTwoStepBroadcast).id)
 		s.deliveredList.Remove(elem)
 	}
 }
@@ -923,7 +946,7 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepSimpleAdmission(
 		state.finishSimpleAdmission(id, admission, disposition)
 	}()
 
-	checkRes, err := a.checkBroadcastSourceRules(sourceID, t.Certificate, uint32(len(t.Data)), true)
+	checkRes, err := a.checkBroadcastSourceRules(sourceID, t.Certificate, uint32(len(t.Data)), true, false)
 	if err != nil {
 		return err
 	}
@@ -1021,7 +1044,11 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 	state.cleanupLocked(now, false)
 	if state.isDeliveredLocked(id) {
 		state.deliveredCacheHits++
+		relayLate := bytes.Equal(srcPeerID, t.SourceADNL) && !state.delivered[id].Value.(*deliveredTwoStepBroadcast).partRelayed
 		state.mx.Unlock()
+		if relayLate {
+			return twoStepFECPartResult{err: a.relayLateTwoStepFECPart(t, sourceID, broadcastID, id, state)}
+		}
 		return twoStepFECPartResult{}
 	}
 	stream := state.streams[id]
@@ -1030,7 +1057,7 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 	checkedNewStream := false
 	var trusted bool
 	if stream == nil {
-		checkRes, err := a.checkBroadcastSourceRules(sourceID, t.Certificate, t.DataSize, true)
+		checkRes, err := a.checkBroadcastSourceRules(sourceID, t.Certificate, t.DataSize, true, false)
 		if err != nil {
 			return twoStepFECPartResult{err: err}
 		}
@@ -1074,9 +1101,9 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 
 	state.mx.Lock()
 	if state.isDeliveredLocked(id) {
-		state.deliveredCacheHits++
+		// The next pass handles this part as one that came after the delivery.
 		state.mx.Unlock()
-		return twoStepFECPartResult{}
+		return twoStepFECPartResult{recontend: true}
 	}
 	stream = state.streams[id]
 	if stream == nil && !checkedNewStream {
@@ -1234,6 +1261,32 @@ func (a *ADNLOverlayWrapper) processBroadcastTwoStepFECPart(
 		return twoStepFECPartResult{err: delivery.err}
 	}
 	return twoStepFECPartResult{}
+}
+
+// relayLateTwoStepFECPart relays the direct part of a broadcast that was decoded
+// from the parts of other nodes first. The C++ node relays it as well, and the
+// remaining nodes may still need this symbol.
+func (a *ADNLOverlayWrapper) relayLateTwoStepFECPart(
+	t *BroadcastTwoStepFEC,
+	sourceID, broadcastID []byte,
+	id broadcastTwoStepIDKey,
+	state *BroadcastTwoStepState,
+) error {
+	if _, err := a.checkBroadcastSourceRules(sourceID, t.Certificate, t.DataSize, true, false); err != nil {
+		return err
+	}
+	if err := verifyBroadcastTwoStepFECSignature(t.Source, a.twoStepSignedOverlayID(), broadcastID, t.Seqno, t.Part, t.Signature); err != nil {
+		return err
+	}
+
+	state.mx.Lock()
+	relay := state.claimLateRelayLocked(id)
+	state.mx.Unlock()
+
+	if relay {
+		a.enqueueRebroadcastTwoStep(t.SourceADNL, t)
+	}
+	return nil
 }
 
 func (s *BroadcastTwoStepState) finishFECAdmission(id broadcastTwoStepIDKey, stream *broadcastTwoStepStream, admission *broadcastAdmission, disposition BroadcastDisposition) {

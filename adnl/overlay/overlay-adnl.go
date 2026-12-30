@@ -350,7 +350,7 @@ func (a *ADNLOverlayWrapper) Close() {
 	a.ADNLWrapper.detachOverlay(a)
 }
 
-func (a *ADNLOverlayWrapper) checkRules(keyId string, dataSize uint32, isFEC bool) CertCheckResult {
+func (a *ADNLOverlayWrapper) checkRules(keyId string, dataSize uint32, isFEC, isAnySender bool) CertCheckResult {
 	if dataSize == 0 {
 		return CertCheckResultForbidden
 	}
@@ -371,6 +371,11 @@ func (a *ADNLOverlayWrapper) checkRules(keyId string, dataSize uint32, isFEC boo
 	}
 	if a.trustUnauthorized {
 		return CertCheckResultTrusted
+	}
+	if isAnySender {
+		// An any-sender broadcast is not bound to its source, so nobody would
+		// answer for one from an unauthorized source.
+		return CertCheckResultForbidden
 	}
 	return CertCheckResultNeedCheck
 }
@@ -651,28 +656,29 @@ func (a *ADNLOverlayWrapper) relaySimpleBroadcast(sourcePeerID []byte, msg *Broa
 	return a.enqueueBroadcastRelayOps(false, ops)
 }
 
-func (a *ADNLOverlayWrapper) checkBroadcastSource(source keys.PublicKeyED25519, certificate any, dataSize uint32, isFEC bool) (CertCheckResult, []byte, error) {
+func (a *ADNLOverlayWrapper) checkBroadcastSource(source keys.PublicKeyED25519, certificate any, dataSize uint32, isFEC, isAnySender bool) (CertCheckResult, []byte, error) {
 	srcID, err := tl.Hash(&source)
 	if err != nil {
 		return CertCheckResultForbidden, nil, fmt.Errorf("source key id serialize failed: %w", err)
 	}
 
-	checkRes, err := a.checkBroadcastSourceRules(srcID, certificate, dataSize, isFEC)
+	checkRes, err := a.checkBroadcastSourceRules(srcID, certificate, dataSize, isFEC, isAnySender)
 	if err != nil {
 		return CertCheckResultForbidden, nil, err
 	}
 	return checkRes, srcID, nil
 }
 
-func (a *ADNLOverlayWrapper) checkBroadcastSourceRules(sourceID []byte, certificate any, dataSize uint32, isFEC bool) (CertCheckResult, error) {
-	checkRes := a.checkRules(string(sourceID), dataSize, isFEC)
+func (a *ADNLOverlayWrapper) checkBroadcastSourceRules(sourceID []byte, certificate any, dataSize uint32, isFEC, isAnySender bool) (CertCheckResult, error) {
+	checkRes := a.checkRules(string(sourceID), dataSize, isFEC, isAnySender)
 	if checkRes != CertCheckResultTrusted && certificate != nil {
 		var issuerID []byte
 
 		var certRes CertCheckResult
 		switch crt := certificate.(type) {
 		case CheckableCert:
-			certRes, err := crt.Check(sourceID, a.overlayId, dataSize, isFEC)
+			var err error
+			certRes, err = crt.Check(sourceID, a.overlayId, dataSize, isFEC)
 			if err != nil {
 				return CertCheckResultForbidden, fmt.Errorf("cert check failed: %w", err)
 			}
@@ -698,13 +704,13 @@ func (a *ADNLOverlayWrapper) checkBroadcastSourceRules(sourceID []byte, certific
 		}
 
 		if issuerID != nil {
-			issuerRes := a.checkRules(string(issuerID), dataSize, isFEC)
-			if issuerRes > certRes {
-				issuerRes = certRes
-			}
-
-			if issuerRes > checkRes {
-				checkRes = issuerRes
+			// A certificate grants at most what its issuer may do itself, and never
+			// takes away what the source is allowed without it.
+			issuerRes := a.checkRules(string(issuerID), dataSize, isFEC, isAnySender)
+			if issuerRes == CertCheckResultTrusted && certRes == CertCheckResultTrusted {
+				checkRes = CertCheckResultTrusted
+			} else if issuerRes != CertCheckResultForbidden {
+				checkRes = CertCheckResultNeedCheck
 			}
 		}
 	}
@@ -773,7 +779,7 @@ func (a *ADNLOverlayWrapper) processBroadcast(t *Broadcast, sourcePeerID []byte)
 		}
 	}()
 
-	checkRes, srcID, err := a.checkBroadcastSource(sourceKey, t.Certificate, uint32(len(t.Data)), false)
+	checkRes, srcID, err := a.checkBroadcastSource(sourceKey, t.Certificate, uint32(len(t.Data)), false, t.Flags&BroadcastFlagAnySender != 0)
 	if err != nil {
 		return err
 	}
@@ -970,7 +976,7 @@ func (a *ADNLOverlayWrapper) processFECBroadcast(t *BroadcastFEC) error {
 		break
 	}
 
-	checkRes, srcID, err := a.checkBroadcastSource(sourceKey, t.Certificate, t.DataSize, true)
+	checkRes, srcID, err := a.checkBroadcastSource(sourceKey, t.Certificate, t.DataSize, true, t.Flags&BroadcastFlagAnySender != 0)
 	if err != nil {
 		return err
 	}
@@ -1371,7 +1377,7 @@ func (a *ADNLOverlayWrapper) processFECBroadcastShort(t *BroadcastFECShort) erro
 		if !bytes.Equal(calcBroadcastFECPartDataHash(partData), t.PartDataHash) {
 			return fmt.Errorf("wrong part data hash")
 		}
-		checkRes, _, err := a.checkBroadcastSource(sourceKey, t.Certificate, fec.DataSize, true)
+		checkRes, _, err := a.checkBroadcastSource(sourceKey, t.Certificate, fec.DataSize, true, flags&BroadcastFlagAnySender != 0)
 		if err != nil {
 			return err
 		}
