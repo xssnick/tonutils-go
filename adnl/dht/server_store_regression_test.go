@@ -2,6 +2,7 @@ package dht
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"reflect"
 	"sync/atomic"
@@ -283,7 +284,7 @@ func checkStoreRegressionOverlayNodes(t *testing.T, value *Value, want ...overla
 	}
 }
 
-func TestServerOverlayStoreRejectsFutureVersion(t *testing.T) {
+func TestServerOverlayStoreDropsFutureVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		key := []byte("future-overlay")
 		node := signedStoreRegressionOverlayNode(t, key, int32(time.Now().Unix()+_MaxOverlayNodeFutureSec+1))
@@ -291,8 +292,8 @@ func TestServerOverlayStoreRejectsFutureVersion(t *testing.T) {
 		server := newStoreRegressionServer(t, NewMemoryValueStore(16))
 		peer := &mockPeer{}
 		err := server.handleQuery(peer, &adnl.MessageQuery{ID: []byte{1}, Data: Store{Value: &value}})
-		if err == nil || peer.answered != nil {
-			t.Fatalf("future node accepted: err=%v, answer=%T", err, peer.answered)
+		if _, ok := peer.answered.(Stored); err != nil || !ok {
+			t.Fatalf("value refused: err=%v, answer=%T", err, peer.answered)
 		}
 		got, err := server.store.Get(keyID)
 		if err != nil {
@@ -301,7 +302,71 @@ func TestServerOverlayStoreRejectsFutureVersion(t *testing.T) {
 		if got != nil {
 			t.Fatal("future node entered storage")
 		}
+
+		honest := signedStoreRegressionOverlayNode(t, key, int32(time.Now().Unix()))
+		value, _ = storeRegressionOverlayValue(t, key, time.Minute, honest, node)
+		if err = server.handleQuery(&mockPeer{}, &adnl.MessageQuery{ID: []byte{2}, Data: Store{Value: &value}}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err = server.store.Get(keyID); err != nil {
+			t.Fatal(err)
+		}
+		checkStoreRegressionOverlayNodes(t, got, honest)
 	})
+}
+
+func TestServerOverlayStoreRejectsDescriptionSignature(t *testing.T) {
+	key := []byte("signed-description")
+	honest := signedStoreRegressionOverlayNode(t, key, int32(time.Now().Unix()))
+	value, keyID := storeRegressionOverlayValue(t, key, time.Minute, honest)
+	value.KeyDescription.Signature = []byte("junk")
+	server := newStoreRegressionServer(t, NewMemoryValueStore(16))
+	peer := &mockPeer{}
+	err := server.handleQuery(peer, &adnl.MessageQuery{ID: []byte{1}, Data: Store{Value: &value}})
+	if err == nil || peer.answered != nil {
+		t.Fatalf("signed key description accepted: err=%v, answer=%T", err, peer.answered)
+	}
+
+	got, err := server.store.Get(keyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != nil {
+		t.Fatal("signed key description entered storage")
+	}
+}
+
+func TestClientFindOverlayNodesSkipsFutureVersion(t *testing.T) {
+	overlayKey := []byte("mixed-overlay")
+	now := time.Now().Unix()
+	honest := signedStoreRegressionOverlayNode(t, overlayKey, int32(now))
+	future := signedStoreRegressionOverlayNode(t, overlayKey, int32(now+100000))
+	value, _ := storeRegressionOverlayValue(t, overlayKey, time.Minute, honest, future)
+
+	gateway := &MockGateway{}
+	gateway.setReg(func(string, ed25519.PublicKey) (adnl.Peer, error) {
+		return MockADNL{query: func(_ context.Context, _, result tl.Serializable) error {
+			reflect.ValueOf(result).Elem().Set(reflect.ValueOf(ValueFoundResult{Value: value}))
+			return nil
+		}}, nil
+	})
+	descriptor, err := newCorrectNode(192, 0, 2, 1, 17555)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewClient(gateway, []*Node{descriptor})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	nodes, _, err := client.FindOverlayNodes(t.Context(), overlayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes.List) != 1 || !reflect.DeepEqual(nodes.List[0], honest) {
+		t.Fatalf("found %d nodes, want only the honest one", len(nodes.List))
+	}
 }
 
 func TestServerOverlayStoreFiltersAgesAndKeepsBoundarySignatures(t *testing.T) {

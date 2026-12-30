@@ -261,6 +261,8 @@ func checkSerializableAddress(addr address.Address) error {
 			return fmt.Errorf("nil")
 		}
 		return checkIPv4Address(a.IP, a.Port)
+	case address.Tunnel, *address.Tunnel, address.Reverse, *address.Reverse:
+		return nil
 	default:
 		return fmt.Errorf("unsupported type %T", addr)
 	}

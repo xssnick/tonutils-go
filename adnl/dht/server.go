@@ -240,7 +240,7 @@ func (s *Server) StoreOverlayNodes(
 	}
 
 	for i := range nodes.List {
-		if err = checkOverlayNode(&nodes.List[i], overlayID, s.networkID); err != nil {
+		if err = checkOverlayNodeToStore(&nodes.List[i], overlayID, s.networkID); err != nil {
 			return 0, nil, fmt.Errorf("untrusted overlay node in list: %w", err)
 		}
 	}
@@ -271,12 +271,11 @@ func (s *Server) FindOverlayNodes(ctx context.Context, overlayKey []byte, contin
 		return nil, nil, fmt.Errorf("failed to find dht key for overlay: %w", err)
 	}
 
-	var nodes overlay.NodesList
-	_, err = tl.ParseNoCopy(&nodes, vv.Data, true)
+	nodes, err := parseLiveOverlayNodes(vv.Data, time.Now().Unix())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse dht data for overlay nodes: %w", err)
 	}
-	return &nodes, cont, nil
+	return nodes, cont, nil
 }
 
 func (s *Server) FindAddresses(ctx context.Context, key []byte) (*address.List, ed25519.PublicKey, error) {
@@ -1446,15 +1445,12 @@ func mergeOverlayNodesData(values ...[]byte) ([]byte, error) {
 	now := time.Now().Unix()
 	merged := map[string]overlay.Node{}
 	for _, data := range values {
-		var nodes overlay.NodesList
-		if _, err := tl.ParseNoCopy(&nodes, data, true); err != nil {
+		nodes, err := parseLiveOverlayNodes(data, now)
+		if err != nil {
 			return nil, err
 		}
 
 		for _, node := range nodes.List {
-			if !overlayNodeVersionAcceptableAt(node.Version, now) {
-				continue
-			}
 			id, err := tl.Hash(node.ID)
 			if err != nil {
 				return nil, err

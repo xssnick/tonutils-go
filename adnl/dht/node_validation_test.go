@@ -360,12 +360,12 @@ func TestOverlayNodeVersionBounds(t *testing.T) {
 		name       string
 		offset     int64
 		acceptable bool
-		valid      bool
+		storable   bool
 	}{
-		{name: "stale", offset: -_MaxOverlayNodeAgeSec, valid: true},
-		{name: "oldest live", offset: -_MaxOverlayNodeAgeSec + 1, acceptable: true, valid: true},
-		{name: "now", acceptable: true, valid: true},
-		{name: "maximum skew", offset: _MaxOverlayNodeFutureSec, acceptable: true, valid: true},
+		{name: "stale", offset: -_MaxOverlayNodeAgeSec, storable: true},
+		{name: "oldest live", offset: -_MaxOverlayNodeAgeSec + 1, acceptable: true, storable: true},
+		{name: "now", acceptable: true, storable: true},
+		{name: "maximum skew", offset: _MaxOverlayNodeFutureSec, acceptable: true, storable: true},
 		{name: "future", offset: _MaxOverlayNodeFutureSec + 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -379,8 +379,11 @@ func TestOverlayNodeVersionBounds(t *testing.T) {
 				if err := node.Sign(priv); err != nil {
 					t.Fatal(err)
 				}
-				if err := checkOverlayNode(&node, node.Overlay, _UnknownNetworkID); (err == nil) != tt.valid {
-					t.Fatalf("valid=%v: got %v", tt.valid, err)
+				if err := checkOverlayNode(&node, node.Overlay, _UnknownNetworkID); err != nil {
+					t.Fatalf("received node of any version must verify: %v", err)
+				}
+				if err := checkOverlayNodeToStore(&node, node.Overlay, _UnknownNetworkID); (err == nil) != tt.storable {
+					t.Fatalf("storable=%v: got %v", tt.storable, err)
 				}
 				if got := overlayNodeVersionAcceptableAt(node.Version, now); got != tt.acceptable {
 					t.Fatalf("acceptable=%v, want %v", got, tt.acceptable)

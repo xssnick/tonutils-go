@@ -323,7 +323,7 @@ func checkValueWithNetworkID(id []byte, value *Value, ourNetworkID int32) error 
 	switch value.KeyDescription.UpdateRule.(type) {
 	case UpdateRuleAnybody:
 		switch value.KeyDescription.ID.(type) {
-		case keys.PublicKeyED25519, keys.PublicKeyOverlay:
+		case keys.PublicKeyED25519, keys.PublicKeyOverlay, keys.PublicKeyAES:
 			return fmt.Errorf("invalid key type for DhtUpdateRuleAnybody")
 		}
 		if len(value.Signature) > 0 {
@@ -365,6 +365,9 @@ func checkValueWithNetworkID(id []byte, value *Value, ourNetworkID int32) error 
 		}
 		if len(value.Signature) > 0 {
 			return fmt.Errorf("cannot have signature in DhtUpdateRuleOverlayNodes")
+		}
+		if len(value.KeyDescription.Signature) > 0 {
+			return fmt.Errorf("overlay key description signature must be empty")
 		}
 		if err = checkOverlayNodesValue(k.ID, value.Data, ourNetworkID); err != nil {
 			return err
@@ -419,15 +422,21 @@ func checkOverlayNodesValue(overlayID, data []byte, ourNetworkID int32) error {
 	return nil
 }
 
+// checkOverlayNodeToStore is stricter than the check of received values: our own
+// stores must not carry nodes that every reader skips.
+func checkOverlayNodeToStore(node *overlay.Node, overlayID []byte, ourNetworkID int32) error {
+	if int64(node.Version) > time.Now().Unix()+_MaxOverlayNodeFutureSec {
+		return fmt.Errorf("overlay node version is too far in the future")
+	}
+	return checkOverlayNode(node, overlayID, ourNetworkID)
+}
+
 func checkOverlayNode(node *overlay.Node, overlayID []byte, ourNetworkID int32) error {
 	if node == nil {
 		return fmt.Errorf("nil overlay node")
 	}
 	if !bytes.Equal(node.Overlay, overlayID) {
 		return fmt.Errorf("bad overlay id")
-	}
-	if int64(node.Version) > time.Now().Unix()+_MaxOverlayNodeFutureSec {
-		return fmt.Errorf("overlay node version is too far in the future")
 	}
 
 	pub, ok := node.ID.(keys.PublicKeyED25519)
@@ -466,6 +475,24 @@ func overlayNodeVersionAcceptableAt(version int32, now int64) bool {
 	return int64(version) > now-_MaxOverlayNodeAgeSec && int64(version) <= now+_MaxOverlayNodeFutureSec
 }
 
+// parseLiveOverlayNodes returns the nodes a reader can connect to. The C++ node
+// also stores future-dated nodes and merges them with honest ones, so nodes with
+// an unusable version are skipped one by one instead of failing the value.
+func parseLiveOverlayNodes(data []byte, now int64) (*overlay.NodesList, error) {
+	var nodes overlay.NodesList
+	if _, err := tl.ParseNoCopy(&nodes, data, true); err != nil {
+		return nil, err
+	}
+
+	live := &overlay.NodesList{List: make([]overlay.Node, 0, len(nodes.List))}
+	for _, node := range nodes.List {
+		if overlayNodeVersionAcceptableAt(node.Version, now) {
+			live.List = append(live.List, node)
+		}
+	}
+	return live, nil
+}
+
 func isValueAcceptable(value *Value) bool {
 	now := time.Now().Unix()
 	if int64(value.TTL) <= now {
@@ -474,17 +501,8 @@ func isValueAcceptable(value *Value) bool {
 
 	switch value.KeyDescription.UpdateRule.(type) {
 	case UpdateRuleOverlayNodes:
-		var nodes overlay.NodesList
-		if _, err := tl.ParseNoCopy(&nodes, value.Data, true); err != nil {
-			return false
-		}
-
-		for _, node := range nodes.List {
-			if overlayNodeVersionAcceptableAt(node.Version, now) {
-				return true
-			}
-		}
-		return false
+		nodes, err := parseLiveOverlayNodes(value.Data, now)
+		return err == nil && len(nodes.List) > 0
 	default:
 		return true
 	}

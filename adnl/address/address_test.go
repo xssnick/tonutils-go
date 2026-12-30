@@ -1,9 +1,12 @@
 package address
 
 import (
+	"bytes"
+	"crypto/ed25519"
 	"net"
 	"testing"
 
+	"github.com/xssnick/tonutils-go/adnl/keys"
 	"github.com/xssnick/tonutils-go/tl"
 )
 
@@ -94,5 +97,47 @@ func TestDialStringQUICUnsupported(t *testing.T) {
 	_, err := DialString(&QUIC{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 4433})
 	if err == nil {
 		t.Fatal("quic address should not be dialable yet")
+	}
+}
+
+func TestListRoundtripUndialableAddresses(t *testing.T) {
+	src := List{
+		Addresses: []Address{
+			&UDP{IP: net.IPv4(127, 0, 0, 1).To4(), Port: 30303},
+			&Tunnel{
+				To:     bytes.Repeat([]byte{0x11}, 32),
+				PubKey: keys.PublicKeyED25519{Key: bytes.Repeat([]byte{0x22}, ed25519.PublicKeySize)},
+			},
+			&Reverse{},
+		},
+		Version: 5,
+	}
+	data, err := tl.Serialize(src, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var got List
+	if _, err = tl.Parse(&got, data, true); err != nil {
+		t.Fatal(err)
+	}
+	cloned := got
+	cloned.Addresses = make([]Address, 0, len(got.Addresses))
+	for _, addr := range got.Addresses {
+		cloned.Addresses = append(cloned.Addresses, Clone(addr))
+	}
+
+	// The address list is signed as serialized, so no entry may be lost.
+	again, err := tl.Serialize(cloned, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(again, data) {
+		t.Fatalf("address list changed: %x, want %x", again, data)
+	}
+	for _, addr := range got.Addresses[1:] {
+		if IPValue(addr) != nil || PortValue(addr) != 0 {
+			t.Fatalf("%T is dialable", addr)
+		}
 	}
 }

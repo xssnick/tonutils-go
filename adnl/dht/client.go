@@ -313,12 +313,11 @@ func (c *Client) FindOverlayNodes(ctx context.Context, overlayKey []byte, contin
 		return nil, nil, fmt.Errorf("failed to find dht key for overlay: %w", err)
 	}
 
-	var nodes overlay.NodesList
-	_, err = tl.ParseNoCopy(&nodes, vv.Data, true)
+	nodes, err := parseLiveOverlayNodes(vv.Data, time.Now().Unix())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse dht data for overlay nodes: %w", err)
 	}
-	return &nodes, cont, nil
+	return nodes, cont, nil
 }
 
 func (c *Client) FindAddresses(ctx context.Context, key []byte) (*address.List, ed25519.PublicKey, error) {
@@ -395,7 +394,7 @@ func (c *Client) StoreOverlayNodes(
 	}
 
 	for i := range nodes.List {
-		err := checkOverlayNode(&nodes.List[i], overlayID, c.networkID)
+		err := checkOverlayNodeToStore(&nodes.List[i], overlayID, c.networkID)
 		if err != nil {
 			return 0, nil, fmt.Errorf("untrusted overlay node in list: %w", err)
 		}

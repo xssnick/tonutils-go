@@ -681,6 +681,14 @@ func TestNode_checkValue(t *testing.T) {
 		}
 	})
 
+	t.Run("anybody rule rejects aes key", func(t *testing.T) {
+		testVal, testKeyID := newUnsignedTestValue(t, keys.PublicKeyAES{Key: make([]byte, 32)}, UpdateRuleAnybody{})
+		err = checkValue(testKeyID, &testVal)
+		if err == nil || !strings.Contains(err.Error(), "invalid key type for DhtUpdateRuleAnybody") {
+			t.Fatalf("got unexpected error %v", err)
+		}
+	})
+
 	t.Run("overlay nodes rule cannot have signature", func(t *testing.T) {
 		testVal, testKeyID := newCorrectOverlayValue(t, false)
 		testVal.Signature = []byte{1}

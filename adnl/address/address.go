@@ -12,6 +12,8 @@ func init() {
 	tl.Register(UDP{}, "adnl.address.udp ip:int port:int = adnl.Address")
 	tl.Register(UDP6{}, "adnl.address.udp6 ip:int128 port:int = adnl.Address")
 	tl.Register(QUIC{}, "adnl.address.quic ip:int port:int = adnl.Address")
+	tl.Register(Tunnel{}, "adnl.address.tunnel to:int256 pubkey:PublicKey = adnl.Address")
+	tl.Register(Reverse{}, "adnl.address.reverse = adnl.Address")
 	tl.Register(List{}, "adnl.addressList addrs:(vector adnl.Address) version:int reinit_date:int priority:int expire_at:int = adnl.AddressList")
 }
 
@@ -32,6 +34,14 @@ type QUIC struct {
 	IP   net.IP `tl:"int"`
 	Port int32  `tl:"int"`
 }
+
+// Tunnel and Reverse name no address of the node itself, so neither is dialable.
+type Tunnel struct {
+	To     []byte `tl:"int256"`
+	PubKey any    `tl:"struct boxed [pub.ed25519,pub.aes,pub.unenc,pub.overlay]"`
+}
+
+type Reverse struct{}
 
 func IPValue(addr Address) net.IP {
 	switch a := addr.(type) {
@@ -94,7 +104,7 @@ func PortValue(addr Address) int32 {
 }
 
 type List struct {
-	Addresses  []Address `tl:"vector struct boxed [adnl.address.udp,adnl.address.udp6,adnl.address.quic]"`
+	Addresses  []Address `tl:"vector struct boxed [adnl.address.udp,adnl.address.udp6,adnl.address.quic,adnl.address.tunnel,adnl.address.reverse]"`
 	Version    int32     `tl:"int"`
 	ReinitDate int32     `tl:"int"`
 	Priority   int32     `tl:"int"`
@@ -166,6 +176,26 @@ func Clone(addr Address) Address {
 			IP:   append(net.IP(nil), a.IP...),
 			Port: a.Port,
 		}
+	case Tunnel:
+		return &Tunnel{
+			To:     append([]byte(nil), a.To...),
+			PubKey: a.PubKey,
+		}
+	case *Tunnel:
+		if a == nil {
+			return nil
+		}
+		return &Tunnel{
+			To:     append([]byte(nil), a.To...),
+			PubKey: a.PubKey,
+		}
+	case Reverse:
+		return &Reverse{}
+	case *Reverse:
+		if a == nil {
+			return nil
+		}
+		return &Reverse{}
 	default:
 		return nil
 	}
