@@ -507,7 +507,6 @@ func TestContinuationSerializerValidation(t *testing.T) {
 		{name: "missing repeat body", cont: &vm.RepeatContinuation{Count: 1, After: &vm.ExcQuitContinuation{}}},
 		{name: "missing ordinary code", cont: &vm.OrdinaryContinuation{Data: vm.ControlData{NumArgs: -1, CP: -1}}},
 		{name: "argument count below schema", cont: minimalOrdinaryContinuation(vm.ControlData{NumArgs: -2, CP: -1})},
-		{name: "argument count above uint13", cont: minimalOrdinaryContinuation(vm.ControlData{NumArgs: 1 << 13, CP: -1})},
 		{name: "codepage below int16", cont: minimalOrdinaryContinuation(vm.ControlData{NumArgs: -1, CP: -1<<15 - 1})},
 		{name: "codepage above int16", cont: minimalOrdinaryContinuation(vm.ControlData{NumArgs: -1, CP: 1 << 15})},
 	}
@@ -539,6 +538,21 @@ func TestContinuationSerializerValidation(t *testing.T) {
 		After: shared,
 	}); err != nil {
 		t.Fatalf("shared acyclic continuation rejected: %v", err)
+	}
+}
+
+func TestContinuationSerializerKeepsLowArgumentCountBits(t *testing.T) {
+	// The count SETCONTARGS gives a continuation that must fail when it runs.
+	got := cell.BeginCell()
+	if err := SerializeStackValue(got, minimalOrdinaryContinuation(vm.ControlData{NumArgs: 1<<30 | 5, CP: -1})); err != nil {
+		t.Fatal(err)
+	}
+	want := cell.BeginCell()
+	if err := SerializeStackValue(want, minimalOrdinaryContinuation(vm.ControlData{NumArgs: 5, CP: -1})); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.EndCell().Hash(), want.EndCell().Hash()) {
+		t.Fatal("an oversized argument count does not keep its low 13 bits")
 	}
 }
 

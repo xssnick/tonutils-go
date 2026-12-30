@@ -18,6 +18,10 @@ var ErrStackEmpty = errors.New("stack is empty")
 // Items include stack and tuple slots, saved register values, and continuations.
 var ErrStackDecodeLimit = errors.New("TVM stack decoding limit exceeded")
 
+// ErrStackEncodeLimit marks a value whose serialization needs more operations
+// than its StackEncoder allows.
+var ErrStackEncodeLimit = errors.New("TVM stack encoding limit exceeded")
+
 const (
 	maxStackDepth   = 1024 // Maximum number of entries in a single serialized stack.
 	maxStackNesting = 1024 // Maximum recursive descent through values and continuations.
@@ -47,6 +51,55 @@ func wrapStackDecodeError(err error, context string, args ...any) error {
 		context = fmt.Sprintf(context, args...)
 	}
 	return fmt.Errorf("%s: %w", context, err)
+}
+
+// Keep a resource-limit error short as it returns through nested values.
+func wrapStackEncodeError(err error, context string, args ...any) error {
+	if errors.Is(err, ErrStackEncodeLimit) {
+		return err
+	}
+	if len(args) != 0 {
+		context = fmt.Sprintf(context, args...)
+	}
+	return fmt.Errorf("%s: %w", context, err)
+}
+
+// StackEncoder serializes TVM values under one operation budget shared by all
+// its calls. Tuples and continuations are shared by pointer inside the VM but
+// written out once per reference, so a cheap execution can leave a value whose
+// serialized form is exponentially larger; use it for values an untrusted
+// contract produced.
+type StackEncoder struct {
+	encoder continuationEncoder
+}
+
+// NewStackEncoder allows maxOps operations: one for each stack, value,
+// continuation reference and code slice of an ordinary continuation, as
+// VmStateInterface::register_op counts them in the reference implementation.
+func NewStackEncoder(maxOps int) *StackEncoder {
+	return &StackEncoder{encoder: continuationEncoder{limited: true, opsLeft: maxOps}}
+}
+
+// EncodeStack returns an error matching ErrStackEncodeLimit when the budget is
+// used up.
+func (e *StackEncoder) EncodeStack(s *vm.Stack) (*cell.Cell, error) {
+	stack, err := newStackFromVMView(s)
+	if err != nil {
+		return nil, err
+	}
+
+	return stack.toCell(&e.encoder)
+}
+
+// EncodeValue returns an error matching ErrStackEncodeLimit when the budget is
+// used up.
+func (e *StackEncoder) EncodeValue(value any) (*cell.Cell, error) {
+	b := cell.BeginCell()
+	if err := serializeStackValue(b, value, &e.encoder); err != nil {
+		return nil, err
+	}
+
+	return b.EndCell(), nil
 }
 
 type Stack struct {
@@ -125,6 +178,10 @@ func (s *Stack) ToCell() (*cell.Cell, error) {
 }
 
 func (s *Stack) toCell(encoder *continuationEncoder) (*cell.Cell, error) {
+	if err := encoder.registerOp(); err != nil {
+		return nil, err
+	}
+
 	var unwrap []*StackElement
 	elem := s.top
 	for elem != nil {
@@ -152,7 +209,7 @@ func (s *Stack) toCell(encoder *continuationEncoder) (*cell.Cell, error) {
 		}
 
 		if err := serializeStackValue(b, unwrap[i].value, encoder); err != nil {
-			return nil, fmt.Errorf("failed to serialize %d stack element: %w", i, err)
+			return nil, wrapStackEncodeError(err, "failed to serialize %d stack element", i)
 		}
 
 		next = b
@@ -169,6 +226,20 @@ func (s *Stack) toCell(encoder *continuationEncoder) (*cell.Cell, error) {
 // empty on failure and returns an error matching ErrStackDecodeLimit on exhaustion.
 func (s *Stack) LoadFromCell(loader *cell.Slice) error {
 	d := stackDecoder{remaining: maxStackDecodeItems}
+	return d.loadStack(s, loader, maxStackNesting)
+}
+
+// LoadFromCellLimited is LoadFromCell with a smaller allowance: the stack
+// itself and each stack or tuple slot, saved register value and continuation in
+// it take one of maxItems.
+func (s *Stack) LoadFromCellLimited(loader *cell.Slice, maxItems uint64) error {
+	s.top = nil
+
+	d := stackDecoder{remaining: maxItems}
+	if err := d.reserve(1); err != nil {
+		return err
+	}
+
 	return d.loadStack(s, loader, maxStackNesting)
 }
 
@@ -236,7 +307,11 @@ func SerializeStackValue(b *cell.Builder, val any) error {
 }
 
 func serializeStackValue(b *cell.Builder, val any, encoder *continuationEncoder) error {
-	var err error
+	err := encoder.registerOp()
+	if err != nil {
+		return err
+	}
+
 	val, err = vmStackValueToTLB(val)
 	if err != nil {
 		return fmt.Errorf("failed to convert vm stack value: %w", err)
@@ -391,7 +466,7 @@ func serializeStackValue(b *cell.Builder, val any, encoder *continuationEncoder)
 
 			value := cell.BeginCell()
 			if err := serializeStackValue(value, v[i], encoder); err != nil {
-				return fmt.Errorf("failed to serialize tuple %d element: %w", i, err)
+				return wrapStackEncodeError(err, "failed to serialize tuple %d element", i)
 			}
 			tail = value.EndCell()
 		}

@@ -18,10 +18,25 @@ const (
 
 type continuationEncoder struct {
 	active map[vm.Continuation]struct{}
+	// Trusted callers encode without a budget.
+	limited bool
+	opsLeft int
 }
 
 func newContinuationEncoder() *continuationEncoder {
 	return &continuationEncoder{}
+}
+
+func (e *continuationEncoder) registerOp() error {
+	if !e.limited {
+		return nil
+	}
+	if e.opsLeft <= 0 {
+		return ErrStackEncodeLimit
+	}
+	e.opsLeft--
+
+	return nil
 }
 
 func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) error {
@@ -44,10 +59,14 @@ func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) e
 			return fmt.Errorf("failed to store ordinary continuation tag: %w", err)
 		}
 		if err := e.serializeControlData(b, &c.Data); err != nil {
-			return fmt.Errorf("failed to serialize ordinary continuation control data: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize ordinary continuation control data")
 		}
 		if c.Code == nil {
 			return fmt.Errorf("ordinary continuation code is nil")
+		}
+		// The reference implementation writes the code as a stack value.
+		if err := e.registerOp(); err != nil {
+			return err
 		}
 		if err := serializeStackSlice(b, c.Code, false); err != nil {
 			return fmt.Errorf("failed to serialize ordinary continuation code: %w", err)
@@ -57,10 +76,10 @@ func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) e
 			return fmt.Errorf("failed to store envelope continuation tag: %w", err)
 		}
 		if err := e.serializeControlData(b, &c.Data); err != nil {
-			return fmt.Errorf("failed to serialize envelope continuation control data: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize envelope continuation control data")
 		}
 		if err := e.serializeRef(b, c.Ext); err != nil {
-			return fmt.Errorf("failed to serialize envelope continuation next: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize envelope continuation next")
 		}
 	case *vm.QuitContinuation:
 		if c.ExitCode < minContinuationInt32 || c.ExitCode > maxContinuationInt32 {
@@ -87,27 +106,27 @@ func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) e
 			return fmt.Errorf("failed to store repeat continuation count: %w", err)
 		}
 		if err := e.serializeRef(b, c.Body); err != nil {
-			return fmt.Errorf("failed to serialize repeat continuation body: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize repeat continuation body")
 		}
 		if err := e.serializeRef(b, c.After); err != nil {
-			return fmt.Errorf("failed to serialize repeat continuation after: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize repeat continuation after")
 		}
 	case *vm.UntilContinuation:
 		if err := b.StoreUInt(0x30, 6); err != nil {
 			return fmt.Errorf("failed to store until continuation tag: %w", err)
 		}
 		if err := e.serializeRef(b, c.Body); err != nil {
-			return fmt.Errorf("failed to serialize until continuation body: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize until continuation body")
 		}
 		if err := e.serializeRef(b, c.After); err != nil {
-			return fmt.Errorf("failed to serialize until continuation after: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize until continuation after")
 		}
 	case *vm.AgainContinuation:
 		if err := b.StoreUInt(0x31, 6); err != nil {
 			return fmt.Errorf("failed to store again continuation tag: %w", err)
 		}
 		if err := e.serializeRef(b, c.Body); err != nil {
-			return fmt.Errorf("failed to serialize again continuation body: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize again continuation body")
 		}
 	case *vm.WhileContinuation:
 		tag := uint64(0x33)
@@ -118,13 +137,13 @@ func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) e
 			return fmt.Errorf("failed to store while continuation tag: %w", err)
 		}
 		if err := e.serializeRef(b, c.Cond); err != nil {
-			return fmt.Errorf("failed to serialize while continuation condition: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize while continuation condition")
 		}
 		if err := e.serializeRef(b, c.Body); err != nil {
-			return fmt.Errorf("failed to serialize while continuation body: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize while continuation body")
 		}
 		if err := e.serializeRef(b, c.After); err != nil {
-			return fmt.Errorf("failed to serialize while continuation after: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize while continuation after")
 		}
 	case *vm.PushIntContinuation:
 		if c.Int < minContinuationInt32 || c.Int > maxContinuationInt32 {
@@ -137,7 +156,7 @@ func (e *continuationEncoder) serialize(b *cell.Builder, cont vm.Continuation) e
 			return fmt.Errorf("failed to store push-int continuation value: %w", err)
 		}
 		if err := e.serializeRef(b, c.Next); err != nil {
-			return fmt.Errorf("failed to serialize push-int continuation next: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize push-int continuation next")
 		}
 	}
 
@@ -194,6 +213,10 @@ func validateContinuation(cont vm.Continuation) error {
 }
 
 func (e *continuationEncoder) serializeRef(b *cell.Builder, cont vm.Continuation) error {
+	if err := e.registerOp(); err != nil {
+		return err
+	}
+
 	nested := cell.BeginCell()
 	if err := e.serialize(nested, cont); err != nil {
 		return err
@@ -206,8 +229,8 @@ func (e *continuationEncoder) serializeRef(b *cell.Builder, cont vm.Continuation
 }
 
 func (e *continuationEncoder) serializeControlData(b *cell.Builder, data *vm.ControlData) error {
-	if data.NumArgs < -1 || data.NumArgs > maxControlDataArgs {
-		return fmt.Errorf("continuation argument count is outside uint13")
+	if data.NumArgs < -1 {
+		return fmt.Errorf("continuation argument count is negative")
 	}
 	if data.CP < minControlDataCP || data.CP > maxControlDataCP {
 		return fmt.Errorf("continuation codepage is outside int16")
@@ -218,7 +241,9 @@ func (e *continuationEncoder) serializeControlData(b *cell.Builder, data *vm.Con
 		return fmt.Errorf("failed to store continuation argument marker: %w", err)
 	}
 	if hasArgs {
-		if err := b.StoreUInt(uint64(data.NumArgs), 13); err != nil {
+		// SETCONTARGS marks a continuation that must fail with a count above 13
+		// bits, and the reference implementation keeps only the low ones here.
+		if err := b.StoreUInt(uint64(data.NumArgs)&maxControlDataArgs, 13); err != nil {
 			return fmt.Errorf("failed to store continuation argument count: %w", err)
 		}
 	}
@@ -234,7 +259,7 @@ func (e *continuationEncoder) serializeControlData(b *cell.Builder, data *vm.Con
 		}
 		stackCell, err := stack.toCell(e)
 		if err != nil {
-			return fmt.Errorf("failed to serialize continuation stack: %w", err)
+			return wrapStackEncodeError(err, "failed to serialize continuation stack")
 		}
 		if err = b.StoreBuilder(stackCell.ToBuilder()); err != nil {
 			return fmt.Errorf("failed to store continuation stack: %w", err)
@@ -242,7 +267,7 @@ func (e *continuationEncoder) serializeControlData(b *cell.Builder, data *vm.Con
 	}
 
 	if err := e.serializeControlRegisters(b, &data.Save); err != nil {
-		return fmt.Errorf("failed to serialize saved control registers: %w", err)
+		return wrapStackEncodeError(err, "failed to serialize saved control registers")
 	}
 
 	hasCP := data.CP != vm.CP
@@ -263,7 +288,7 @@ func (e *continuationEncoder) serializeControlRegisters(b *cell.Builder, registe
 	store := func(index int, value any) error {
 		encoded := cell.BeginCell()
 		if err := serializeStackValue(encoded, value, e); err != nil {
-			return fmt.Errorf("failed to serialize c%d: %w", index, err)
+			return wrapStackEncodeError(err, "failed to serialize c%d", index)
 		}
 		key := cell.BeginCell()
 		if err := key.StoreUInt(uint64(index), 4); err != nil {
