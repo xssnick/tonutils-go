@@ -254,21 +254,21 @@ func (s *State) ResolveLibraryCell(cl *cell.Cell) (*cell.Cell, error) {
 		return nil, vmerr.Error(vmerr.CodeCellUnderflow, "failed to load cell")
 	}
 
-	if err := s.Cells.RegisterCellLoad(cl); err != nil {
-		return nil, err
-	}
-
 	current := cl
 	var loadedSlice *cell.Slice
 	if cl.IsLazy() {
+		// The parse charges the load once the cell is materialized: a load
+		// observer cannot record a lazy placeholder, it has no body.
 		loadedSlice = new(cell.Slice)
-		if err := s.Cells.beginParseWithGasTraceInto(cl, cl.Trace(), loadedSlice, true); err != nil {
+		if err := s.Cells.beginParseWithGasTraceInto(cl, cl.Trace(), loadedSlice, false); err != nil {
 			return nil, err
 		}
 		current = loadedSlice.BaseCell()
 		if !current.IsSpecial() {
 			return current, nil
 		}
+	} else if err := s.Cells.RegisterCellLoad(cl); err != nil {
+		return nil, err
 	} else if !cl.IsSpecial() {
 		// The contract may never open the returned cell, but the kind check
 		// already depends on its contents, so a proof must include it. The load

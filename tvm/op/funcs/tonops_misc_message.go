@@ -88,6 +88,12 @@ func (s *storageStat) addCellWithTrace(cl *cell.Cell, trace *cell.Trace) (bool, 
 		return false, nil
 	}
 	if s.state != nil {
+		// A load observer cannot record a lazy placeholder, it has no body.
+		var err error
+		if cl, err = cl.Prewarm(); err != nil {
+			return false, err
+		}
+
 		// The cell itself is registered, not just its key: the keyed form marks
 		// the cell loaded without reporting it, which both hides this walk from a
 		// first-load observer and makes every later genuine load of the same cell

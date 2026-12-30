@@ -477,6 +477,8 @@ func (rs *ReadSet) Seal() {
 	if rs.sealed.Swap(true) {
 		return
 	}
+	// A deferred flush must not republish reads after Seal.
+	rs.deferred.Store(nil)
 	for i := range rs.shards {
 		shard := &rs.shards[i]
 		shard.mu.Lock()
@@ -488,6 +490,7 @@ func (rs *ReadSet) Seal() {
 	rs.referenced.table.Store(nil)
 	rs.referenced.used = 0
 	rs.referencedFrom = [readSetShards]int{}
+	rs.recorded.Store(0)
 	rs.referencedAt.Store(0)
 	rs.referencedMu.Unlock()
 	rs.source = nil
@@ -530,7 +533,7 @@ type readSetDeferred struct {
 // pre-window record. Panics if a window is already open — the window is a
 // bracket, not a counter.
 func (rs *ReadSet) BeginDeferredRecording() {
-	if rs == nil {
+	if rs == nil || rs.Sealed() {
 		return
 	}
 	if !rs.deferred.CompareAndSwap(nil, &readSetDeferred{

@@ -201,9 +201,7 @@ func newGetExtraBalanceCheapTrace(state *vm.State) *getExtraBalanceCheapTrace {
 func (o *getExtraBalanceCheapTrace) Trace() *cell.Trace {
 	if o.trace == nil {
 		o.trace = cell.NewTrace(cell.TraceHooks{
-			OnLoad: func(c *cell.Cell) {
-				o.onCellLoad(c.HashKey())
-			},
+			OnLoad: o.onCellLoad,
 			OnChild: func(int) *cell.Trace {
 				return o.Trace()
 			},
@@ -213,13 +211,13 @@ func (o *getExtraBalanceCheapTrace) Trace() *cell.Trace {
 	return o.trace
 }
 
-func (o *getExtraBalanceCheapTrace) onCellLoad(hash cell.Hash) {
+func (o *getExtraBalanceCheapTrace) onCellLoad(cl *cell.Cell) {
 	if o.err != nil {
 		return
 	}
 
 	price := int64(vm.CellReloadGasPrice)
-	if o.state.RegisterCellLoadFreeKey(hash) {
+	if o.state.RegisterCellLoadFree(cl) {
 		price = vm.CellLoadGasPrice
 	}
 

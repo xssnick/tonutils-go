@@ -750,6 +750,17 @@ func (tvm *TVM) executeState(state *vm.State, code, data *cell.Cell, options exe
 	state.Historical = options.historical
 	state.StopOnAccept = options.stopOnAccept
 	state.OnCellLoad = options.onCellLoad
+	if options.proof != nil {
+		// Code stored inline in a PUSHCONT carries no recording trace, so the
+		// cells it reads reach the proof only through the machine's own reports.
+		read := options.proof.ReadSet()
+		state.OnCellLoad = func(c *cell.Cell) {
+			read.RecordUnbilled(c)
+			if options.onCellLoad != nil {
+				options.onCellLoad(c)
+			}
+		}
+	}
 	state.TraceHook = options.traceHook
 	state.SignatureCheckAlwaysSucceed = options.signatureCheckAlwaysSucceed
 	state.Ed25519Key = tvm.ed25519Key

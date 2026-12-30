@@ -419,17 +419,17 @@ func TestMarkExecutionProofStackNoopsAndPrimitiveValues(t *testing.T) {
 	if err := markExecutionProofStack(stack, nil, nil); err != nil {
 		t.Fatalf("nil read set should be ignored: %v", err)
 	}
-	if err := markExecutionProofValue(nil, markExecutionProofTestReadSet(), map[cell.Hash]struct{}{}); err != nil {
+	if err := markExecutionProofValue(nil, markExecutionProofTestReadSet(), newExecutionProofSeen()); err != nil {
 		t.Fatalf("nil stack value should be ignored: %v", err)
 	}
-	if err := markExecutionProofValue(big.NewInt(1), markExecutionProofTestReadSet(), map[cell.Hash]struct{}{}); err != nil {
+	if err := markExecutionProofValue(big.NewInt(1), markExecutionProofTestReadSet(), newExecutionProofSeen()); err != nil {
 		t.Fatalf("primitive stack value should be ignored: %v", err)
 	}
-	if err := markExecutionProofValue(tuple.NewTupleValue(), markExecutionProofTestReadSet(), map[cell.Hash]struct{}{}); err != nil {
+	if err := markExecutionProofValue(tuple.NewTupleValue(), markExecutionProofTestReadSet(), newExecutionProofSeen()); err != nil {
 		t.Fatalf("empty tuple should be ignored: %v", err)
 	}
 	var nullSlice *cell.Slice
-	if err := markExecutionProofValue(nullSlice, markExecutionProofTestReadSet(), map[cell.Hash]struct{}{}); err != nil {
+	if err := markExecutionProofValue(nullSlice, markExecutionProofTestReadSet(), newExecutionProofSeen()); err != nil {
 		t.Fatalf("null slice reference should be ignored: %v", err)
 	}
 	stack = vm.NewStack()
@@ -438,6 +438,81 @@ func TestMarkExecutionProofStackNoopsAndPrimitiveValues(t *testing.T) {
 	}
 	if err := markExecutionProofStack(stack, markExecutionProofTestReadSet(), nil); err != nil {
 		t.Fatalf("mark stack with null slice reference: %v", err)
+	}
+}
+
+// A tuple is shared by pointer, so 64 nested pairs are 64 nodes but 2^64 paths:
+// the walk must visit nodes, also when the same tuple sits in several slots.
+func TestMarkExecutionProofStackVisitsSharedTuplesOnce(t *testing.T) {
+	leaf := cell.BeginCell().MustStoreUInt(0xAB, 8).EndCell()
+	slice, err := leaf.BeginParse()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const levels = 64
+	value := tuple.NewTupleValue(slice)
+	for range levels {
+		value = tuple.NewTupleValue(value, value)
+	}
+	stack := vm.NewStack()
+	for range 3 {
+		if err = stack.PushOwnedValue(value); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	read := markExecutionProofTestReadSet()
+	if err = markExecutionProofStack(stack, read, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := read.Contains(leaf.HashKey()); !ok {
+		t.Fatal("the cell under the shared tuples was not recorded")
+	}
+	if stack.Len() != 3 {
+		t.Fatalf("marking changed the stack: %d values left, want 3", stack.Len())
+	}
+
+	seen := newExecutionProofSeen()
+	if err = markExecutionProofValue(value, read, seen); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen.tuples) != levels+1 {
+		t.Fatalf("visited tuples = %d, want %d", len(seen.tuples), levels+1)
+	}
+}
+
+func TestExecutionProofUsesAccountLibrariesOnlyBeforeVersion15(t *testing.T) {
+	target := executionProofCodeTail(t, opstack.PUSHINT(big.NewInt(13)).Serialize())
+	code, err := cell.BeginCell().
+		MustStoreUInt(uint64(cell.LibraryCellType), 8).
+		MustStoreSlice(target.Hash(), 256).
+		EndCellSpecial(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	libs := cell.NewDict(256)
+	key := cell.BeginCell().MustStoreSlice(target.Hash(), 256).EndCell()
+	if err = libs.Set(key, cell.BeginCell().MustStoreUInt(0, 2).MustStoreRef(target).EndCell()); err != nil {
+		t.Fatal(err)
+	}
+
+	accountRoot := executionProofAccountStateRoot(t, tlb.AccountState{
+		IsValid:     true,
+		Address:     address.MustParseAddr("EQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAM9c"),
+		StorageInfo: executionProofStorageInfo(),
+		AccountStorage: tlb.AccountStorage{
+			Status:    tlb.AccountStatusActive,
+			Balance:   tlb.FromNanoTONU(0),
+			StateInit: &tlb.StateInit{Code: code, Data: cell.BeginCell().EndCell(), Lib: libs},
+		},
+	})
+
+	if res := executeExecutionProofLibraryStartupTarget(t, 14, accountRoot); res.ExitCode != 0 {
+		t.Fatalf("version 14 exit code = %d, want 0", res.ExitCode)
+	}
+	if res := executeExecutionProofLibraryStartupTarget(t, 15, accountRoot); res.ExitCode != vmerr.CodeCellUnderflow {
+		t.Fatalf("version 15 exit code = %d, want %d", res.ExitCode, vmerr.CodeCellUnderflow)
 	}
 }
 
@@ -458,7 +533,7 @@ func TestMarkExecutionProofSliceRecordsUntracedBackingCell(t *testing.T) {
 		t.Fatal("fixture does not have a slice-local nil trace")
 	}
 
-	if err = markExecutionProofValue(slice, read, map[cell.Hash]struct{}{}); err != nil {
+	if err = markExecutionProofValue(slice, read, newExecutionProofSeen()); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := read.Contains(root.HashKey()); !ok {

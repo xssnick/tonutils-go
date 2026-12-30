@@ -36,7 +36,8 @@ func prepareAccountExecution(code, data *cell.Cell, gas vm.Gas, stack *vm.Stack,
 	}
 
 	libraries := cfg.Libraries
-	if acc.StateInit.Lib != nil && acc.StateInit.Lib.AsCell() != nil {
+	// Since version 15 an account's private libraries are not visible to its code.
+	if cfg.Config.GlobalVersion() < 15 && acc.StateInit.Lib != nil && acc.StateInit.Lib.AsCell() != nil {
 		nextLibraries := make([]*cell.Cell, len(libraries)+1)
 		copy(nextLibraries, libraries)
 		nextLibraries[len(libraries)] = acc.StateInit.Lib.AsCell()
@@ -98,10 +99,12 @@ func markExecutionProofStack(stack *vm.Stack, read *cell.ReadSet, gasTrace *cell
 
 	// The gas trace comes off the values first: the execution is over, and the
 	// parses this walk does to reach a subtree must not be charged to it.
-	stack = stack.WithoutTrace(gasTrace).Copy()
-	seen := map[cell.Hash]struct{}{}
-	for stack.Len() > 0 {
-		val, err := stack.PopAny()
+	// The walk only reads, so it takes the values in place: a stack copy
+	// snapshots tuples per slot, and the same tuple would no longer be recognized.
+	stack = stack.WithoutTrace(gasTrace)
+	seen := newExecutionProofSeen()
+	for i := 0; i < stack.Len(); i++ {
+		val, err := stack.Get(i)
 		if err != nil {
 			return err
 		}
@@ -112,7 +115,22 @@ func markExecutionProofStack(stack *vm.Stack, read *cell.ReadSet, gasTrace *cell
 	return nil
 }
 
-func markExecutionProofValue(val any, read *cell.ReadSet, seen map[cell.Hash]struct{}) error {
+// executionProofSeen holds what the marking walk has already visited. Tuples are
+// shared by pointer, so without it a nested tuple is walked once per path to it,
+// which doubles with every level.
+type executionProofSeen struct {
+	cells  map[cell.Hash]struct{}
+	tuples map[tuple.Tuple]struct{}
+}
+
+func newExecutionProofSeen() *executionProofSeen {
+	return &executionProofSeen{
+		cells:  map[cell.Hash]struct{}{},
+		tuples: map[tuple.Tuple]struct{}{},
+	}
+}
+
+func markExecutionProofValue(val any, read *cell.ReadSet, seen *executionProofSeen) error {
 	switch v := val.(type) {
 	case *cell.Cell:
 		return markExecutionProofCell(v, read, seen)
@@ -124,6 +142,11 @@ func markExecutionProofValue(val any, read *cell.ReadSet, seen map[cell.Hash]str
 	case *cell.Builder:
 		return markExecutionProofCell(v.EndCell(), read, seen)
 	case tuple.Tuple:
+		if _, ok := seen.tuples[v]; ok {
+			return nil
+		}
+		seen.tuples[v] = struct{}{}
+
 		ln := v.Len()
 		for i := 0; i < ln; i++ {
 			next, err := v.RawIndex(i)
@@ -146,7 +169,7 @@ func markExecutionProofValue(val any, read *cell.ReadSet, seen map[cell.Hash]str
 // A stack value that never came from the proven tree is recorded too and costs
 // nothing: the proof is built by walking the account root, so a hash it does not
 // reach is never looked up.
-func markExecutionProofCell(c *cell.Cell, read *cell.ReadSet, seen map[cell.Hash]struct{}) error {
+func markExecutionProofCell(c *cell.Cell, read *cell.ReadSet, seen *executionProofSeen) error {
 	// Parsed without a trace: recording is explicit here, so a value still
 	// carrying the recorder would only record the same cell twice.
 	var loader cell.Slice
@@ -155,10 +178,10 @@ func markExecutionProofCell(c *cell.Cell, read *cell.ReadSet, seen map[cell.Hash
 	}
 	loaded := loader.RawCell()
 	key := loaded.HashKey()
-	if _, ok := seen[key]; ok {
+	if _, ok := seen.cells[key]; ok {
 		return nil
 	}
-	seen[key] = struct{}{}
+	seen.cells[key] = struct{}{}
 	read.Record(loaded)
 
 	refsNum := loader.RefsNum()

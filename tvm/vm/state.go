@@ -196,7 +196,9 @@ type State struct {
 	// the cell in hand. Gas already has to distinguish a first load from a
 	// repeat, so the machine knows this exactly; a collator hangs its proof
 	// recorder here to catch reads that reached the VM through a cell that had
-	// lost the recording trace.
+	// lost the recording trace. RUNVM children report to the same observer, and
+	// a child with isolated gas counts first loads anew, so the observer can see
+	// a cell more than once.
 	OnCellLoad             func(*cell.Cell)
 	Stack                  *Stack
 	Steps                  uint64
@@ -365,6 +367,7 @@ func (s *State) prepareChildForRun(child *State) error {
 	child.Historical = s.Historical
 	child.GetExtraBalanceCounter = s.GetExtraBalanceCounter
 	child.TraceHook = s.TraceHook
+	child.OnCellLoad = s.OnCellLoad
 	child.SignatureCheckAlwaysSucceed = s.SignatureCheckAlwaysSucceed
 	child.Ed25519Key = s.Ed25519Key
 	if len(child.Libraries) == 0 && len(s.Libraries) > 0 {
@@ -460,9 +463,17 @@ func (s *State) RegisterGetExtraBalanceCall() bool {
 	return s.GetExtraBalanceCounter <= GetExtraBalanceCheapCount
 }
 
-func (s *State) RegisterCellLoadFreeKey(key cell.Hash) bool {
+// RegisterCellLoadFree marks cl as loaded without charging gas and reports
+// whether it is the first load.
+func (s *State) RegisterCellLoadFree(cl *cell.Cell) bool {
 	s.Cells.Init(s)
-	return s.Cells.loaded.add(key)
+	if !s.Cells.loaded.add(cl.HashKey()) {
+		return false
+	}
+	if s.OnCellLoad != nil {
+		s.OnCellLoad(cl)
+	}
+	return true
 }
 
 func (s *State) ConsumeStackGasLen(depth int) error {
