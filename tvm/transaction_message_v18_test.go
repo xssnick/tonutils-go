@@ -37,7 +37,7 @@ func TestV18ExternalMessageStorageLimitAndStateInit(t *testing.T) {
 			if err = p.validateExternal(transactionTestConfigWithGlobalVersion(t, 17)); err != nil {
 				t.Fatal(err)
 			}
-			if err = p.validateExternal(transactionTestConfigWithGlobalVersion(t, 18)); (err != nil) != haveLibs {
+			if err = p.validateExternal(transactionTestConfigWithGlobalVersion(t, 18)); errors.Is(err, ErrExternalRejected) != haveLibs || (err != nil) != haveLibs {
 				t.Fatalf("ref=%v libs=%v: %v", ref, haveLibs, err)
 			}
 			if !haveLibs {
@@ -188,7 +188,7 @@ func TestV18WireSizeErrorAfterImportValidation(t *testing.T) {
 		_, execErr := machine.EmulateTransaction(block, acc, msg, opts)
 		for _, err := range []error{acceptErr, execErr} {
 			var tooLarge *ExternalMessageTooLargeError
-			if errors.As(err, &tooLarge) != tc.wantSize || (err != nil && strings.Contains(err.Error(), "import fees")) != tc.wantFunds || (err != nil) != (tc.wantSize || tc.wantFunds) {
+			if errors.As(err, &tooLarge) != tc.wantSize || errors.Is(err, ErrExternalRejected) != tc.wantFunds || (err != nil && strings.Contains(err.Error(), "import fees")) != tc.wantFunds || (err != nil) != (tc.wantSize || tc.wantFunds) {
 				t.Fatalf("size=%d balance=%d error=%v", tc.size, tc.balance, err)
 			}
 			if tooLarge != nil && (tooLarge.Size != tc.size || tooLarge.Limit != msg.externalMessageSizeLimit()) {

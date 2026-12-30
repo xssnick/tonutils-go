@@ -568,6 +568,11 @@ func transactionComputeGasFee(cfg *PreparedBlockchainConfig, addr *address.Addre
 	return prices.ComputeGasPrice(gasUsed)
 }
 
+// ErrExternalRejected marks an inbound external message the reference refuses
+// before the compute phase: it is dropped without a transaction, and the fault
+// lies in the message and not in the execution.
+var ErrExternalRejected = errors.New("external message rejected")
+
 // ExternalMessageTooLargeError describes a received external BOC that exceeds
 // the node's size bound for its reachable cells.
 type ExternalMessageTooLargeError struct {
@@ -593,7 +598,7 @@ func (msg *PreparedMessage) prepareImport(cfg *PreparedBlockchainConfig, acc *tr
 			usage := msg.externalStats.usage
 			fee = transactionComputeForwardFeeWithPrices(prices, usage.cells, usage.bits)
 			if acc.balance.Cmp(fee) < 0 {
-				return nil, errors.New("external import fees exceed account balance")
+				return nil, fmt.Errorf("%w: external import fees exceed account balance", ErrExternalRejected)
 			}
 		}
 	}
@@ -672,25 +677,25 @@ func (p *PreparedMessage) validateExternal(cfg *PreparedBlockchainConfig) error 
 
 	msg := p.msg.AsExternalIn()
 	if cfg.globalVersion() >= 18 && msg.StateInit != nil && msg.StateInit.Lib != nil && msg.StateInit.Lib.AsCell() != nil {
-		return errors.New("inbound external StateInit carries libraries")
+		return fmt.Errorf("%w: inbound external StateInit carries libraries", ErrExternalRejected)
 	}
 	dst := msg.DstAddr
 	if cfg.globalVersion() >= 10 && (dst == nil || dst.Type() != address.StdAddress || dst.Anycast() != nil) {
-		return errors.New("invalid inbound external message destination")
+		return fmt.Errorf("%w: invalid inbound external message destination", ErrExternalRejected)
 	}
 
 	limits := transactionGetSizeLimits(cfg)
 	if p.cell.Depth() > limits.maxExtMsgDepth {
-		return errors.New("inbound external message depth exceeds limit")
+		return fmt.Errorf("%w: inbound external message depth exceeds limit", ErrExternalRejected)
 	}
 
 	stats := p.externalStats
 	if stats.usage.bits > limits.maxMsgBits || stats.usage.cells > limits.maxMsgCells {
-		return errors.New("inbound external message size exceeds limit")
+		return fmt.Errorf("%w: inbound external message size exceeds limit", ErrExternalRejected)
 	}
 
 	if stats.merkleDepth > 2 {
-		return errors.New("inbound external message merkle depth exceeds limit")
+		return fmt.Errorf("%w: inbound external message merkle depth exceeds limit", ErrExternalRejected)
 	}
 	return nil
 }
