@@ -77,7 +77,6 @@ type BOCView struct {
 
 	offsets32 []uint32
 	offsets64 []uint64
-	cacheBits []byte
 
 	trustedHashes bool
 	meta          *bocViewMetaStore
@@ -150,6 +149,11 @@ func OpenBOCView(r io.ReaderAt, size int64, opts BOCViewOptions) (*BOCView, erro
 	}
 
 	if header.flags.hasIndex {
+		// The index and the first read window are consumed in order.
+		// Reuse the same backing storage without marking any bytes valid.
+		if size <= bocViewReadWindowSize {
+			view.window = make([]byte, 0, int(size))
+		}
 		if err = view.loadIndex(header.indexOffset); err != nil {
 			return nil, err
 		}
@@ -221,21 +225,46 @@ func (m BOCCellMeta) DepthAtLevel(level int) uint16 {
 
 // CellMeta returns precomputed metadata for a BoC cell without reading its
 // serialized body again.
-func (v *BOCView) CellMeta(idx uint32) (BOCCellMeta, error) {
-	var meta BOCCellMeta
+func (v *BOCView) CellMeta(idx uint32) (out BOCCellMeta, err error) {
+	err = v.cellMeta(idx, &out)
+	return
+}
+
+func (v *BOCView) cellMeta(idx uint32, meta *BOCCellMeta) error {
 	if v == nil {
-		return meta, errors.New("boc view is nil")
+		return errors.New("boc view is nil")
 	}
 	if idx >= v.cells {
-		return meta, errors.New("invalid cell index")
+		return errors.New("invalid cell index")
 	}
-	return v.cellMeta(idx), nil
+
+	v.fillCellMeta(idx, meta)
+	return nil
+}
+
+// CellMetaInto writes the metadata for idx to meta without rereading
+// the cell body. The caller can reuse meta across calls. On error,
+// CellMetaInto leaves meta unchanged.
+func (v *BOCView) CellMetaInto(idx uint32, meta *BOCCellMeta) error {
+	if v == nil {
+		return errors.New("boc view is nil")
+	}
+	if idx >= v.cells {
+		return errors.New("invalid cell index")
+	}
+
+	if meta == nil {
+		return errors.New("cell metadata destination is nil")
+	}
+	*meta = BOCCellMeta{}
+	v.fillCellMeta(idx, meta)
+	return nil
 }
 
 // Cell loads one BoC cell using an internal scratch allocation.
-func (v *BOCView) Cell(idx uint32) (BOCCellView, error) {
-	cell, _, err := v.ReadCell(idx, nil)
-	return cell, err
+func (v *BOCView) Cell(idx uint32) (out BOCCellView, err error) {
+	_, err = v.readCell(idx, nil, &out)
+	return
 }
 
 // NewReader creates a cell reader with an independent read window and scratch
@@ -246,32 +275,41 @@ func (v *BOCView) NewReader() *BOCViewReader {
 
 // ReadCell loads one BoC cell. The returned scratch slice owns cell.Body and
 // can be reused by the caller on the next ReadCell call.
-func (v *BOCView) ReadCell(idx uint32, scratch []byte) (BOCCellView, []byte, error) {
+func (v *BOCView) ReadCell(idx uint32, scratch []byte) (out BOCCellView, buf []byte, err error) {
+	buf, err = v.readCell(idx, scratch, &out)
+	return
+}
+
+func (v *BOCView) readCell(idx uint32, scratch []byte, out *BOCCellView) ([]byte, error) {
 	start, scratch, err := v.cellReadBuffer(idx, scratch)
 	if err != nil {
-		return BOCCellView{}, scratch, err
+		return scratch, err
 	}
 	if err = v.readPayloadAt(scratch, start); err != nil {
-		return BOCCellView{}, scratch, err
+		return scratch, err
 	}
 
-	out, err := v.parseCell(idx, scratch)
-	return out, scratch, err
+	return scratch, v.parseCell(idx, scratch, out)
 }
 
 // ReadCell loads one cell. Body in the returned view remains valid until the
 // next ReadCell call on this reader.
-func (r *BOCViewReader) ReadCell(idx uint32) (BOCCellView, error) {
+func (r *BOCViewReader) ReadCell(idx uint32) (out BOCCellView, err error) {
+	err = r.readCell(idx, &out)
+	return
+}
+
+func (r *BOCViewReader) readCell(idx uint32, out *BOCCellView) error {
 	start, scratch, err := r.view.cellReadBuffer(idx, r.scratch)
 	r.scratch = scratch
 	if err != nil {
-		return BOCCellView{}, err
+		return err
 	}
 	if err = r.readPayloadAt(r.scratch, start); err != nil {
-		return BOCCellView{}, err
+		return err
 	}
 
-	return r.view.parseCell(idx, r.scratch)
+	return r.view.parseCell(idx, r.scratch, out)
 }
 
 func (v *BOCView) cellReadBuffer(idx uint32, scratch []byte) (uint64, []byte, error) {
@@ -299,24 +337,50 @@ func (v *BOCView) cellReadBuffer(idx uint32, scratch []byte) (uint64, []byte, er
 	return start, scratch, nil
 }
 
-func (v *BOCView) parseCell(idx uint32, data []byte) (BOCCellView, error) {
+func (v *BOCView) parseCell(idx uint32, data []byte, out *BOCCellView) error {
+	if len(data) >= 2 && v.refSize == 2 && data[0]&7 <= 4 {
+		n := int(data[0] & 7)
+		pos := 2
+		if data[0]&16 != 0 {
+			pos += (LevelMask{Mask: data[0] >> 5}).getHashesCount() * (hashSize + depthSize)
+		}
+		size := cellBodyBytesSize(data[1])
+		if stop := pos + size; stop+n*2 == len(data) {
+			bits, ok := uint16(size*8), true
+			if data[1]&1 != 0 {
+				bits, ok = cellBodyBitsSizeFromLast(size, data[stop-1])
+			}
+			if ok {
+				out.Index = idx
+				out.D1 = data[0] &^ 16
+				out.D2 = data[1]
+				out.Bits = bits
+				out.Body = data[pos:stop:stop]
+				out.Refs.Count = uint8(n)
+				for j := 0; j < n; j++ {
+					out.Refs.Items[j] = uint32(binary.BigEndian.Uint16(data[stop+2*j:]))
+				}
+				v.fillCellMeta(idx, &out.Meta)
+				return nil
+			}
+		}
+	}
 	info, next, err := parseBOCPayloadCellInfo(data, 0, len(data), int(v.refSize), true)
 	if err != nil {
-		return BOCCellView{}, fmt.Errorf("invalid cell #%d: %w", idx, err)
+		return fmt.Errorf("invalid cell #%d: %w", idx, err)
 	}
 	if next != len(data) {
-		return BOCCellView{}, fmt.Errorf("invalid indexed cell boundary for cell #%d", idx)
+		return fmt.Errorf("invalid indexed cell boundary for cell #%d", idx)
 	}
 
-	return BOCCellView{
-		Index: idx,
-		D1:    info.dsc1 &^ 0b00010000,
-		D2:    info.dsc2,
-		Bits:  info.bitsSz,
-		Body:  info.body(data),
-		Refs:  bocCellRefsFromInfo(info, data, int(v.refSize)),
-		Meta:  v.cellMeta(idx),
-	}, nil
+	out.Index = idx
+	out.D1 = info.dsc1 &^ 16
+	out.D2 = info.dsc2
+	out.Bits = info.bitLen()
+	out.Body = info.body(data)
+	out.Refs = bocCellRefsFromInfo(info, data, int(v.refSize))
+	v.fillCellMeta(idx, &out.Meta)
+	return nil
 }
 
 func readBOCViewHeader(r io.ReaderAt, size int64) (bocViewHeader, error) {
@@ -519,6 +583,12 @@ func (v *BOCView) loadIndex(indexOffset uint64) error {
 	data := v.prepareScratch(entriesPerChunk * entrySize)
 	defer v.releaseScratch()
 
+	var last, invalid uint32
+	var shift uint
+	if v.flags.hasCacheBits {
+		shift = 1
+	}
+	packed := entrySize == 3 || entrySize == 2
 	for first := uint32(0); first < v.cells; {
 		count := uint32(entriesPerChunk)
 		if left := v.cells - first; count > left {
@@ -530,13 +600,17 @@ func (v *BOCView) loadIndex(indexOffset uint64) error {
 			return fmt.Errorf("failed to read custom index, err: %w", err)
 		}
 
+		if packed {
+			var flag uint32
+			last, flag = unpackBOCIndex(v.offsets32[first:first+count], data[:chunkBytes], entrySize, shift, last)
+			invalid |= flag
+			first += count
+			continue
+		}
 		for j := uint32(0); j < count; j++ {
 			pos := int(j) * entrySize
 			raw := uint64(dynInt(data[pos : pos+entrySize]))
 			if v.flags.hasCacheBits {
-				if raw&1 != 0 {
-					v.setCacheBit(first + j)
-				}
 				raw >>= 1
 			}
 			if v.offsets32 != nil {
@@ -551,6 +625,14 @@ func (v *BOCView) loadIndex(indexOffset uint64) error {
 		first += count
 	}
 
+	if packed {
+		// Check the sequence after reading every chunk, just like
+		// the general path. A later ReaderAt failure takes priority.
+		if invalid>>31 != 0 || uint64(last) > v.payloadSize {
+			return errors.New("invalid cell index")
+		}
+		return nil
+	}
 	prev := uint64(0)
 	for i := uint32(0); i < v.cells; i++ {
 		end := v.cellEnd(i)
@@ -562,6 +644,71 @@ func (v *BOCView) loadIndex(indexOffset uint64) error {
 	return nil
 }
 
+// unpackBOCIndex decodes one complete chunk of 16- or 24-bit entries.
+// A decreasing pair sets bit 31 on subtraction. Offsets fit in 24 bits,
+// so a genuine forward difference cannot set this bit. The last entry
+// bounds the whole payload once all chunks are known to be ordered.
+func unpackBOCIndex(out []uint32, data []byte, width int, shift uint, prev uint32) (uint32, uint32) {
+	shift &= 1
+	var invalid uint32
+	if width == 3 {
+		// Leave one complete entry for the final 32-bit read.
+		for len(out) >= 5 {
+			_ = data[12]
+			v0 := binary.BigEndian.Uint32(data) >> (8 + shift)
+			v1 := binary.BigEndian.Uint32(data[3:]) >> (8 + shift)
+			v2 := binary.BigEndian.Uint32(data[6:]) >> (8 + shift)
+			v3 := binary.BigEndian.Uint32(data[9:]) >> (8 + shift)
+			out[0] = v0
+			out[1] = v1
+			out[2] = v2
+			out[3] = v3
+			if v1 < v0 || v0 < prev || v3 < v2 || v2 < v1 {
+				invalid = 1 << 31
+			}
+			prev = v3
+			data, out = data[12:], out[4:]
+		}
+	} else {
+		// Shifting a pair right may copy the first cache bit into the next
+		// offset. The lower field retains only the bits above its cache flag.
+		mask := uint32(0xffff) >> shift
+		for len(out) >= 4 {
+			_ = data[7]
+			pair0 := binary.BigEndian.Uint32(data) >> shift
+			a0, b0 := pair0>>16, pair0&mask
+			out[0], out[1] = a0, b0
+			if b0 < a0 || a0 < prev {
+				invalid = 1 << 31
+			}
+			pair2 := binary.BigEndian.Uint32(data[4:]) >> shift
+			a2, b2 := pair2>>16, pair2&mask
+			out[2], out[3] = a2, b2
+			if b2 < a2 || a2 < b0 {
+				invalid = 1 << 31
+			}
+			prev = b2
+			data, out = data[8:], out[4:]
+		}
+	}
+	for i := range out {
+		v := uint32(binary.BigEndian.Uint16(data))
+		if width == 3 {
+			v = v<<8 | uint32(data[2])
+		}
+		v >>= shift
+		invalid |= v - prev
+		prev, out[i] = v, v
+		data = data[width:]
+	}
+	return prev, invalid
+}
+
+// Opening is single-threaded. Only published views need the shared lock.
+func (v *BOCView) readOpeningPayload(dst []byte, offset uint64) error {
+	return v.readAtWithWindow(dst, v.payloadOffset+offset, &v.windowStart, &v.window)
+}
+
 func (v *BOCView) buildIndex() error {
 	if v.payloadSize > uint64(^uint32(0)) {
 		v.offsets64 = make([]uint64, v.cells)
@@ -571,6 +718,17 @@ func (v *BOCView) buildIndex() error {
 
 	offset := uint64(0)
 	var infoBuf [3]byte
+	// A small payload fits the window populated by the first descriptor
+	// read. Use the same first ReadAt, then scan its bytes directly.
+	if v.refSize == 2 && v.size <= bocViewReadWindowSize && v.payloadSize >= 2 && v.cells >= 128 {
+		if err := v.readOpeningPayload(infoBuf[:2], 0); err != nil {
+			return fmt.Errorf("invalid cell #0: %w", err)
+		}
+		if v.windowStart == 0 && v.payloadOffset+v.payloadSize <= uint64(len(v.window)) &&
+			indexViewPayload(v.offsets32, v.window[v.payloadOffset:v.payloadOffset+v.payloadSize]) {
+			return nil
+		}
+	}
 	var refsBuf [4 * 4]byte
 	for i := uint32(0); i < v.cells; i++ {
 		end := v.payloadSize
@@ -582,7 +740,7 @@ func (v *BOCView) buildIndex() error {
 		refsSize := info.refsCount() * int(v.refSize)
 		if refsSize > 0 {
 			refs := refsBuf[:refsSize]
-			if err = v.readPayloadAt(refs, offset+uint64(info.bodyOffset+cellBodyBytesSize(info.dsc2))); err != nil {
+			if err = v.readOpeningPayload(refs, offset+uint64(info.bodyOffset+cellBodyBytesSize(info.dsc2))); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", i, err)
 			}
 
@@ -609,23 +767,102 @@ func (v *BOCView) buildIndex() error {
 	return nil
 }
 
+// indexViewPayload fills the offsets for complete, resident records
+// with two-byte references. On failure, buildIndex supplies the original
+// error and cell number. The fallback overwrites every consumed offset.
+func indexViewPayload(ends []uint32, data []byte) bool {
+	off := 0
+	for i := range ends {
+		var info bocPayloadCellInfo
+		next := scanBOCRecord2(data, off, len(data), false, &info)
+		if next == 0 {
+			return false
+		}
+		off = next - info.refsCount()*2
+		for ; off < next; off += 2 {
+			id := int(binary.BigEndian.Uint16(data[off:]))
+			if id <= i || id >= len(ends) {
+				return false
+			}
+		}
+		ends[i] = uint32(next)
+	}
+	return off == len(data)
+}
+
+// A small BOC is already resident after CRC verification or index
+// construction. Count the significant levels directly from its descriptors
+// to size both metadata tables once. Large views keep using windows.
+func (v *BOCView) metaCapacity() int {
+	if v.windowStart != 0 || v.payloadOffset+v.payloadSize > uint64(len(v.window)) {
+		return int(v.cells)
+	}
+	data := v.window[v.payloadOffset : v.payloadOffset+v.payloadSize]
+	n := 0
+	if v.offsets32 != nil {
+		var pos uint32
+		for _, end := range v.offsets32 {
+			if uint(pos) >= uint(len(data)) {
+				return int(v.cells)
+			}
+			n += LevelMask{Mask: data[pos] >> 5}.getHashesCount()
+			pos = end
+		}
+		return n
+	}
+	for i := uint32(0); i < v.cells; i++ {
+		pos := v.cellStart(i)
+		if pos >= uint64(len(data)) {
+			return int(v.cells)
+		}
+		n += LevelMask{Mask: data[pos] >> 5}.getHashesCount()
+	}
+	return n
+}
+
 func (v *BOCView) buildMeta() error {
+	// A small indexed file without a CRC pass may still have an empty
+	// window. Fetch the same window that the last record would read,
+	// before counting levels. Invalid lengths keep the normal error path.
+	if len(v.window) == 0 && v.size <= bocViewReadWindowSize {
+		last := v.cells - 1
+		start := v.cellStart(last)
+		if n := v.cellEnd(last) - start; n > 0 && n <= maxSerializedBOCCellBytes {
+			var b [1]byte
+			if err := v.readOpeningPayload(b[:], start); err != nil {
+				return err
+			}
+		}
+	}
+	capacity := v.metaCapacity()
 	v.meta = &bocViewMetaStore{
 		offsets:    make([]uint32, v.cells),
-		hashes:     make([]Hash, 0, v.cells),
-		depths:     make([]uint16, 0, v.cells),
+		hashes:     make([]Hash, 0, capacity),
+		depths:     make([]uint16, 0, capacity),
 		levelMasks: make([]byte, v.cells),
 	}
 	if v.trustedHashes {
 		v.meta.stored = make([]byte, (v.cells+7)/8)
 	}
 
-	scratch := []byte(nil)
-	var hashBuf cellHashBuf
+	var scratch, direct []byte
+	if v.refSize == 2 && v.offsets32 != nil && v.windowStart == 0 && v.payloadOffset+v.payloadSize <= uint64(len(v.window)) {
+		direct = v.window[v.payloadOffset : v.payloadOffset+v.payloadSize]
+	}
+	var hashBuf, high cellHashBuf
 	for idx := v.cells; idx > 0; idx-- {
 		i := idx - 1
-		cell, nextScratch, err := v.readCellNoMeta(i, scratch)
-		scratch = nextScratch
+		if direct != nil {
+			var start uint32
+			if i > 0 {
+				start = v.offsets32[i-1]
+			}
+			if v.finishSimpleViewCell(i, direct[start:v.offsets32[i]], &hashBuf, &high) {
+				continue
+			}
+		}
+		cell, next, err := v.readCellNoMeta(i, scratch)
+		scratch = next
 		if err != nil {
 			return err
 		}
@@ -640,10 +877,16 @@ func (v *BOCView) buildMeta() error {
 		}
 		v.meta.offsets[i] = uint32(len(v.meta.hashes))
 		v.meta.levelMasks[i] = levelMask.Mask
-		var emptyHashes [4]Hash
-		var emptyDepths [4]uint16
-		v.meta.hashes = append(v.meta.hashes, emptyHashes[:hashesCount]...)
-		v.meta.depths = append(v.meta.depths, emptyDepths[:hashesCount]...)
+		end := len(v.meta.hashes) + hashesCount
+		if end <= cap(v.meta.hashes) && end <= cap(v.meta.depths) {
+			v.meta.hashes = v.meta.hashes[:end]
+			v.meta.depths = v.meta.depths[:end]
+		} else {
+			var emptyHashes [4]Hash
+			var emptyDepths [4]uint16
+			v.meta.hashes = append(v.meta.hashes, emptyHashes[:hashesCount]...)
+			v.meta.depths = append(v.meta.depths, emptyDepths[:hashesCount]...)
+		}
 		trustedMeta := v.trustStoredMeta(cell.info)
 		if trustedMeta {
 			v.setStoredMeta(i)
@@ -698,23 +941,32 @@ func (v *BOCView) readCellNoMeta(idx uint32, scratch []byte) (bocViewCellData, [
 	if cellSize > maxSerializedBOCCellBytes {
 		return out, scratch, fmt.Errorf("cell #%d is too large: %d", idx, cellSize)
 	}
-	if cap(scratch) < int(cellSize) {
-		scratch = make([]byte, int(cellSize))
+	// Only buildMeta calls this, before the view is published. It
+	// consumes a complete record before reading the next one.
+	var data []byte
+	off := v.payloadOffset + start
+	if off >= v.windowStart && off+cellSize <= v.windowStart+uint64(len(v.window)) {
+		pos := off - v.windowStart
+		data = v.window[pos : pos+cellSize : pos+cellSize]
+	} else {
+		if cap(scratch) < int(cellSize) {
+			scratch = make([]byte, int(cellSize))
+		}
+		scratch = scratch[:int(cellSize)]
+		if err := v.readOpeningPayload(scratch, start); err != nil {
+			return out, scratch, err
+		}
+		data = scratch
 	}
-	scratch = scratch[:int(cellSize)]
-	if err := v.readPayloadAt(scratch, start); err != nil {
-		return out, scratch, err
-	}
-
-	info, next, err := parseBOCPayloadCellInfo(scratch, 0, len(scratch), int(v.refSize), true)
+	info, next, err := parseBOCPayloadCellInfo(data, 0, len(data), int(v.refSize), true)
 	if err != nil {
 		return out, scratch, fmt.Errorf("invalid cell #%d: %w", idx, err)
 	}
-	if next != len(scratch) {
+	if next != len(data) {
 		return out, scratch, fmt.Errorf("invalid indexed cell boundary for cell #%d", idx)
 	}
 	out.info = info
-	out.data = scratch
+	out.data = data
 	return out, scratch, nil
 }
 
@@ -727,7 +979,7 @@ func (v *BOCView) readCellInfoAt(offset, end uint64, scratch *[3]byte) (bocPaylo
 	}
 
 	header := scratch[:2]
-	if err := v.readPayloadAt(header, offset); err != nil {
+	if err := v.readOpeningPayload(header, offset); err != nil {
 		return bocPayloadCellInfo{}, 0, err
 	}
 
@@ -757,7 +1009,7 @@ func (v *BOCView) readCellInfoAt(offset, end uint64, scratch *[3]byte) (bocPaylo
 	bitsSz := uint16(bodyBytes * 8)
 	if info.dsc2%2 != 0 {
 		last := scratch[2:3]
-		if err := v.readPayloadAt(last, pos+bodyBytes-1); err != nil {
+		if err := v.readOpeningPayload(last, pos+bodyBytes-1); err != nil {
 			return bocPayloadCellInfo{}, 0, err
 		}
 		var ok bool
@@ -766,7 +1018,7 @@ func (v *BOCView) readCellInfoAt(offset, end uint64, scratch *[3]byte) (bocPaylo
 		}
 	}
 	info.bodyOffset = int(pos - offset)
-	info.bitsSz = bitsSz
+	info.tailBits = byte(bitsSz & 7)
 	pos += bodyBytes
 
 	refsSize := uint64(refsNum) * uint64(v.refSize)
@@ -775,6 +1027,102 @@ func (v *BOCView) readCellInfoAt(offset, end uint64, scratch *[3]byte) (bocPaylo
 	}
 	pos += refsSize
 	return info, pos - offset, nil
+}
+
+// finishSimpleViewCell handles a resident record whose child metadata
+// is already complete. The view and its end offsets were validated before
+// this reverse pass. Publish nothing until the record is fully checked.
+// Other shapes and diagnostics stay on the normal reader path.
+func (v *BOCView) finishSimpleViewCell(idx uint32, data []byte, low, high *cellHashBuf) bool {
+	if len(data) < 2 {
+		return false
+	}
+	m := v.meta
+	slot := len(m.hashes)
+	// For ordinary cells, accept masks zero and one and no stored
+	// metadata. Higher masks and stored results use the general path.
+	if data[0]&^0x20 > 4 {
+		// A mask-one pruned branch carries a single hash and depth in
+		// a 288-bit body. The second hash is the representation itself.
+		if len(data) != 38 || data[0] != 0x28 || data[1] != 72 || data[2] != byte(PrunedCellType) || data[3] != 1 {
+			return false
+		}
+		d := binary.BigEndian.Uint16(data[36:])
+		if d > maxDepth || slot+2 > cap(m.hashes) || slot+2 > cap(m.depths) {
+			return false
+		}
+		m.offsets[idx] = uint32(slot)
+		m.levelMasks[idx] = 1
+		m.hashes = m.hashes[:slot+2]
+		m.depths = m.depths[:slot+2]
+		m.hashes[slot] = *(*Hash)(data[4:])
+		m.depths[slot], m.depths[slot+1] = d, 0
+		*(*[38]byte)(low[:]) = *(*[38]byte)(data)
+		sumSHA256Padded(&m.hashes[slot+1], low[:], len(data))
+		return true
+	}
+	count := int(data[0] & 7)
+	mask := data[0] >> 5
+	pos := len(data) - count*2 // wire references are two bytes here
+	if pos != 2+cellBodyBytesSize(data[1]) || data[1]&1 != 0 && data[pos-1]&127 == 0 {
+		return false
+	}
+	var depth0, depth1 uint16
+	var childMask byte
+	highPos := 2 + hashSize
+	refs := data[pos:]
+	for j := 0; j < count; j++ {
+		child := uint32(binary.BigEndian.Uint16(refs[2*j:]))
+		// Child indices are in [idx+1, v.cells). Subtracting the
+		// lower bound rejects backward and out-of-range references.
+		if child-idx-1 >= v.cells-idx-1 {
+			return false
+		}
+		off := m.offsets[child]
+		level := m.levelMasks[child]
+		childMask |= level
+		d := m.depths[off]
+		depth0 = max(depth0, d)
+		binary.BigEndian.PutUint16(low[pos+2*j:], d)
+		delta := count*depthSize + j*hashSize
+		*(*Hash)(low[pos+delta:]) = m.hashes[off]
+		if mask != 0 {
+			if level > 1 {
+				return false
+			}
+			off += uint32(level)
+			d = m.depths[off]
+			depth1 = max(depth1, d)
+			binary.BigEndian.PutUint16(high[highPos+2*j:], d)
+			*(*Hash)(high[highPos+delta:]) = m.hashes[off]
+		}
+	}
+	if childMask != mask || depth0 >= maxDepth || depth1 >= maxDepth {
+		return false
+	}
+	end := slot + 1 + int(mask)
+	if end > cap(m.hashes) || end > cap(m.depths) {
+		return false
+	}
+	m.hashes = m.hashes[:end]
+	m.depths = m.depths[:end]
+	m.offsets[idx] = uint32(slot)
+	m.levelMasks[idx] = mask
+	copy(low[:], data[:pos])
+	low[0] = byte(count)
+	if count != 0 {
+		depth0++
+	}
+	m.depths[slot] = depth0
+	size := count * (hashSize + depthSize)
+	sumSHA256Padded(&m.hashes[slot], low[:], pos+size)
+	if mask != 0 {
+		high[0], high[1] = data[0], data[1]
+		*(*Hash)(high[2:]) = m.hashes[slot]
+		m.depths[slot+1] = depth1 + 1
+		sumSHA256Padded(&m.hashes[slot+1], high[:], highPos+size)
+	}
+	return true
 }
 
 func (v *BOCView) computeCellMeta(idx uint32, info bocPayloadCellInfo, data []byte, buf *cellHashBuf) error {
@@ -953,7 +1301,7 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 		}
 		storedHashes := info.levelMask().Apply(level - 1).getHashesCount()
 		expectedBits := (2 + storedHashes*(hashSize+depthSize)) * 8
-		if int(info.bitsSz) != expectedBits {
+		if int(info.bitLen()) != expectedBits {
 			return fmt.Errorf("not enough data for a pruned branch special cell")
 		}
 		depthOffset := 2 + storedHashes*hashSize
@@ -966,7 +1314,7 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 		if info.refsCount() != 0 {
 			return fmt.Errorf("library special cell has a cell reference")
 		}
-		if info.bitsSz != 8+256 {
+		if info.bitLen() != 8+256 {
 			return fmt.Errorf("not enough data for a library special cell")
 		}
 		// reference DataCell keeps a zero level mask for library cells, and
@@ -975,7 +1323,7 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 			return fmt.Errorf("library level mask mismatch")
 		}
 	case MerkleProofCellType:
-		if info.bitsSz != 8+(hashSize+depthSize)*8 {
+		if info.bitLen() != 8+(hashSize+depthSize)*8 {
 			return fmt.Errorf("not enough data for a merkle proof special cell")
 		}
 		if info.refsCount() != 1 {
@@ -994,7 +1342,7 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 			return fmt.Errorf("merkle proof level mask mismatch")
 		}
 	case MerkleUpdateCellType:
-		if info.bitsSz != 8+(hashSize+depthSize)*8*2 {
+		if info.bitLen() != 8+(hashSize+depthSize)*8*2 {
 			return fmt.Errorf("not enough data for a merkle update special cell")
 		}
 		if info.refsCount() != 2 {
@@ -1028,19 +1376,37 @@ func (v *BOCView) validateSpecialCell(info bocPayloadCellInfo, data []byte, typ 
 	return nil
 }
 
-func (v *BOCView) cellMeta(idx uint32) BOCCellMeta {
-	levelMask := v.cellLevelMask(idx)
-	meta := BOCCellMeta{
-		LevelMask: levelMask,
-		Count:     uint8(levelMask.getHashesCount()),
-		Stored:    v.isStoredMeta(idx),
+// fillCellMeta writes a validated record into a zero-initialized
+// destination, avoiding intermediate copies of four hash values.
+func (v *BOCView) fillCellMeta(idx uint32, meta *BOCCellMeta) {
+	m := v.meta
+	mask := LevelMask{Mask: m.levelMasks[idx]}
+	off := int(m.offsets[idx])
+	meta.LevelMask = mask
+	if len(m.stored) > 0 {
+		meta.Stored = m.stored[idx/8]&(1<<(idx&7)) != 0
 	}
-	for hashIndex := 0; hashIndex < int(meta.Count); hashIndex++ {
-		meta.Hashes[hashIndex] = v.computedMetaHash(idx, hashIndex)
-		meta.Depths[hashIndex] = v.computedMetaDepth(idx, hashIndex)
+	meta.Hashes[0] = m.hashes[off]
+	meta.Depths[0] = m.depths[off]
+	if mask.Mask == 0 {
+		meta.Count = 1
+		meta.Hash = m.hashes[off]
+		return
 	}
-	meta.Hash = meta.Hashes[meta.Count-1]
-	return meta
+	meta.Hashes[1] = m.hashes[off+1]
+	meta.Depths[1] = m.depths[off+1]
+	if mask.Mask == 1 {
+		meta.Count = 2
+		meta.Hash = m.hashes[off+1]
+		return
+	}
+	count := mask.getHashesCount()
+	meta.Count = uint8(count)
+	for j := 2; j < count; j++ {
+		meta.Hashes[j] = m.hashes[off+j]
+		meta.Depths[j] = m.depths[off+j]
+	}
+	meta.Hash = m.hashes[off+count-1]
 }
 
 func (v *BOCView) cellMetaHash(idx uint32, level int) Hash {
@@ -1078,10 +1444,6 @@ func (v *BOCView) setStoredMeta(idx uint32) {
 	v.meta.stored[idx/8] |= 1 << (idx & 7)
 }
 
-func (v *BOCView) isStoredMeta(idx uint32) bool {
-	return len(v.meta.stored) != 0 && v.meta.stored[idx/8]&(1<<(idx&7)) != 0
-}
-
 func (v *BOCView) trustStoredMeta(info bocPayloadCellInfo) bool {
 	return v.trustedHashes && info.withHashes()
 }
@@ -1115,13 +1477,6 @@ func (v *BOCView) setCellEnd(idx uint32, offset uint64) {
 		return
 	}
 	v.offsets64[idx] = offset
-}
-
-func (v *BOCView) setCacheBit(idx uint32) {
-	if v.cacheBits == nil {
-		v.cacheBits = make([]byte, (v.cells+7)/8)
-	}
-	v.cacheBits[idx/8] |= 1 << (idx & 7)
 }
 
 func (v *BOCView) readPayloadAt(dst []byte, offset uint64) error {
@@ -1234,7 +1589,6 @@ func (v *BOCView) validateCRC() error {
 
 	crc := uint32(0)
 	buf := v.prepareScratch(bocAdaptiveBufferSize(v.crcOffset, bocViewReadWindowSize))
-	defer v.releaseScratch()
 	for offset := uint64(0); offset < v.crcOffset; {
 		n := len(buf)
 		if remain := v.crcOffset - offset; remain < uint64(n) {
@@ -1248,6 +1602,13 @@ func (v *BOCView) validateCRC() error {
 	}
 	if binary.LittleEndian.Uint32(stored[:]) != crc {
 		return errors.New("checksum not matches")
+	}
+	// Reuse the checked input in buildMeta. A multi-window check leaves
+	// only a partial final chunk in this scratch, so invalidate it.
+	if uint64(len(buf)) == v.crcOffset {
+		v.window = buf
+	} else {
+		v.releaseScratch()
 	}
 	return nil
 }

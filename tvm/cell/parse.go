@@ -324,6 +324,12 @@ func FromBOC(data []byte) (*Cell, error) {
 }
 
 func FromBOCWithOptions(data []byte, options BOCParseOptions) (*Cell, error) {
+	if len(data) <= maxCompactBOCSize {
+		if root := compactBOC(data, options); root != nil {
+			return root, nil
+		}
+	}
+
 	cells, err := FromBOCMultiRootWithOptions(data, options)
 	if err != nil {
 		return nil, err
@@ -735,6 +741,16 @@ func parseCells(rootsIndex []uint32, cellsNum, refSzBytes, dataLen int, r *BOCNo
 	}
 
 	cells := make([]Cell, cellsNum)
+	if r.direct && dataLen <= len(r.data) && index.canScanDirect(cellsNum, refSzBytes, options) {
+		if stored, ok := readDirectBOCCells(cells, r.data[:dataLen], rootsIndex, index, false); ok {
+			if _, err := r.readDirect(dataLen); err != nil {
+				return nil, nil, err
+			}
+			return finalizeParsedCells(cells, rootsIndex, stored, options)
+		}
+		// Reuse the same graph for the general parser and its diagnostics.
+		clear(cells)
+	}
 	var stored []storedHashesDepths
 	var cacheRefs []uint8
 
@@ -817,12 +833,7 @@ func parseCells(rootsIndex []uint32, cellsNum, refSzBytes, dataLen int, r *BOCNo
 			if err := readFull(hashesDepths); err != nil {
 				return nil, nil, fmt.Errorf("failed to read cell hashes/depths: %w", err)
 			}
-			stored = append(stored, storedHashesDepths{
-				cellIndex:   i,
-				hashes:      hashesDepths[:hashesSize],
-				depths:      hashesDepths[hashesSize:],
-				hashesCount: uint8(hashesNum),
-			})
+			stored = append(stored, storedHashesDepths{cellIndex: i, data: hashesDepths})
 		}
 
 		if cellEnd-offset < sz {
@@ -940,6 +951,12 @@ func parseCellsNoCopy(rootsIndex []uint32, cellsNum, refSzBytes, dataLen int, r 
 	}
 
 	cells := make([]Cell, cellsNum)
+	if index.canScanDirect(cellsNum, refSzBytes, options) {
+		if stored, ok := readDirectBOCCells(cells, payload, rootsIndex, index, true); ok {
+			return finalizeParsedCells(cells, rootsIndex, stored, options)
+		}
+		clear(cells)
+	}
 	var stored []storedHashesDepths
 	var cacheRefs []uint8
 
@@ -977,13 +994,8 @@ func parseCellsNoCopy(rootsIndex []uint32, cellsNum, refSzBytes, dataLen int, r 
 		refsNum := info.refsCount()
 		levelMask := info.levelMask()
 		if info.withHashes() {
-			hashesCount := levelMask.getHashesCount()
-			stored = append(stored, storedHashesDepths{
-				cellIndex:   i,
-				hashes:      info.hashes(payload),
-				depths:      info.depths(payload),
-				hashesCount: uint8(hashesCount),
-			})
+			n := levelMask.getHashesCount() * (hashSize + depthSize)
+			stored = append(stored, storedHashesDepths{cellIndex: i, data: payload[info.bodyOffset-n : info.bodyOffset : info.bodyOffset]})
 		}
 
 		body := info.body(payload)
@@ -1044,46 +1056,42 @@ func parseCellsNoCopy(rootsIndex []uint32, cellsNum, refSzBytes, dataLen int, r 
 func applyTrustedStoredHashesDepths(c *Cell, stored storedHashesDepths) error {
 	levelMask := c.LevelMask()
 	expected := levelMask.getHashesCount()
-	if int(stored.hashesCount) != expected {
+	if len(stored.data) != expected*(hashSize+depthSize) {
 		return errors.New("invalid serialized hashes/depth metadata")
 	}
-	if len(stored.hashes) != expected*hashSize || len(stored.depths) != expected*depthSize {
-		return errors.New("invalid serialized hashes/depth metadata")
-	}
+	hashes, depths := stored.data[:expected*hashSize], stored.data[expected*hashSize:]
 
 	if c.resolveType() == PrunedCellType {
 		hashOff := (expected - 1) * hashSize
 		depthOff := (expected - 1) * depthSize
-		c.setHashAt(0, stored.hashes[hashOff:hashOff+hashSize])
-		c.setDepthAt(0, binary.BigEndian.Uint16(stored.depths[depthOff:depthOff+depthSize]))
+		c.setHashAt(0, hashes[hashOff:hashOff+hashSize])
+		c.setDepthAt(0, binary.BigEndian.Uint16(depths[depthOff:depthOff+depthSize]))
 		return nil
 	}
 
 	for i := 0; i < expected; i++ {
 		hashOff := i * hashSize
 		depthOff := i * depthSize
-		c.setHashAt(i, stored.hashes[hashOff:hashOff+hashSize])
-		c.setDepthAt(i, binary.BigEndian.Uint16(stored.depths[depthOff:depthOff+depthSize]))
+		c.setHashAt(i, hashes[hashOff:hashOff+hashSize])
+		c.setDepthAt(i, binary.BigEndian.Uint16(depths[depthOff:depthOff+depthSize]))
 	}
 	return nil
 }
 
+// The wire record stores all hashes first, then all depths. Both
+// regions are contiguous, even when read through the streaming arena.
 type storedHashesDepths struct {
-	cellIndex   int
-	hashes      []byte
-	depths      []byte
-	hashesCount uint8
+	cellIndex int
+	data      []byte
 }
 
 func validateStoredHashesDepths(c *Cell, stored storedHashesDepths) error {
 	levelMask := c.LevelMask()
 	expected := levelMask.getHashesCount()
-	if int(stored.hashesCount) != expected {
+	if len(stored.data) != expected*(hashSize+depthSize) {
 		return errors.New("invalid serialized hashes/depth metadata")
 	}
-	if len(stored.hashes) != expected*hashSize || len(stored.depths) != expected*depthSize {
-		return errors.New("invalid serialized hashes/depth metadata")
-	}
+	hashes, depths := stored.data[:expected*hashSize], stored.data[expected*hashSize:]
 
 	idx := 0
 	for level := 0; level <= levelMask.GetLevel(); level++ {
@@ -1091,11 +1099,11 @@ func validateStoredHashesDepths(c *Cell, stored storedHashesDepths) error {
 			continue
 		}
 		hashOff := idx * hashSize
-		if !bytes.Equal(stored.hashes[hashOff:hashOff+hashSize], c.getHash(level)) {
+		if !bytes.Equal(hashes[hashOff:hashOff+hashSize], c.getHash(level)) {
 			return fmt.Errorf("serialized hash mismatch at level %d", level)
 		}
 		depthOff := idx * depthSize
-		if binary.BigEndian.Uint16(stored.depths[depthOff:depthOff+depthSize]) != c.getDepth(level) {
+		if binary.BigEndian.Uint16(depths[depthOff:depthOff+depthSize]) != c.getDepth(level) {
 			return fmt.Errorf("serialized depth mismatch at level %d", level)
 		}
 		idx++

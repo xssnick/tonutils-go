@@ -349,8 +349,8 @@ func TestLazyBOCLoaderReleasesComputedMetaAfterFullMaterialization(t *testing.T)
 	if meta == nil {
 		t.Fatal("computed metadata should remain available before lazy cells are materialized")
 	}
-	retainedBytes := len(meta.offsets)*4 + len(meta.hashes) + len(meta.depths)*depthSize
-	wantRetainedBytes := 2 * (4 + hashSize + depthSize)
+	retainedBytes := len(meta.hashes) + len(meta.depths)*depthSize
+	wantRetainedBytes := 2 * (hashSize + depthSize)
 	if retainedBytes != wantRetainedBytes {
 		t.Fatalf("unexpected retained metadata size: got=%d want=%d", retainedBytes, wantRetainedBytes)
 	}

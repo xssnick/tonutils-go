@@ -138,12 +138,18 @@ func (d *decompressDeferredHasher) flush() error {
 		return nil
 	}
 
+	var counts [maxDepth + 2]uint32
 	maxCellDepth := uint16(0)
 	for _, c := range cells {
+		if c.depth0 > maxDepth {
+			return ErrCellDepthLimit
+		}
+		counts[c.depth0]++
 		maxCellDepth = max(maxCellDepth, c.depth0)
 	}
-	return runCellWavesParallel(n, int(maxCellDepth), workers,
-		func(i int) uint16 { return cells[i].depth0 }, compute)
+	return runCellWavesParallel(n, counts[:int(maxCellDepth)+2], workers,
+		func(i int) uint16 { return cells[i].depth0 },
+		func(i int, buf, _ *cellHashBuf) error { return compute(i, buf) })
 }
 
 // presetDeferredDepths computes and stores depths for every significant level
@@ -339,7 +345,10 @@ func DecompressBOCSerialized(data []byte, maxSize int, state *Cell, opts BOCSeri
 // and serializes it into its canonical file bytes in the same pass. The mode
 // comes from the decompressed root (BlockBOCOptions), which is why a block
 // cannot go through DecompressBOCSerialized: its options are not known before
-// the root is. The bytes are identical to ToBlockBOC over the returned root.
+// the root is. For a deduplicated payload the bytes are identical to ToBlockBOC
+// over the returned root; like ReserializeBlockBOC, the structural path keeps
+// duplicate cells of a non-deduplicated one, so a caller verifying a file hash
+// falls back to ToBlockBOC over the returned root on mismatch.
 //
 // A payload with another number of roots is rejected; a root that is not a
 // block fails with ErrNotBlock. The root level is not checked.

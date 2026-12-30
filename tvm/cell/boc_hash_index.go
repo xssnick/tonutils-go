@@ -133,11 +133,5 @@ func bocHashFingerprint(hash []byte) uint32 {
 }
 
 func bocCellHashEqual(cell *Cell, hash []byte) bool {
-	got := cell.getHash(_DataCellMaxLevel)
-	for i := 0; i < hashSize; i++ {
-		if got[i] != hash[i] {
-			return false
-		}
-	}
-	return true
+	return equalHashWords(topHashRef(cell), (*Hash)(hash))
 }

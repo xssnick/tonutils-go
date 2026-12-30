@@ -206,8 +206,8 @@ func TestBOCViewCellInfoDoesNotAllocateBody(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read cell info: %v", err)
 			}
-			if info.bitsSz != test.wantBits || size != uint64(len(payload)) {
-				t.Fatalf("unexpected cell info: bits=%d size=%d", info.bitsSz, size)
+			if info.bitLen() != test.wantBits || size != uint64(len(payload)) {
+				t.Fatalf("unexpected cell info: bits=%d size=%d", info.bitLen(), size)
 			}
 
 			allocs := testing.AllocsPerRun(100, func() {

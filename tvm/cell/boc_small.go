@@ -117,7 +117,7 @@ func readSmallBOC(b []byte) *Cell {
 		info := records[i]
 		body := info.body(b)
 		c := newCellWithData(len(body))
-		c.bitsSz = info.bitsSz
+		c.bitsSz = info.bitLen()
 		copy(c.data, body)
 		if child != nil {
 			c.setRefsCount(1)

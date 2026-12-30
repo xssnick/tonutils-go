@@ -21,7 +21,7 @@ func finalizeParsedCells(cells []Cell, rootsIndex []uint32, stored []storedHashe
 	if threshold := ParallelBOCMinCells; threshold > 0 && len(cells) >= threshold && runtime.GOMAXPROCS(0) > 1 {
 		err = finalizeCellsParallel(cells, stored, options)
 	} else {
-		err = finalizeCellsSequential(cells, stored, options)
+		err = finalizeSequentialBOC(cells, stored, options)
 	}
 	if err != nil {
 		return nil, nil, err
@@ -79,7 +79,8 @@ func prewireParsedExtraHashes(cells []Cell) {
 	k, off := 0, 0
 	for i := range cells {
 		c := &cells[i]
-		if c.flags&cellFlagLevelMaskMask == 0 || c.GetType() == PrunedCellType {
+		// The counting pass resolved the type of every cell with levels.
+		if c.flags&cellFlagLevelMaskMask == 0 || c.typ == cellTypeCachePruned {
 			continue
 		}
 		metas[k].extraHashes = extraHashWindow(hashes, off)
@@ -149,6 +150,7 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 	// Compute structural heights using depth0 as scratch space; finalization
 	// overwrites depth0 of every cell with the real depth later. Refs always
 	// point to higher indexes, so the reverse pass sees children first.
+	var counts [maxDepth + 2]uint32
 	maxHeight := uint16(0)
 	for idx := len(cells) - 1; idx >= 0; idx-- {
 		c := &cells[idx]
@@ -165,15 +167,16 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 			return fmt.Errorf("invalid cell #%d: %w", idx, ErrCellDepthLimit)
 		}
 		c.depth0 = height
+		counts[height]++
 		if height > maxHeight {
 			maxHeight = height
 		}
 	}
 
-	return runCellWavesParallel(len(cells), int(maxHeight), runtime.GOMAXPROCS(0),
+	return runCellWavesParallel(len(cells), counts[:int(maxHeight)+2], runtime.GOMAXPROCS(0),
 		func(i int) uint16 { return cells[i].depth0 },
-		func(idx int, buf *cellHashBuf) error {
-			if err := finalizeParsedCell(&cells[idx], storedMetaFor(stored, idx), options, buf); err != nil {
+		func(idx int, buf, high *cellHashBuf) error {
+			if err := finalizeEagerCell(&cells[idx], storedMetaFor(stored, idx), options, buf, high); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", idx, err)
 			}
 			return nil
@@ -185,70 +188,79 @@ func finalizeCellsParallel(cells []Cell, stored []storedHashesDepths, options BO
 // all lower waves are guaranteed to be finished. heightAt is fully consumed
 // before the first fn call. Every worker passes fn its own hash preimage
 // scratch, reused across the cells it processes.
-func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16, fn func(idx int, buf *cellHashBuf) error) error {
-	// counting sort of cell indexes into height waves
-	waveEnds := make([]uint32, maxHeight+2)
-	for i := 0; i < n; i++ {
-		waveEnds[int(heightAt(i))+1]++
-	}
+func runCellWavesParallel(n int, waveEnds []uint32, workers int, heightAt func(i int) uint16, fn func(idx int, buf, high *cellHashBuf) error) error {
+	// Each caller supplied the counts per height and a trailing zero.
+	// Fill each bucket backwards from its exclusive end. This
+	// leaves its start in the same slot and preserves input order.
+	maxHeight := len(waveEnds) - 2
 	var widest int
-	for h := 1; h < len(waveEnds); h++ {
-		widest = max(widest, int(waveEnds[h]))
-		waveEnds[h] += waveEnds[h-1]
+	var end uint32
+	for h, width := range waveEnds {
+		widest = max(widest, int(width))
+		end += width
+		waveEnds[h] = end
 	}
 	order := make([]uint32, n)
-	fill := append([]uint32(nil), waveEnds[:len(waveEnds)-1]...)
-	for i := 0; i < n; i++ {
-		h := int(heightAt(i))
-		order[fill[h]] = uint32(i)
-		fill[h]++
+	for i := n - 1; i >= 0; i-- {
+		h := heightAt(i)
+		waveEnds[h]--
+		order[waveEnds[h]] = uint32(i)
 	}
-
 	workers = min(workers, widest/bocFinalizeMinCellsPerWorker)
 	if workers < 2 {
-		var buf cellHashBuf
+		var buf, aux cellHashBuf
 		for _, idx := range order {
-			if err := fn(int(idx), &buf); err != nil {
+			if err := fn(int(idx), &buf, &aux); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
 
-	// Each worker keeps its hash buffer across heights. Finish a whole wave
+	// Each worker reuses two hash buffers. Finish a whole wave
 	// before starting any of its parents, even when the first error races
-	// another worker. The caller processes one batch itself.
-	bufs := make([]cellHashBuf, workers)
+	// another worker. The caller participates in the same wave.
+	bufs := make([][2]cellHashBuf, workers)
 	var failed atomic.Bool
 	var firstErr error
-	process := func(batch []uint32, buf *cellHashBuf) {
-		for _, idx := range batch {
-			if failed.Load() {
+
+	// One shared cursor per height. A worker can take another
+	// short run while a neighbour is still processing its first.
+	var next atomic.Uint64
+	consume := func(wave []uint32, buf *[2]cellHashBuf) {
+		const group = 64
+		for {
+			start := next.Add(group) - group
+			if start >= uint64(len(wave)) {
 				return
 			}
-			if err := fn(int(idx), buf); err != nil {
-				if failed.CompareAndSwap(false, true) {
-					firstErr = err
+			for _, idx := range wave[start:min(start+group, uint64(len(wave)))] {
+				if failed.Load() {
+					return
 				}
-				return
+				if err := fn(int(idx), &buf[0], &buf[1]); err != nil {
+					if failed.CompareAndSwap(false, true) {
+						firstErr = err
+					}
+					return
+				}
 			}
 		}
 	}
-
-	batches := make(chan []uint32, workers-1)
+	waves := make(chan []uint32, workers-1)
 	var waveDone, workersDone sync.WaitGroup
 	workersDone.Add(workers - 1)
 	for i := 1; i < workers; i++ {
 		go func() {
 			defer workersDone.Done()
-			for batch := range batches {
-				process(batch, &bufs[i])
+			for wave := range waves {
+				consume(wave, &bufs[i])
 				waveDone.Done()
 			}
 		}()
 	}
 	defer func() {
-		close(batches)
+		close(waves)
 		workersDone.Wait()
 	}()
 
@@ -257,20 +269,20 @@ func runCellWavesParallel(n, maxHeight, workers int, heightAt func(i int) uint16
 		chunks := min(workers, len(wave)/bocFinalizeMinCellsPerWorker)
 		if chunks < 2 {
 			for _, idx := range wave {
-				if err := fn(int(idx), &bufs[0]); err != nil {
+				if err := fn(int(idx), &bufs[0][0], &bufs[0][1]); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 
+		// Reset the shared cursor only after the previous barrier.
+		next.Store(0)
 		waveDone.Add(chunks - 1)
-		for ; chunks > 1; chunks-- {
-			size := len(wave) / chunks
-			batches <- wave[:size]
-			wave = wave[size:]
+		for i := 1; i < chunks; i++ {
+			waves <- wave
 		}
-		process(wave, &bufs[0])
+		consume(wave, &bufs[0])
 		waveDone.Wait()
 		if failed.Load() {
 			return firstErr

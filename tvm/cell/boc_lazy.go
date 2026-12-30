@@ -11,17 +11,22 @@ import (
 
 type bocPayloadCellInfo struct {
 	bodyOffset int
-
-	bitsSz     uint16
+	hashOffset uint32
 	dsc1       byte
 	dsc2       byte
+	tailBits   byte
 	cacheState byte
 }
 
+// The second descriptor already carries the number of complete bytes.
+// Store only the remaining length so the computed offset fits in the same record.
+func (info bocPayloadCellInfo) bitLen() uint16 {
+	return uint16(info.dsc2>>1)*8 + uint16(info.tailBits)
+}
+
 type lazyBOCComputedMeta struct {
-	offsets []uint32
-	hashes  []byte
-	depths  []uint16
+	hashes []byte
+	depths []uint16
 }
 
 type lazyBOCLoader struct {
@@ -32,6 +37,7 @@ type lazyBOCLoader struct {
 	computedMeta  atomic.Pointer[lazyBOCComputedMeta]
 	materialized  atomic.Uint32
 	trustedHashes bool
+	allComputed   bool
 	cacheAll      bool
 	cache         []atomic.Pointer[Cell]
 }
@@ -84,7 +90,8 @@ func (l *lazyBOCLoader) init(rootsIndex []uint32, index bocCellIndex) error {
 	indexEnabled := index.enabled()
 	computedHashesCount := 0
 	computedCellsCount := 0
-	var computedMeta *lazyBOCComputedMeta
+
+	invalidCache := -1
 	for i := range l.cells {
 		end := len(l.payload)
 		cacheState := l.cells[i].cacheState
@@ -92,31 +99,55 @@ func (l *lazyBOCLoader) init(rootsIndex []uint32, index bocCellIndex) error {
 			cacheState = bocCacheRefIndexBit
 		}
 		if indexEnabled {
+			p := index.data[i*index.offsetBytes:]
+			switch index.offsetBytes {
+			case 2:
+				end = int(binary.BigEndian.Uint16(p))
+			case 3:
+				end = int(binary.BigEndian.Uint16(p))<<8 | int(p[2])
+			default:
+				end = index.rawEnd(i)
+			}
 			if index.hasCacheBits {
-				var cacheBit bool
-				end, cacheBit = index.cellEndAndCacheBit(i)
-				if cacheBit {
-					cacheState |= bocCacheRefIndexBit
-				}
-			} else {
-				end = index.cellEnd(i)
+				cacheState |= uint8(end&1) * bocCacheRefIndexBit
+				end /= 2
 			}
 			if end < offset || end > len(l.payload) {
 				return errors.New("invalid cell index")
 			}
 		}
 
-		info, nextOffset, err := parseBOCPayloadCellInfo(l.payload, offset, end, l.refSzBytes, indexEnabled)
-		if err != nil {
-			return fmt.Errorf("invalid cell #%d: %w", i, err)
+		var info bocPayloadCellInfo
+		nextOffset := 0
+		if l.refSzBytes == 2 {
+			nextOffset = scanBOCRecord2(l.payload, offset, end, indexEnabled, &info)
 		}
-		// Keep only the cache policy needed by materialization so the loader
-		// does not retain the raw BoC index after initialization.
+		if nextOffset == 0 {
+			var err error
+			info, nextOffset, err = parseBOCPayloadCellInfo(l.payload, offset, end, l.refSzBytes, indexEnabled)
+			if err != nil {
+				return fmt.Errorf("invalid cell #%d: %w", i, err)
+			}
+		}
+		// No later edge can reference this cell. Store its cache policy
+		// without retaining the index. Report cache errors only after
+		// structural validation, preserving the original error order.
+		shouldCache := cacheState&bocCacheRefCountMask > 1
+		if index.hasCacheBits && shouldCache != (cacheState&bocCacheRefIndexBit != 0) && invalidCache < 0 {
+			invalidCache = i
+		}
 		info.cacheState = cacheState
 		l.cells[i] = info
 
+		pos := info.bodyOffset + cellBodyBytesSize(info.dsc2)
 		for ref := 0; ref < info.refsCount(); ref++ {
-			refIdx := info.refIndex(l.payload, ref, l.refSzBytes)
+			var refIdx int
+			if l.refSzBytes == 2 {
+				refIdx = int(binary.BigEndian.Uint16(l.payload[pos:]))
+				pos += 2
+			} else {
+				refIdx = info.refIndex(l.payload, ref, l.refSzBytes)
+			}
 			if refIdx == i {
 				return errors.New("recursive reference of cells")
 			}
@@ -132,16 +163,11 @@ func (l *lazyBOCLoader) init(rootsIndex []uint32, index bocCellIndex) error {
 		}
 
 		if l.needsComputedMeta(info) {
-			if computedMeta == nil {
-				computedMeta = &lazyBOCComputedMeta{
-					offsets: make([]uint32, len(l.cells)),
-				}
-			}
 			hashesCount := info.levelMask().getHashesCount()
 			if uint64(computedHashesCount)+uint64(hashesCount) > uint64(^uint32(0)) {
 				return errors.New("too many computed cell hashes")
 			}
-			computedMeta.offsets[i] = uint32(computedHashesCount)
+			l.cells[i].hashOffset = uint32(computedHashesCount)
 			computedHashesCount += hashesCount
 			computedCellsCount++
 		}
@@ -153,20 +179,18 @@ func (l *lazyBOCLoader) init(rootsIndex []uint32, index bocCellIndex) error {
 		return errors.New("failed to parse cells payload, corrupted data")
 	}
 
-	if index.hasCacheBits {
-		for i := range l.cells {
-			cacheState := l.cells[i].cacheState
-			shouldCache := cacheState&bocCacheRefCountMask > 1
-			indexCacheBit := cacheState&bocCacheRefIndexBit != 0
-			if shouldCache != indexCacheBit {
-				return fmt.Errorf("invalid cache flag for cell #%d", i)
-			}
-		}
+	if invalidCache >= 0 {
+		return fmt.Errorf("invalid cache flag for cell #%d", invalidCache)
 	}
 
 	if computedHashesCount > 0 {
+		computedMeta := &lazyBOCComputedMeta{}
 		computedMeta.hashes = make([]byte, computedHashesCount*hashSize)
 		computedMeta.depths = make([]uint16, computedHashesCount)
+		// The direct accessors are also valid in trusted mode when no
+		// cell supplied a serialized hash. Keep the requested validation
+		// policy for all fallbacks and for subsequent materialization.
+		l.allComputed = computedCellsCount == len(l.cells)
 		if err := l.computeAllCellMeta(computedMeta, computedCellsCount); err != nil {
 			return err
 		}
@@ -189,6 +213,10 @@ func (l *lazyBOCLoader) computeAllCellMeta(meta *lazyBOCComputedMeta, computedCe
 		}
 	}
 
+	return l.computeLazySequential(meta)
+}
+
+func (l *lazyBOCLoader) computeMetaInOrder(meta *lazyBOCComputedMeta) error {
 	var buf cellHashBuf
 	for idx := len(l.cells) - 1; idx >= 0; idx-- {
 		if !l.needsComputedMeta(l.cells[idx]) {
@@ -206,14 +234,30 @@ func (l *lazyBOCLoader) computeAllCellMeta(meta *lazyBOCComputedMeta, computedCe
 // parsed-cell finalization: cells of equal subtree height never depend on
 // each other's meta, while children always land in an earlier wave.
 func (l *lazyBOCLoader) computeAllCellMetaParallel(meta *lazyBOCComputedMeta, workers int) error {
-	heights := make([]uint16, len(l.cells))
+	// No computed depth is live yet. The wave scheduler reads all
+	// structural heights before finalizing its first cell. A trusted
+	// payload may have fewer computed slots than cells.
+	heights := meta.depths
+	if len(heights) < len(l.cells) {
+		heights = make([]uint16, len(l.cells))
+	} else {
+		heights = heights[:len(l.cells)]
+	}
+	var counts [maxDepth + 2]uint32
 	maxHeight := 0
 	for idx := len(l.cells) - 1; idx >= 0; idx-- {
 		info := l.cells[idx]
 		var height uint16
 		refCnt := info.refsCount()
+		pos := info.bodyOffset + cellBodyBytesSize(info.dsc2)
 		for ref := 0; ref < refCnt; ref++ {
-			refIdx := info.refIndex(l.payload, ref, l.refSzBytes)
+			var refIdx int
+			if l.refSzBytes == 2 {
+				refIdx = int(binary.BigEndian.Uint16(l.payload[pos:]))
+				pos += 2
+			} else {
+				refIdx = info.refIndex(l.payload, ref, l.refSzBytes)
+			}
 			if h := heights[refIdx] + 1; h > height {
 				height = h
 			}
@@ -224,18 +268,19 @@ func (l *lazyBOCLoader) computeAllCellMetaParallel(meta *lazyBOCComputedMeta, wo
 			return fmt.Errorf("invalid cell #%d: %w", idx, ErrCellDepthLimit)
 		}
 		heights[idx] = height
+		counts[height]++
 		if int(height) > maxHeight {
 			maxHeight = int(height)
 		}
 	}
 
-	return runCellWavesParallel(len(l.cells), maxHeight, workers,
+	return runCellWavesParallel(len(l.cells), counts[:maxHeight+2], workers,
 		func(i int) uint16 { return heights[i] },
-		func(idx int, buf *cellHashBuf) error {
+		func(idx int, buf, aux *cellHashBuf) error {
 			if !l.needsComputedMeta(l.cells[idx]) {
 				return nil
 			}
-			if err := l.computeCellMeta(meta, idx, buf); err != nil {
+			if err := l.computeLazyCell(meta, idx, buf, aux); err != nil {
 				return fmt.Errorf("invalid cell #%d: %w", idx, err)
 			}
 			return nil
@@ -248,6 +293,36 @@ func (l *lazyBOCLoader) trustStoredMeta(info bocPayloadCellInfo) bool {
 
 func (l *lazyBOCLoader) needsComputedMeta(info bocPayloadCellInfo) bool {
 	return !l.trustStoredMeta(info)
+}
+
+// scanBOCRecord2 reads one complete record with two-byte references.
+// The caller supplies verified payload bounds. An indexed record must
+// end exactly at end. Zero requests the general parser and its diagnostics.
+func scanBOCRecord2(data []byte, pos, end int, exact bool, out *bocPayloadCellInfo) int {
+	if end-pos < 2 {
+		return 0
+	}
+	d1, d2 := data[pos], data[pos+1]
+	n := int(d1 & 7)
+	body := pos + 2
+	if d1&16 != 0 {
+		body += LevelMask{Mask: d1 >> 5}.getHashesCount() * (hashSize + depthSize)
+	}
+	length := cellBodyBytesSize(d2)
+	stop := body + length
+	next := stop + n*2
+	if n > 4 || next > end || exact && next != end {
+		return 0
+	}
+	bits := uint16(length * 8)
+	if d2&1 != 0 {
+		var ok bool
+		if bits, ok = cellBodyBitsSizeFromLast(length, data[stop-1]); !ok {
+			return 0
+		}
+	}
+	*out = bocPayloadCellInfo{dsc1: d1, dsc2: d2, tailBits: byte(bits & 7), bodyOffset: body}
+	return next
 }
 
 func parseBOCPayloadCellInfo(payload []byte, begin, end, refSzBytes int, indexed bool) (bocPayloadCellInfo, int, error) {
@@ -295,7 +370,7 @@ func parseBOCPayloadCellInfo(payload []byte, begin, end, refSzBytes int, indexed
 	}
 
 	info.bodyOffset = offset
-	info.bitsSz = bitsSz
+	info.tailBits = byte(bitsSz & 7)
 	offset += bodyBytes
 	if end-offset < refsNum*refSzBytes {
 		return bocPayloadCellInfo{}, 0, errors.New("failed to parse cell refs, corrupted data")
@@ -373,7 +448,7 @@ func (l *lazyBOCLoader) deserializeDataCell(meta *lazyBOCComputedMeta, idx int) 
 		c, refCells, refMetas, refPruned = &slab.root, slab.refs[:], slab.metas[:], slab.pruned[:]
 	}
 	c.data = info.body(l.payload)
-	c.bitsSz = info.bitsSz
+	c.bitsSz = info.bitLen()
 	c.setSpecial(info.isSpecial())
 	levelMask := info.levelMask()
 	c.setLevelMask(levelMask)
@@ -440,7 +515,7 @@ func (l *lazyBOCLoader) loadRefCellInto(meta *lazyBOCComputedMeta, idx int, dst 
 		return dst, nil
 	}
 
-	metaOffset := int(meta.offsets[idx])
+	metaOffset := int(l.cells[idx].hashOffset)
 	hashesOffset := metaOffset * hashSize
 	if err := initSlabRef(dst, &dstMeta.cellMeta, buf, LazyRef{
 		LevelMask: levelMask,
@@ -472,6 +547,25 @@ func (l *lazyBOCLoader) createLazyCellWithMeta(meta *lazyBOCComputedMeta, idx in
 }
 
 func (l *lazyBOCLoader) computeCellMeta(meta *lazyBOCComputedMeta, idx int, buf *cellHashBuf) error {
+	// The common pruned branch has no refs and one pair stored in
+	// the body. Keep all other layouts and diagnostics on the normal path.
+	info := l.cells[idx]
+	if info.dsc1&^16 == 0x28 && info.bitLen() == (2+hashSize+depthSize)*8 {
+		b := info.body(l.payload)
+		d := binary.BigEndian.Uint16(b[2+hashSize:])
+		if b[0] == byte(PrunedCellType) && b[1] == 1 && d <= maxDepth {
+			at := int(info.hashOffset)
+			*(*Hash)(meta.hashes[at*hashSize:]) = *(*Hash)(b[2:])
+			meta.depths[at], meta.depths[at+1] = d, 0
+			buf[0], buf[1] = info.dsc1&^16, info.dsc2
+			copy(buf[2:], b)
+			sumSHA256Padded((*Hash)(meta.hashes[(at+1)*hashSize:]), buf[:], 2+len(b))
+			if info.withHashes() {
+				return l.validateStoredCellMeta(meta, idx)
+			}
+			return nil
+		}
+	}
 	typ, err := l.dataCellType(idx)
 	if err != nil {
 		return err
@@ -535,7 +629,7 @@ func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx in
 		if hashIndex == 0 {
 			bufPos += copy(hashBuf[bufPos:], body)
 		} else {
-			bufPos += copy(hashBuf[bufPos:], computedBOCMetaHash(meta, idx, hashIndex-1))
+			bufPos += copy(hashBuf[bufPos:], l.computedBOCMetaHash(meta, idx, hashIndex-1))
 		}
 
 		childLevelIndex := levelIndex
@@ -543,15 +637,29 @@ func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx in
 			childLevelIndex++
 		}
 
+		// Each ref contributes a depth followed by a digest in a
+		// separate run. Look up its significant level just once.
 		var depth uint16
+		hashes := bufPos + refCnt*depthSize
 		for ref := 0; ref < refCnt; ref++ {
-			childDepth := l.cellMetaDepth(meta, refIndexes[ref], childLevelIndex)
-			binary.BigEndian.PutUint16(hashBuf[bufPos:bufPos+depthSize], childDepth)
-			bufPos += depthSize
-
-			if childDepth > depth {
-				depth = childDepth
+			id := refIndexes[ref]
+			child := l.cells[id]
+			slot := child.levelMask().Apply(childLevelIndex).getHashIndex()
+			var d uint16
+			var h *Hash
+			if l.trustStoredMeta(child) {
+				d = child.storedDepth(l.payload, slot)
+				h = (*Hash)(child.storedHash(l.payload, slot))
+			} else {
+				off := int(l.cells[id].hashOffset) + slot
+				d = meta.depths[off]
+				h = (*Hash)(meta.hashes[off*hashSize:])
 			}
+			binary.BigEndian.PutUint16(hashBuf[bufPos:], d)
+			bufPos += depthSize
+			depth = max(depth, d)
+			*(*Hash)(hashBuf[hashes:]) = *h
+			hashes += hashSize
 		}
 		if refCnt > 0 {
 			depth++
@@ -559,14 +667,10 @@ func (l *lazyBOCLoader) computeRegularCellMeta(meta *lazyBOCComputedMeta, idx in
 				return ErrCellDepthLimit
 			}
 		}
-
-		for ref := 0; ref < refCnt; ref++ {
-			bufPos += copy(hashBuf[bufPos:], l.cellMetaHash(meta, refIndexes[ref], childLevelIndex))
-		}
-
-		var sum Hash
-		sumSHA256Padded(&sum, hashBuf, bufPos)
-		setComputedBOCMeta(meta, idx, hashIndex, sum[:], depth)
+		bufPos = hashes
+		slot := int(l.cells[idx].hashOffset) + hashIndex
+		meta.depths[slot] = depth
+		sumSHA256Padded((*Hash)(meta.hashes[slot*hashSize:]), hashBuf, bufPos)
 		hashIndex++
 	}
 	return nil
@@ -585,7 +689,7 @@ func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int
 	for i := 0; i < storedCount; i++ {
 		hash := body[hashesOffset+i*hashSize : hashesOffset+(i+1)*hashSize]
 		depth := binary.BigEndian.Uint16(body[depthsOffset+i*depthSize : depthsOffset+(i+1)*depthSize])
-		setComputedBOCMeta(meta, idx, i, hash, depth)
+		l.setComputedBOCMeta(meta, idx, i, hash, depth)
 	}
 
 	hashBuf := buf[:]
@@ -593,9 +697,9 @@ func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int
 	hashBuf[1] = info.dsc2
 	bufPos := 2 + copy(hashBuf[2:2+maxCellDataBytes], body)
 	hashIndex := levelMask.getHashIndex()
-	var sum Hash
-	sumSHA256Padded(&sum, hashBuf, bufPos)
-	setComputedBOCMeta(meta, idx, hashIndex, sum[:], 0)
+	slot := int(l.cells[idx].hashOffset) + hashIndex
+	meta.depths[slot] = 0
+	sumSHA256Padded((*Hash)(meta.hashes[slot*hashSize:]), hashBuf, bufPos)
 
 	return nil
 }
@@ -603,7 +707,7 @@ func (l *lazyBOCLoader) computePrunedCellMeta(meta *lazyBOCComputedMeta, idx int
 func (l *lazyBOCLoader) validateStoredCellMeta(meta *lazyBOCComputedMeta, idx int) error {
 	info := l.cells[idx]
 	levelMask := info.levelMask()
-	metaOffset := int(meta.offsets[idx])
+	metaOffset := int(l.cells[idx].hashOffset)
 
 	hashIndex := 0
 	for level := 0; level <= levelMask.GetLevel(); level++ {
@@ -611,7 +715,7 @@ func (l *lazyBOCLoader) validateStoredCellMeta(meta *lazyBOCComputedMeta, idx in
 			continue
 		}
 
-		if !bytes.Equal(info.storedHash(l.payload, hashIndex), computedBOCMetaHash(meta, idx, hashIndex)) {
+		if !bytes.Equal(info.storedHash(l.payload, hashIndex), l.computedBOCMetaHash(meta, idx, hashIndex)) {
 			return fmt.Errorf("serialized hash mismatch at level %d", level)
 		}
 		if info.storedDepth(l.payload, hashIndex) != meta.depths[metaOffset+hashIndex] {
@@ -640,7 +744,7 @@ func (l *lazyBOCLoader) setCellHashesDepths(meta *lazyBOCComputedMeta, c *Cell, 
 		return setTrustedHashesDepths(c, levelMask, info.hashes(l.payload), depths[:hashesCount])
 	}
 
-	metaOffset := int(meta.offsets[idx])
+	metaOffset := int(l.cells[idx].hashOffset)
 	hashesOffset := metaOffset * hashSize
 	hashes := meta.hashes[hashesOffset : hashesOffset+hashesCount*hashSize]
 	if c.GetType() == PrunedCellType {
@@ -659,7 +763,7 @@ func (l *lazyBOCLoader) cellMetaHash(meta *lazyBOCComputedMeta, idx, level int) 
 	if l.trustStoredMeta(info) {
 		return info.storedHash(l.payload, hashIndex)
 	}
-	return computedBOCMetaHash(meta, idx, hashIndex)
+	return l.computedBOCMetaHash(meta, idx, hashIndex)
 }
 
 func (l *lazyBOCLoader) cellMetaDepth(meta *lazyBOCComputedMeta, idx, level int) uint16 {
@@ -668,16 +772,16 @@ func (l *lazyBOCLoader) cellMetaDepth(meta *lazyBOCComputedMeta, idx, level int)
 	if l.trustStoredMeta(info) {
 		return info.storedDepth(l.payload, hashIndex)
 	}
-	return meta.depths[int(meta.offsets[idx])+hashIndex]
+	return meta.depths[int(info.hashOffset)+hashIndex]
 }
 
-func computedBOCMetaHash(meta *lazyBOCComputedMeta, idx, hashIndex int) []byte {
-	offset := (int(meta.offsets[idx]) + hashIndex) * hashSize
+func (l *lazyBOCLoader) computedBOCMetaHash(meta *lazyBOCComputedMeta, idx, hashIndex int) []byte {
+	offset := (int(l.cells[idx].hashOffset) + hashIndex) * hashSize
 	return meta.hashes[offset : offset+hashSize]
 }
 
-func setComputedBOCMeta(meta *lazyBOCComputedMeta, idx, hashIndex int, hash []byte, depth uint16) {
-	offset := int(meta.offsets[idx]) + hashIndex
+func (l *lazyBOCLoader) setComputedBOCMeta(meta *lazyBOCComputedMeta, idx, hashIndex int, hash []byte, depth uint16) {
+	offset := int(l.cells[idx].hashOffset) + hashIndex
 	copy(meta.hashes[offset*hashSize:(offset+1)*hashSize], hash)
 	meta.depths[offset] = depth
 }
@@ -692,7 +796,13 @@ func (l *lazyBOCLoader) dataCellType(idx int) (Type, error) {
 }
 
 func (l *lazyBOCLoader) validateBoundaryCell(meta *lazyBOCComputedMeta, idx int) error {
-	c := l.newPayloadCell(idx)
+	// Boundary validation only borrows a descriptor. In a proof the
+	// pruned branches can number in the thousands, all without children.
+	info := l.cells[idx]
+	c := Cell{data: info.body(l.payload), bitsSz: info.bitLen()}
+	c.setSpecial(info.isSpecial())
+	c.setLevelMask(info.levelMask())
+	c.setRefsCount(info.refsCount())
 	refCnt := c.refsCount()
 	for ref := 0; ref < refCnt; ref++ {
 		refIdx := l.cells[idx].refIndex(l.payload, ref, l.refSzBytes)
@@ -703,19 +813,7 @@ func (l *lazyBOCLoader) validateBoundaryCell(meta *lazyBOCComputedMeta, idx int)
 		c.refs[ref] = loaded
 	}
 
-	return validateBoundaryCell(c)
-}
-
-func (l *lazyBOCLoader) newPayloadCell(idx int) *Cell {
-	info := l.cells[idx]
-	c := &Cell{
-		data:   info.body(l.payload),
-		bitsSz: info.bitsSz,
-	}
-	c.setSpecial(info.isSpecial())
-	c.setLevelMask(info.levelMask())
-	c.setRefsCount(info.refsCount())
-	return c
+	return validateBoundaryCell(&c)
 }
 
 func (info bocPayloadCellInfo) body(payload []byte) []byte {
@@ -789,30 +887,30 @@ func (info bocPayloadCellInfo) cellType(payload []byte) Type {
 	if !info.isSpecial() {
 		return OrdinaryCellType
 	}
-	if info.bitsSz < 8 {
+	if info.bitLen() < 8 {
 		return UnknownCellType
 	}
 
 	body := info.body(payload)
 	switch Type(body[0]) {
 	case PrunedCellType:
-		if info.bitsSz >= 288 {
+		if info.bitLen() >= 288 {
 			msk := LevelMask{body[1]}
 			lvl := msk.GetLevel()
-			if lvl > 0 && lvl <= 3 && info.bitsSz >= uint16(16+(256+16)*(msk.Apply(lvl-1).getHashIndex()+1)) {
+			if lvl > 0 && lvl <= 3 && info.bitLen() >= uint16(16+(256+16)*(msk.Apply(lvl-1).getHashIndex()+1)) {
 				return PrunedCellType
 			}
 		}
 	case MerkleProofCellType:
-		if info.refsCount() == 1 && info.bitsSz == 280 {
+		if info.refsCount() == 1 && info.bitLen() == 280 {
 			return MerkleProofCellType
 		}
 	case MerkleUpdateCellType:
-		if info.refsCount() == 2 && info.bitsSz == 552 {
+		if info.refsCount() == 2 && info.bitLen() == 552 {
 			return MerkleUpdateCellType
 		}
 	case LibraryCellType:
-		if info.bitsSz == 8+256 {
+		if info.bitLen() == 8+256 {
 			return LibraryCellType
 		}
 	}

@@ -48,7 +48,8 @@ func parseWithFinalizeThreshold(tb testing.TB, boc []byte, options BOCParseOptio
 func TestCellWavesFinishBeforeParentsAndJoinOnError(t *testing.T) {
 	const wide = 1024
 	heights := make([]uint16, 0, 2*wide+4)
-	widths := []int{wide, 3, wide, 1}
+	// The second wide wave ends partway through a group.
+	widths := []int{wide, 3, wide - 7, 1}
 	for h, width := range widths {
 		for range width {
 			heights = append(heights, uint16(h))
@@ -60,16 +61,24 @@ func TestCellWavesFinishBeforeParentsAndJoinOnError(t *testing.T) {
 	for _, failAt := range []int{-1, 0, wide, wide + 3} {
 		t.Run(fmt.Sprintf("fail_at_%d", failAt), func(t *testing.T) {
 			var done [4]atomic.Int32
+			seen := make([]atomic.Bool, len(heights))
 			stop := errors.New("stop at cell")
-			err := runCellWavesParallel(len(heights), 3, 4, func(i int) uint16 {
+			counts := make([]uint32, 5)
+			for _, h := range heights {
+				counts[h]++
+			}
+			err := runCellWavesParallel(len(heights), counts, 4, func(i int) uint16 {
 				return heights[i]
-			}, func(i int, _ *cellHashBuf) error {
+			}, func(i int, _, _ *cellHashBuf) error {
 				h := int(heights[i])
 				if h > 0 && int(done[h-1].Load()) != widths[h-1] {
 					return fmt.Errorf("height %d started before its children completed", h)
 				}
 				if i == failAt {
 					return stop
+				}
+				if !seen[i].CompareAndSwap(false, true) {
+					return fmt.Errorf("cell %d finalized twice", i)
 				}
 				done[h].Add(1)
 				return nil
