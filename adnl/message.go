@@ -2,6 +2,7 @@ package adnl
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
@@ -332,6 +333,7 @@ func parseBoxedPayloadOwned(data []byte, context tl.ParseContext) (tl.Serializab
 
 type partitionedMessage struct {
 	startedAt  time.Time
+	order      *list.Element
 	ranges     [32]messagePartRange
 	rangeCount int
 	buf        []byte

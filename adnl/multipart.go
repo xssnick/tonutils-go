@@ -1,6 +1,7 @@
 package adnl
 
 import (
+	"container/list"
 	"errors"
 	"fmt"
 	"sync"
@@ -9,7 +10,9 @@ import (
 
 // Incomplete messages reserve their declared payload before allocation. Both
 // byte and entry budgets are shared by every peer of one gateway, including
-// peers that have not established a channel yet.
+// peers that have not established a channel yet. A full gateway evicts its oldest
+// incomplete message: an honest message completes within milliseconds, so stale
+// fragments of other peers must not lock it out.
 const (
 	maxIncompleteMultipartMessages = 16
 	maxPeerMultipartBytes          = 64 << 10
@@ -26,9 +29,15 @@ type multipartPeer struct {
 	bytes    int
 }
 
+type multipartEntry struct {
+	owner *ADNL
+	hash  [32]byte
+}
+
 type multipartReceiver struct {
 	mu        sync.Mutex
 	peers     map[*ADNL]*multipartPeer
+	order     list.List // multipartEntry, oldest first
 	bytes     int
 	messages  int
 	nextSweep time.Time
@@ -66,12 +75,16 @@ func (r *multipartReceiver) add(owner *ADNL, part MessagePart, now time.Time) (*
 		if peer != nil && peer.bytes+size > maxPeerMultipartBytes {
 			return nil, errors.New("peer multipart byte budget exceeded")
 		}
-		if r.messages >= maxGatewayMultipartMessages || r.bytes+size > maxGatewayMultipartBytes {
-			return nil, errors.New("gateway multipart budget exceeded")
+		for r.messages >= maxGatewayMultipartMessages || r.bytes+size > maxGatewayMultipartBytes {
+			r.evictOldestLocked()
 		}
+		// Eviction may have removed the owner's own last message.
+		peer = r.peers[owner]
+
 		// All input and resource checks precede the buffer and table allocations.
 		message = newPartitionedMessage(part.TotalSize)
 		message.startedAt = now
+		message.order = r.order.PushBack(multipartEntry{owner: owner, hash: hash})
 		if peer == nil {
 			peer = &multipartPeer{messages: make(map[[32]byte]*partitionedMessage)}
 			if r.peers == nil {
@@ -97,9 +110,15 @@ func (r *multipartReceiver) add(owner *ADNL, part MessagePart, now time.Time) (*
 	return message, nil
 }
 
+func (r *multipartReceiver) evictOldestLocked() {
+	oldest := r.order.Front().Value.(multipartEntry)
+	r.removeLocked(oldest.owner, r.peers[oldest.owner], oldest.hash)
+}
+
 func (r *multipartReceiver) removeLocked(owner *ADNL, peer *multipartPeer, hash [32]byte) {
 	message := peer.messages[hash]
 	delete(peer.messages, hash)
+	r.order.Remove(message.order)
 	size := len(message.buf)
 	peer.bytes -= size
 	r.bytes -= size
@@ -134,9 +153,9 @@ func (r *multipartReceiver) drop(owner *ADNL) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if peer := r.peers[owner]; peer != nil {
-		r.bytes -= peer.bytes
-		r.messages -= len(peer.messages)
-		delete(r.peers, owner)
+		for hash := range peer.messages {
+			r.removeLocked(owner, peer, hash)
+		}
 	}
 }
 
@@ -145,5 +164,6 @@ func (r *multipartReceiver) close() {
 	defer r.mu.Unlock()
 	r.closed = true
 	r.peers = nil
+	r.order.Init()
 	r.bytes, r.messages = 0, 0
 }

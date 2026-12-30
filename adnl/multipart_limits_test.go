@@ -101,19 +101,33 @@ func TestMultipartPeerAndGatewayBudgets(t *testing.T) {
 	t.Run("gateway bytes", func(t *testing.T) {
 		g := multipartTestGateway(t)
 		now := time.Now()
+		first := g.initADNL()
 		for i := 0; i < 128; i++ {
-			peer := g.initADNL()
+			peer := first
+			if i > 0 {
+				peer = g.initADNL()
+			}
 			for j := 0; j < 8; j++ {
 				if _, err := g.multipart.add(peer, multipartTestPart(uint32(j), 8192), now); !errors.Is(err, errMultipartIncomplete) {
 					t.Fatal(err)
 				}
 			}
 		}
+		// A full gateway still reassembles a message of another peer.
 		fresh := g.initADNL()
-		if _, err := g.multipart.add(fresh, multipartTestPart(0, 2), now); err == nil || errors.Is(err, errMultipartIncomplete) {
-			t.Fatal("gateway byte budget bypassed", err)
+		part := multipartTestPart(0, 2)
+		if _, err := g.multipart.add(fresh, part, now); !errors.Is(err, errMultipartIncomplete) {
+			t.Fatal("full gateway refused a new message", err)
 		}
-		requireMultipartUsage(t, g, 1024, maxGatewayMultipartBytes)
+		requireMultipartUsage(t, g, 1024, maxGatewayMultipartBytes-8192+2)
+		if len(g.multipart.peers[first].messages) != 7 {
+			t.Fatal("the oldest message was not evicted")
+		}
+		part.Offset = 1
+		if _, err := g.multipart.add(fresh, part, now); err != nil {
+			t.Fatal(err)
+		}
+		requireMultipartUsage(t, g, 1023, maxGatewayMultipartBytes-8192)
 		g.multipart.expire(now.Add(multipartLifetime))
 		requireMultipartUsage(t, g, 0, 0)
 		if _, err := g.multipart.add(fresh, multipartTestPart(0, 2), now.Add(multipartLifetime)); !errors.Is(err, errMultipartIncomplete) {
@@ -131,10 +145,32 @@ func TestMultipartPeerAndGatewayBudgets(t *testing.T) {
 				}
 			}
 		}
-		if _, err := g.multipart.add(g.initADNL(), multipartTestPart(0, 2), now); err == nil || errors.Is(err, errMultipartIncomplete) {
-			t.Fatal("gateway entry budget bypassed", err)
+		if _, err := g.multipart.add(g.initADNL(), multipartTestPart(0, 2), now); !errors.Is(err, errMultipartIncomplete) {
+			t.Fatal("full gateway refused a new message", err)
 		}
 		requireMultipartUsage(t, g, maxGatewayMultipartMessages, 2*maxGatewayMultipartMessages)
+	})
+	t.Run("evicts own oldest", func(t *testing.T) {
+		g := multipartTestGateway(t)
+		now := time.Now()
+		owner := g.initADNL()
+		if _, err := g.multipart.add(owner, multipartTestPart(0, 8192), now); !errors.Is(err, errMultipartIncomplete) {
+			t.Fatal(err)
+		}
+		for g.multipart.bytes < maxGatewayMultipartBytes {
+			peer := g.initADNL()
+			for j := 0; j < 8 && g.multipart.bytes < maxGatewayMultipartBytes; j++ {
+				if _, err := g.multipart.add(peer, multipartTestPart(uint32(j), 8192), now); !errors.Is(err, errMultipartIncomplete) {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := g.multipart.add(owner, multipartTestPart(1, 8192), now); !errors.Is(err, errMultipartIncomplete) {
+			t.Fatal(err)
+		}
+		requireMultipartUsage(t, g, 1024, maxGatewayMultipartBytes)
+		owner.Close()
+		requireMultipartUsage(t, g, 1023, maxGatewayMultipartBytes-8192)
 	})
 }
 
