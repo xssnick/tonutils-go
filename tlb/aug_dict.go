@@ -155,10 +155,15 @@ func skipAugExtra[T any](loader *cell.Slice) error {
 // Full semantic parsing of CurrencyCollection/DepthBalanceInfo still happens on
 // actual leaf payloads, where callers load the returned value through regular TLB.
 func skipCurrencyCollectionBoundary(loader *cell.Slice) error {
+	if skipCurrencyWithoutExtras(loader, false) {
+		return nil
+	}
+
 	if err := skipGrams(loader); err != nil {
 		return err
 	}
-	_, err := loader.LoadMaybeRef()
+	var extra cell.Slice
+	_, err := loader.LoadMaybeRefInto(&extra)
 	return err
 }
 

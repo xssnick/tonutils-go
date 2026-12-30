@@ -27,17 +27,9 @@ func (b *Block) FindTransaction(account [32]byte, lt uint64) (*Transaction, erro
 	if err = loadAccountBlockHeader(&value, account); err != nil {
 		return nil, err
 	}
-	txs, err := loadAccountTransactions(&value)
+	raw, err := findBlockTransactionRef(&value, lt)
 	if err != nil {
 		return nil, err
-	}
-	if err = txs.LoadValueByUintKeyInto(lt, &value); err != nil {
-		return nil, err
-	}
-
-	raw, err := value.LoadRefCell()
-	if err != nil {
-		return nil, fmt.Errorf("failed to load tx ref: %w", err)
 	}
 	var tx Transaction
 	if err = Parse(&tx, raw); err != nil {
@@ -49,6 +41,55 @@ func (b *Block) FindTransaction(account [32]byte, lt uint64) (*Transaction, erro
 
 	tx.Hash = raw.Hash(0)
 	return &tx, nil
+}
+
+func findBlockTransactionRef(value *cell.Slice, lt uint64) (*cell.Cell, error) {
+	// A long 64-bit leaf without extra currencies has two references,
+	// the transaction and the account update. Keep the general reader for
+	// traced trees, alternate encodings and incomplete nodes.
+	if value.RefsNum() == 2 && value.Trace() == nil && !value.RawCell().IsVirtualized() && value.BitsLeft() >= 78 {
+		high := value.PreloadUInt64Padded()
+		if high>>55 == 0b10_1000000 {
+			probe := *value
+			probe.SkipFirst(64, 0)
+			word := probe.PreloadUInt64Padded()
+			rest := word >> 48
+			found := high<<9 | uint64(rest>>7)
+			off := 13 + uint((rest>>3)&15)*8
+			var ok bool
+			if off < 64 {
+				ok = off < probe.BitsLeft() && word>>((63-off)&63)&1 == 0
+			} else {
+				bit, err := probe.BitAt(off)
+				ok = err == nil && bit == 0
+			}
+			if ok {
+				raw, err := value.PeekRefCell()
+				// Match the prefix reader's reference and depth checks
+				// without finalizing and hashing a temporary root.
+				var guard cell.Builder
+				if err == nil && guard.StoreRef(raw) == nil {
+					if found != lt {
+						return nil, cell.ErrNoSuchKeyInDict
+					}
+					return raw, nil
+				}
+			}
+		}
+	}
+	txs, err := loadAccountTransactions(value)
+	if err != nil {
+		return nil, err
+	}
+	if err = txs.LoadValueByUintKeyInto(lt, value); err != nil {
+		return nil, err
+	}
+
+	raw, err := value.LoadRefCell()
+	if err != nil {
+		return nil, fmt.Errorf("failed to load tx ref: %w", err)
+	}
+	return raw, nil
 }
 
 func loadAccountBlockHeader(value *cell.Slice, account [32]byte) error {

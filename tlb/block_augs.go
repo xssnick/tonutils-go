@@ -4,10 +4,12 @@
 package tlb
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
 
+	"github.com/xssnick/tonutils-go/internal/bigint"
 	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
@@ -63,65 +65,86 @@ func (f ImportFees) ToCell() (*cell.Cell, error) {
 // shared low-level helpers
 // ===========================================================================
 
-// rawGrams captures a Grams (VarUInteger 16) field bit-exactly: a 4-bit byte
-// length plus the value bytes. Numeric decoding stays lazy for raw-copy paths.
-// Chain-validated values cannot contain a leading zero byte, so their raw and
-// canonical encodings coincide.
-//
-// The value lives in a fixed buffer — fifteen bytes is the most VarUInteger 16
-// can carry — so loading one costs no heap. The struct travels by value; the
-// Augmentation contract forbids retaining borrowed slices anyway, and a copy of
-// the bytes is what makes that safe.
+// rawGrams keeps both the byte length and the unsigned amount. A length
+// of up to fifteen bytes fits in two words. Retain the original encoding
+// even when it contains leading zeros. Only numeric use checks canonicality.
 type rawGrams struct {
-	ln   uint64
-	data [15]byte
+	ln    uint64
+	value gramsU128
 }
 
 func loadRawGrams(loader *cell.Slice) (rawGrams, error) {
-	ln, err := loader.LoadUInt(4)
-	if err != nil {
-		return rawGrams{}, fmt.Errorf("failed to load grams length: %w", err)
+	word := loader.PreloadUInt64Padded()
+	ln := word >> 60
+	width := uint(ln) * 8
+	if loader.BitsLeft() < 4+width {
+		// On a truncated payload only the length prefix is consumed.
+		if _, err := loader.LoadUInt(4); err != nil {
+			return rawGrams{}, fmt.Errorf("failed to load grams length: %w", err)
+		}
+		return rawGrams{}, fmt.Errorf("failed to load grams value: %w", cell.ErrNotEnoughData(int(loader.BitsLeft()), int(width)))
 	}
-	if ln == 0 {
+	if width == 0 {
+		loader.SkipFirst(4, 0)
 		return rawGrams{}, nil
 	}
-	var g rawGrams
-	g.ln = ln
-	if err = loader.LoadSliceInto(g.data[:ln], uint(ln)*8); err != nil {
-		return rawGrams{}, fmt.Errorf("failed to load grams value: %w", err)
+	if width == 64 {
+		loader.SkipFirst(4, 0)
+		v0, _ := loader.LoadUInt(64)
+		return rawGrams{ln: ln, value: gramsU128{lo: v0}}, nil
 	}
-	return g, nil
+	if width <= 56 {
+		loader.SkipFirst(4+width, 0)
+		return rawGrams{ln: ln, value: gramsU128{lo: word << 4 >> ((-width) & 63)}}, nil
+	}
+	hi := word << 4 >> ((-width) & 63)
+	loader.SkipFirst(4+width-64, 0)
+	lo, _ := loader.LoadUInt(64)
+	return rawGrams{ln: ln, value: gramsU128{hi: hi, lo: lo}}, nil
 }
 
 func (g rawGrams) appendTo(b *cell.Builder) error {
-	if err := b.StoreUInt(g.ln, 4); err != nil {
+	width := uint(g.ln) * 8
+	if b.BitsLeft() < 4+width {
+		// StoreSlice is atomic. If the payload does not fit, append only
+		// the length (when possible), as the byte representation did.
+		if err := b.StoreUInt(g.ln, 4); err != nil {
+			return err
+		}
+		return cell.ErrNotFit1023
+	}
+	if width <= 56 {
+		return b.StoreUInt(g.ln<<width|g.value.lo, 4+width)
+	}
+	hi := width - 64
+	if err := b.StoreUInt(g.ln<<hi|g.value.hi, 4+hi); err != nil {
 		return err
 	}
-	if g.ln == 0 {
-		return nil
-	}
-	return b.StoreSlice(g.data[:g.ln], uint(g.ln)*8)
+	return b.StoreUInt(g.value.lo, 64)
 }
 
 func (g rawGrams) integer() (*big.Int, error) {
-	if g.ln > 0 && g.data[0] == 0 {
-		return nil, fmt.Errorf("grams value has a leading zero byte")
+	v, err := g.value128()
+	if err != nil {
+		return nil, err
 	}
-	return new(big.Int).SetBytes(g.data[:g.ln]), nil
+	if g.ln == 0 {
+		return new(big.Int), nil
+	}
+	if v.hi == 0 {
+		return bigint.FromUint64(v.lo), nil
+	}
+	var data [16]byte
+	binary.BigEndian.PutUint64(data[:8], v.hi)
+	binary.BigEndian.PutUint64(data[8:], v.lo)
+	return bigint.New().SetBytes(data[:]), nil
 }
 
-// value128 is integer() without the big.Int: the same canonical-form check, the
-// value as a fixed 128-bit pair.
 func (g rawGrams) value128() (gramsU128, error) {
-	if g.ln > 0 && g.data[0] == 0 {
+	if g.ln != 0 && g.value.bitLen() <= int(g.ln)*8-8 {
 		return gramsU128{}, fmt.Errorf("grams value has a leading zero byte")
 	}
-	var v gramsU128
-	for i := uint64(0); i < g.ln; i++ {
-		v.hi = v.hi<<8 | v.lo>>56
-		v.lo = v.lo<<8 | uint64(g.data[i])
-	}
-	return v, nil
+	return g.value, nil
 }
 
 func loadCanonicalGrams(loader *cell.Slice) (*big.Int, error) {
@@ -176,6 +199,10 @@ func storeCanonicalGrams(b *cell.Builder, v *big.Int) error {
 // dictionaries are merged by key with VarUIntegerPos addition, while subtrees
 // unique to one side are reused as-is.
 func addCurrencyCollectionSlices(b *cell.Builder, left, right *cell.Slice) error {
+	if combineSmallCurrency(b, left, right, false) {
+		return nil
+	}
+
 	if err := addGramsSlices(b, left, right); err != nil {
 		return err
 	}
@@ -189,6 +216,11 @@ func addCurrencyCollectionSlices(b *cell.Builder, left, right *cell.Slice) error
 		return err
 	}
 	if absent {
+		if left != right {
+			left.SkipFirst(1, 0)
+			right.SkipFirst(1, 0)
+			return b.StoreUInt(0, 1)
+		}
 		if _, err = left.LoadBoolBit(); err != nil {
 			return fmt.Errorf("failed to load left extra currencies: %w", err)
 		}
@@ -249,6 +281,30 @@ func skipMaybeAnycast(s *cell.Slice) (uint64, error) {
 		return 0, fmt.Errorf("failed to skip anycast rewrite prefix: %w", err)
 	}
 	return depth, nil
+}
+
+// skipStandardMsgAddresses consumes two addr_std$10 addresses without
+// anycast. At offsets tagBits and tagBits+267 the prefix must be 100.
+// Commit the cursor only when both addresses are complete.
+func skipStandardMsgAddresses(s *cell.Slice) bool {
+	const tagBits = 4
+	const addressBits = 2 + 1 + 8 + 256
+	if s.BitsLeft() < tagBits+2*addressBits {
+		return false
+	}
+	// The message constructor is 0. The remaining three flag bits
+	// are independent of both address constructors.
+	first := s.PreloadUInt16Padded()
+	t := *s
+	// Bit 271 is the last bit of byte 33. Read that byte and the next.
+	t.SkipFirst((tagBits+addressBits)&^7, 0)
+	// The two tag masks select disjoint bits.
+	second := t.PreloadUInt16Padded()
+	if first&0x8e00|second&0x01c0 != 0x0900 {
+		return false
+	}
+	s.SkipFirst(tagBits+2*addressBits, 0)
+	return true
 }
 
 // skipMsgAddressIntGetDepth skips MsgAddressInt and returns its anycast depth.
@@ -331,7 +387,7 @@ func (v intMsgInfoView) valueWithRemainingFee(remaining gramsU128, globalVersion
 		return gramsU128{}, fmt.Errorf("message value: %w", err)
 	}
 
-	if globalVersion < messageExtraFlagsVersion {
+	if globalVersion < messageExtraFlagsVersion && v.ihrFee.ln != 0 {
 		ihrFee, err := v.ihrFee.value128()
 		if err != nil {
 			return gramsU128{}, fmt.Errorf("message ihr fee: %w", err)
@@ -343,28 +399,56 @@ func (v intMsgInfoView) valueWithRemainingFee(remaining gramsU128, globalVersion
 	return value.add(remaining)
 }
 
+// shortInternalAmounts handles the common no-extra-currencies case.
+// The value, extra flag and both fee sizes must be visible. Check through
+// created_at even though this view only returns the amount.
+func shortInternalAmounts(s *cell.Slice) (rawGrams, uint, bool) {
+	p := s.PreloadUInt64Padded()
+	length := p >> 60
+	width := uint(length) * 8
+	// After the amount, the extra flag and ihr_fee length must be zero.
+	// Keep the remaining four bits for the fwd_fee length.
+	// A valid amount uses 0..48 bits. Larger widths are rejected
+	// below, so only the low six shift bits can affect a valid result.
+	fields := p << 4 >> ((55 - width) & 63)
+	if width > 48 || fields&0x1f0 != 0 {
+		return rawGrams{}, 0, false
+	}
+	skip := 13 + 8*(uint(length)+uint(fields&15))
+	if s.BitsLeft() < skip+64+32 {
+		return rawGrams{}, 0, false
+	}
+	return rawGrams{ln: length, value: gramsU128{lo: fields >> 9}}, skip, true
+}
+
 func parseIntMsgInfoView(msg *cell.Cell) (intMsgInfoView, error) {
-	// Nothing the view carries points back at the slice — rawGrams is a fixed
-	// array and rawExtraDict keeps a cell — so the loader stays local.
+	// The view copies amounts and keeps only the extra dictionary root.
 	var sv cell.Slice
 	if err := msg.BeginParseInto(&sv); err != nil {
 		return intMsgInfoView{}, fmt.Errorf("failed to parse message: %w", err)
 	}
 	s := &sv
 
-	flags, err := s.LoadUInt(4) // int_msg_info$0 ihr_disabled:Bool bounce:Bool bounced:Bool
-	if err != nil {
-		return intMsgInfoView{}, fmt.Errorf("failed to load message flags: %w", err)
-	}
-	if flags&0b1000 != 0 {
-		return intMsgInfoView{}, fmt.Errorf("message is not int_msg_info")
-	}
+	if skipStandardMsgAddresses(s) {
+		if value, _, ok := shortInternalAmounts(s); ok {
+			return intMsgInfoView{valueGrams: value}, nil
+		}
+	} else {
+		flags, err := s.LoadUInt(4) // int_msg_info$0 ihr_disabled:Bool bounce:Bool bounced:Bool
+		if err != nil {
+			return intMsgInfoView{}, fmt.Errorf("failed to load message flags: %w", err)
+		}
+		if flags&0b1000 != 0 {
+			return intMsgInfoView{}, fmt.Errorf("message is not int_msg_info")
+		}
 
-	if err = skipMsgAddressInt(s); err != nil {
-		return intMsgInfoView{}, fmt.Errorf("failed to skip src address: %w", err)
-	}
-	if err = skipMsgAddressInt(s); err != nil {
-		return intMsgInfoView{}, fmt.Errorf("failed to skip dest address: %w", err)
+		if err = skipMsgAddressInt(s); err != nil {
+			return intMsgInfoView{}, fmt.Errorf("failed to skip src address: %w", err)
+		}
+		if err = skipMsgAddressInt(s); err != nil {
+			return intMsgInfoView{}, fmt.Errorf("failed to skip dest address: %w", err)
+		}
+
 	}
 
 	valueGrams, err := loadRawGrams(s)
@@ -406,6 +490,23 @@ func loadMsgCreatedLTAndAt(s *cell.Slice) (uint64, error) {
 	return createdLT, nil
 }
 
+func internalCreatedLT(s *cell.Slice) (uint64, error) {
+	if _, skip, ok := shortInternalAmounts(s); ok {
+		s.SkipFirst(skip, 0)
+		return s.LoadUInt(64)
+	}
+	if err := skipCurrencyCollectionBoundary(s); err != nil {
+		return 0, fmt.Errorf("failed to skip value: %w", err)
+	}
+	if err := skipGrams(s); err != nil { // ihr_fee
+		return 0, fmt.Errorf("failed to skip ihr fee: %w", err)
+	}
+	if err := skipGrams(s); err != nil { // fwd_fee
+		return 0, fmt.Errorf("failed to skip fwd fee: %w", err)
+	}
+	return loadMsgCreatedLTAndAt(s)
+}
+
 // messageCreatedLT reads created_lt from int_msg_info$0 or
 // ext_out_msg_info$11. External inbound messages do not contain this field.
 func messageCreatedLT(msg *cell.Cell) (uint64, error) {
@@ -415,6 +516,9 @@ func messageCreatedLT(msg *cell.Cell) (uint64, error) {
 	}
 	s := &parsed
 
+	if skipStandardMsgAddresses(s) {
+		return internalCreatedLT(s)
+	}
 	isExt, err := s.LoadBoolBit()
 	if err != nil {
 		return 0, fmt.Errorf("failed to load message tag: %w", err)
@@ -429,16 +533,7 @@ func messageCreatedLT(msg *cell.Cell) (uint64, error) {
 		if err = skipMsgAddressInt(s); err != nil {
 			return 0, fmt.Errorf("failed to skip dest address: %w", err)
 		}
-		if err = skipCurrencyCollectionBoundary(s); err != nil {
-			return 0, fmt.Errorf("failed to skip value: %w", err)
-		}
-		if err = skipGrams(s); err != nil { // ihr_fee
-			return 0, fmt.Errorf("failed to skip ihr fee: %w", err)
-		}
-		if err = skipGrams(s); err != nil { // fwd_fee
-			return 0, fmt.Errorf("failed to skip fwd fee: %w", err)
-		}
-		return loadMsgCreatedLTAndAt(s)
+		return internalCreatedLT(s)
 	}
 
 	isOut, err := s.LoadBoolBit()
@@ -463,7 +558,6 @@ func messageCreatedLT(msg *cell.Cell) (uint64, error) {
 // metadata after the message reference.
 type msgEnvelopeView struct {
 	fwdFeeRemaining rawGrams
-	fwdFeeValue     gramsU128
 	msg             *cell.Cell
 	emittedLT       uint64
 	hasEmittedLT    bool
@@ -475,24 +569,34 @@ func parseMsgEnvelopePrefix(env *cell.Cell, s *cell.Slice) (msgEnvelopeView, err
 		return msgEnvelopeView{}, fmt.Errorf("failed to parse message envelope: %w", err)
 	}
 
-	tag, err := s.LoadUInt(4)
-	if err != nil {
-		return msgEnvelopeView{}, fmt.Errorf("failed to load message envelope tag: %w", err)
-	}
-	if tag != 4 && tag != 5 {
-		return msgEnvelopeView{}, fmt.Errorf("unsupported message envelope tag %d", tag)
-	}
-
-	if err = skipIntermediateAddress(s); err != nil {
-		return msgEnvelopeView{}, fmt.Errorf("failed to skip current intermediate address: %w", err)
-	}
-	if err = skipIntermediateAddress(s); err != nil {
-		return msgEnvelopeView{}, fmt.Errorf("failed to skip next intermediate address: %w", err)
-	}
-
-	fwdFeeRemaining, err := loadRawGrams(s)
-	if err != nil {
-		return msgEnvelopeView{}, fmt.Errorf("failed to load remaining forward fee: %w", err)
+	// The common form has two adjacent interm_addr_regular$0 values.
+	// Each occupies one byte, including the constructor bit.
+	prefix := s.PreloadUInt64Padded()
+	tag := prefix >> 60
+	length := uint(prefix>>40) & 15
+	var fwdFeeRemaining rawGrams
+	if tag>>1 == 2 && byte(prefix>>52) <= 96 && byte(prefix>>44) <= 96 && length <= 5 && s.BitsLeft() >= 24+8*length {
+		fwdFeeRemaining = rawGrams{ln: uint64(length), value: gramsU128{lo: prefix << 24 >> (64 - length*8)}}
+		s.SkipFirst(24+8*length, 0)
+	} else {
+		var err error
+		tag, err = s.LoadUInt(4)
+		if err != nil {
+			return msgEnvelopeView{}, fmt.Errorf("failed to load message envelope tag: %w", err)
+		}
+		if tag != 4 && tag != 5 {
+			return msgEnvelopeView{}, fmt.Errorf("unsupported message envelope tag %d", tag)
+		}
+		if err = skipIntermediateAddress(s); err != nil {
+			return msgEnvelopeView{}, fmt.Errorf("failed to skip current intermediate address: %w", err)
+		}
+		if err = skipIntermediateAddress(s); err != nil {
+			return msgEnvelopeView{}, fmt.Errorf("failed to skip next intermediate address: %w", err)
+		}
+		fwdFeeRemaining, err = loadRawGrams(s)
+		if err != nil {
+			return msgEnvelopeView{}, fmt.Errorf("failed to load remaining forward fee: %w", err)
+		}
 	}
 
 	msg, err := s.LoadRefCell()
@@ -520,6 +624,15 @@ func loadMsgEnvelopeEmittedLT(view *msgEnvelopeView, s *cell.Slice) error {
 }
 
 func skipMsgMetadata(s *cell.Slice) error {
+	// msg_metadata#0 with an addr_std$10 without anycast.
+	const n = 4 + 32 + 267 + 64
+	if s.BitsLeft() >= n {
+		prefix := s.PreloadUInt64Padded()
+		if prefix>>60 == 0 && (prefix>>(64-4-32-3))&7 == 0b100 {
+			s.SkipFirst(n, 0)
+			return nil
+		}
+	}
 	tag, err := s.LoadUInt(4)
 	if err != nil {
 		return fmt.Errorf("failed to load metadata tag: %w", err)
@@ -545,8 +658,7 @@ func parseMsgEnvelopeView(env *cell.Cell) (msgEnvelopeView, error) {
 	if err != nil {
 		return view, err
 	}
-	view.fwdFeeValue, err = view.fwdFeeRemaining.value128()
-	if err != nil {
+	if _, err = view.fwdFeeRemaining.value128(); err != nil {
 		return msgEnvelopeView{}, fmt.Errorf("remaining forward fee: %w", err)
 	}
 	if !view.v2 {
@@ -826,9 +938,41 @@ func (AugShardAccountBlocks) EmptyExtra(dst *cell.Builder) error {
 	return nil
 }
 
-func (AugShardAccountBlocks) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
-	var v cell.Slice
-	value.CopyInto(&v)
+func (AugShardAccountBlocks) LeafExtra(v *cell.Slice, dst *cell.Builder) error {
+	// An inline transaction tree often has a single leaf. For an ordinary
+	// hml_long label its length and tag fit in the first nine bits. A fork
+	// places two references before its extra, a leaf places one after it.
+	if v.Trace() == nil && v.BitsLeft() >= 260+9+5 && !v.IsSpecial() {
+		s := *v
+		s.SkipFirst(260, 0)
+		header := s.PreloadUInt16Padded() >> 7
+		n := uint(header & 127)
+		if header>>7 == 0b10 && n <= 64 && s.SkipFirst(9+n, 0) {
+			count := 1
+			if n != 64 {
+				count = 2
+			}
+			if value, width, ok := canonicalSmallCurrency(&s, dst); ok && s.RefsNum() >= count {
+				// PeekRefCellAt projects each consumed reference into the
+				// caller's view without inspecting the borrowed backing cell.
+				for i := 0; i < count; i++ {
+					ref, err := s.PeekRefCellAt(i)
+					if err != nil || ref.Trace() != nil || ref.IsSpecial() || ref.IsLazy() || ref.IsVirtualized() || ref.Depth() >= maxInlineCellDepth {
+						return storeShardAccountFee(v, dst)
+					}
+				}
+				return dst.StoreUInt(value, width)
+			}
+		}
+	}
+	return storeShardAccountFee(v, dst)
+}
+
+func storeShardAccountFee(value *cell.Slice, dst *cell.Builder) error {
+	// Child trace hooks can inspect the input while the inline dictionary
+	// is being parsed. Keep the caller's cursor intact throughout.
+	v := *value
+
 	// acc_trans#5 and account_addr:bits256 precede the transactions dictionary.
 	if _, err := v.LoadUInt(4); err != nil {
 		return fmt.Errorf("failed to skip account block tag: %w", err)
@@ -858,6 +1002,10 @@ func (AugShardAccountBlocks) CombineExtra(leftExtra, rightExtra *cell.Slice, dst
 // storeCanonicalCurrencyCollectionFromSlice re-encodes a CurrencyCollection read
 // from the slice: canonical grams plus the original extra dictionary root.
 func storeCanonicalCurrencyCollectionFromSlice(s *cell.Slice, dst *cell.Builder) error {
+	if word, width, ok := canonicalSmallCurrency(s, dst); ok {
+		s.SkipFirst(width, 0)
+		return dst.StoreUInt(word, width)
+	}
 	grams, err := loadGramsU128(s)
 	if err != nil {
 		return fmt.Errorf("failed to load grams: %w", err)
@@ -874,6 +1022,20 @@ func storeCanonicalCurrencyCollectionFromSlice(s *cell.Slice, dst *cell.Builder)
 		return err
 	}
 	return nil
+}
+
+// Extract one canonical CurrencyCollection that fits in a word and has no
+// extra currencies. Fall back before consuming anything if a field is
+// incomplete or the builder would accept only part of the output.
+func canonicalSmallCurrency(s *cell.Slice, dst *cell.Builder) (uint64, uint, bool) {
+	word := s.PreloadUInt64Padded()
+	width := 5 + 8*uint(word>>60)
+	if width > 64 || width > s.BitsLeft() || width > dst.BitsLeft() {
+		return 0, 0, false
+	}
+	bits := word >> ((64 - width) & 63)
+	// The first byte after the four-bit length must be nonzero.
+	return bits, width, bits&1 == 0 && (width == 5 || byte(word>>52) != 0)
 }
 
 // ===========================================================================
@@ -962,6 +1124,10 @@ type AugInMsgDescr struct {
 }
 
 func (AugInMsgDescr) SkipExtra(loader *cell.Slice) error {
+	if skipCurrencyWithoutExtras(loader, true) {
+		return nil
+	}
+
 	if err := skipGrams(loader); err != nil { // fees_collected:Grams
 		return err
 	}
@@ -979,12 +1145,71 @@ func (AugInMsgDescr) EmptyExtra(dst *cell.Builder) error {
 }
 
 func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
-	var v cell.Slice
-	value.CopyInto(&v)
-	tag, err := v.LoadUInt(3)
-	if err != nil {
+	if value.BitsLeft() < 3 {
+		_, err := value.PreloadUInt(3)
 		return fmt.Errorf("failed to load in msg tag: %w", err)
 	}
+	prefix := value.PreloadUInt64Padded()
+	tag := prefix >> 61
+	switch tag {
+	case 0b000: // msg_import_ext
+		if dst.BitsLeft() >= 9 {
+			return dst.StoreUInt(0, 9)
+		}
+		return a.EmptyExtra(dst)
+	case 0b011: // msg_import_imm
+		if value.RefsNum() < 2 {
+			return fmt.Errorf("msg_import_imm must have 2 refs")
+		}
+		// Preserve Child notifications without allocating two traced cells
+		// for the discarded envelope and transaction.
+		if value.Trace() != nil {
+			if _, _, err := value.PeekRefCellAtWithTrace(0); err != nil {
+				return err
+			}
+			if _, _, err := value.PeekRefCellAtWithTrace(1); err != nil {
+				return err
+			}
+		}
+		// Preserve the raw length and every fee byte, including leading
+		// zeros. Append the empty CurrencyCollection in the same word if it fits.
+		word := prefix << 3
+		width := 4 + uint(word>>60)*8
+		if value.BitsLeft() < width+3 || dst.BitsLeft() < width+5 {
+			// A short destination can still accept part of the field.
+			v := *value
+			v.SkipFirst(3, 0)
+			fee, err := loadRawGrams(&v)
+			if err != nil {
+				return fmt.Errorf("failed to load fwd fee: %w", err)
+			}
+			if err = fee.appendTo(dst); err != nil {
+				return err
+			}
+			return storeEmptyCurrencyCollection(dst)
+		}
+		if width > 64 {
+			v := *value
+			v.SkipFirst(3, 0)
+			hi, _ := v.LoadUInt(64)
+			if err := dst.StoreUInt(hi, 64); err != nil {
+				return err
+			}
+			word = v.PreloadUInt64Padded()
+			width -= 64
+		}
+		fee := word >> (64 - width)
+		if width+5 <= 64 {
+			return dst.StoreUInt(fee<<5, width+5)
+		}
+		if err := dst.StoreUInt(fee, width); err != nil {
+			return err
+		}
+		return storeEmptyCurrencyCollection(dst)
+	}
+	v := *value
+	v.SkipFirst(3, 0)
+	var err error
 	if tag == 0b001 {
 		// Dispatch-queue variants msg_import_deferred_fin$00100 and
 		// msg_import_deferred_tr$00101 use five-bit tags.
@@ -996,41 +1221,8 @@ func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 	}
 
 	switch tag {
-	case 0b000: // msg_import_ext: no value and no import fees
-		if err = dst.StoreUInt(0, 4); err != nil {
-			return err
-		}
-		if err = storeEmptyCurrencyCollection(dst); err != nil {
-			return err
-		}
-		return nil
-
 	case 0b010: // msg_import_ihr
 		return errors.New("msg_import_ihr is unsupported")
-
-	case 0b011: // msg_import_imm
-		// in_msg:^MsgEnvelope transaction:^Transaction fwd_fee:Grams
-		if v.RefsNum() < 2 {
-			return fmt.Errorf("msg_import_imm must have 2 refs")
-		}
-		if _, err = v.LoadRefCell(); err != nil {
-			return err
-		}
-		if _, err = v.LoadRefCell(); err != nil {
-			return err
-		}
-		fwdFee, err := loadRawGrams(&v)
-		if err != nil {
-			return fmt.Errorf("failed to load fwd fee: %w", err)
-		}
-		// fees_collected := fwd_fee (original bits); value_imported := 0
-		if err = fwdFee.appendTo(dst); err != nil {
-			return err
-		}
-		if err = storeEmptyCurrencyCollection(dst); err != nil {
-			return err
-		}
-		return nil
 
 	case 0b100: // msg_import_fin
 		// in_msg:^MsgEnvelope transaction:^Transaction fwd_fee:Grams
@@ -1045,16 +1237,16 @@ func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 		if err != nil {
 			return fmt.Errorf("failed to parse in msg envelope: %w", err)
 		}
-		if _, err = v.LoadRefCell(); err != nil { // transaction
+		if _, _, err = v.PeekRefCellAtWithTrace(0); err != nil { // transaction
 			return err
 		}
 		fwdFee, err := loadGramsU128(&v)
 		if err != nil {
 			return fmt.Errorf("failed to load fwd fee: %w", err)
 		}
-		if fwdFee != env.fwdFeeValue {
+		if fwdFee != env.fwdFeeRemaining.value {
 			return fmt.Errorf("in msg fwd fee %s does not match envelope remaining fee %s",
-				fwdFee, env.fwdFeeValue)
+				fwdFee, env.fwdFeeRemaining.value)
 		}
 		info, err := parseIntMsgInfoView(env.msg)
 		if err != nil {
@@ -1065,7 +1257,7 @@ func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 			return err
 		}
 		// value_imported := msg.value + pre-v12 ihr_fee + fwd_fee_remaining
-		sum, err := info.valueWithRemainingFee(env.fwdFeeValue, a.GlobalVersion)
+		sum, err := info.valueWithRemainingFee(env.fwdFeeRemaining.value, a.GlobalVersion)
 		if err != nil {
 			return err
 		}
@@ -1090,16 +1282,16 @@ func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 		if err != nil {
 			return fmt.Errorf("failed to parse in msg envelope: %w", err)
 		}
-		if _, err = v.LoadRefCell(); err != nil { // out_msg
+		if _, _, err = v.PeekRefCellAtWithTrace(0); err != nil { // out_msg
 			return err
 		}
 		transitFee, err := loadGramsU128(&v)
 		if err != nil {
 			return fmt.Errorf("failed to load transit fee: %w", err)
 		}
-		if transitFee.greater(env.fwdFeeValue) {
+		if transitFee.greater(env.fwdFeeRemaining.value) {
 			return fmt.Errorf("transit fee %s is above envelope remaining fee %s",
-				transitFee, env.fwdFeeValue)
+				transitFee, env.fwdFeeRemaining.value)
 		}
 		info, err := parseIntMsgInfoView(env.msg)
 		if err != nil {
@@ -1110,7 +1302,7 @@ func (a AugInMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
 			return err
 		}
 		// value_imported := msg.value + pre-v12 ihr_fee + fwd_fee_remaining
-		sum, err := info.valueWithRemainingFee(env.fwdFeeValue, a.GlobalVersion)
+		sum, err := info.valueWithRemainingFee(env.fwdFeeRemaining.value, a.GlobalVersion)
 		if err != nil {
 			return err
 		}
@@ -1189,7 +1381,7 @@ func augInMsgDescrDeferredLeaf(v *cell.Slice, rest uint64, globalVersion uint32,
 	if err != nil {
 		return fmt.Errorf("failed to parse in msg envelope: %w", err)
 	}
-	if _, err = v.LoadRefCell(); err != nil { // transaction / out_msg
+	if _, _, err = v.PeekRefCellAtWithTrace(0); err != nil { // transaction / out_msg
 		return err
 	}
 
@@ -1203,9 +1395,9 @@ func augInMsgDescrDeferredLeaf(v *cell.Slice, rest uint64, globalVersion uint32,
 		if err != nil {
 			return fmt.Errorf("failed to load fwd fee: %w", err)
 		}
-		if fwdFee != env.fwdFeeValue {
+		if fwdFee != env.fwdFeeRemaining.value {
 			return fmt.Errorf("in msg fwd fee %s does not match envelope remaining fee %s",
-				fwdFee, env.fwdFeeValue)
+				fwdFee, env.fwdFeeRemaining.value)
 		}
 		// fees_collected := fwd_fee_remaining (original bits)
 		if err = env.fwdFeeRemaining.appendTo(dst); err != nil {
@@ -1219,7 +1411,7 @@ func augInMsgDescrDeferredLeaf(v *cell.Slice, rest uint64, globalVersion uint32,
 	}
 
 	// value_imported := msg.value + pre-v12 ihr_fee + fwd_fee_remaining
-	sum, err := info.valueWithRemainingFee(env.fwdFeeValue, globalVersion)
+	sum, err := info.valueWithRemainingFee(env.fwdFeeRemaining.value, globalVersion)
 	if err != nil {
 		return err
 	}
@@ -1233,6 +1425,10 @@ func augInMsgDescrDeferredLeaf(v *cell.Slice, rest uint64, globalVersion uint32,
 }
 
 func (AugInMsgDescr) CombineExtra(leftExtra, rightExtra *cell.Slice, dst *cell.Builder) error {
+	if combineSmallCurrency(dst, leftExtra, rightExtra, true) {
+		return nil
+	}
+
 	if err := addGramsSlices(dst, leftExtra, rightExtra); err != nil {
 		return fmt.Errorf("failed to combine fees collected: %w", err)
 	}
@@ -1287,75 +1483,85 @@ func preloadOutMsgTag(value *cell.Slice) (uint64, error) {
 }
 
 func (a AugOutMsgDescr) LeafExtra(value *cell.Slice, dst *cell.Builder) error {
-	var v cell.Slice
-	value.CopyInto(&v)
-	tag, err := preloadOutMsgTag(&v)
+	prefix := value.PreloadUInt16Padded()
+	if value.BitsLeft() < 3 {
+		_, err := value.PreloadUInt(3)
+		return fmt.Errorf("failed to load out msg tag: %w", err)
+	}
+	tag := uint64(prefix >> 13)
+	switch tag {
+	case 0b010: // msg_export_imm
+		if value.RefsNum() >= 3 {
+			return storeEmptyCurrencyCollection(dst)
+		}
+	case 0b000, 0b100: // msg_export_ext, msg_export_deq_imm
+		if value.RefsNum() >= 2 {
+			return storeEmptyCurrencyCollection(dst)
+		}
+	case 0b110, 0b101: // dequeue and deferred dispatch have longer tags
+		n := uint(4)
+		if tag == 0b101 {
+			n = 5
+		}
+		if value.BitsLeft() < n {
+			_, err := value.PreloadUInt(n)
+			return fmt.Errorf("failed to load out msg long tag: %w", err)
+		}
+		tag = uint64(prefix >> (16 - n))
+		switch tag {
+		case 0b1100: // msg_export_deq
+			if value.BitsLeft() >= 4+63 && value.RefsNum() >= 1 {
+				return storeEmptyCurrencyCollection(dst)
+			}
+		case 0b1101: // msg_export_deq_short
+			if value.BitsLeft() >= 4+256+32+64+64 {
+				return storeEmptyCurrencyCollection(dst)
+			}
+		case 0b10100, 0b10101:
+			return a.exportedValue(value, dst, tag, 5)
+		default:
+			return fmt.Errorf("unknown out msg tag %b", tag)
+		}
+	default: // msg_export_new, msg_export_tr, msg_export_tr_req
+		return a.exportedValue(value, dst, tag, 3)
+	}
+	return fmt.Errorf("truncated out msg with tag %b", tag)
+}
+
+func (a AugOutMsgDescr) exportedValue(value *cell.Slice, dst *cell.Builder, tag uint64, tagBits uint) error {
+	v := *value
+	v.SkipFirst(tagBits, 0)
+	if v.RefsNum() < 2 {
+		return fmt.Errorf("out msg with tag %b must have 2 refs", tag)
+	}
+	envCell, err := v.LoadRefCell()
 	if err != nil {
 		return err
 	}
-
-	zero := func(needBits uint, needRefs int) error {
-		if v.BitsLeft() < needBits || v.RefsNum() < needRefs {
-			return fmt.Errorf("truncated out msg with tag %b", tag)
-		}
-		if err := storeEmptyCurrencyCollection(dst); err != nil {
-			return err
-		}
-		return nil
+	if _, _, err = v.PeekRefCellAtWithTrace(0); err != nil { // transaction / imported
+		return err
+	}
+	env, err := parseMsgEnvelopeView(envCell)
+	if err != nil {
+		return fmt.Errorf("failed to parse out msg envelope: %w", err)
+	}
+	info, err := parseIntMsgInfoView(env.msg)
+	if err != nil {
+		return fmt.Errorf("failed to parse enveloped message: %w", err)
 	}
 
-	exported := func() error {
-		if v.RefsNum() < 2 {
-			return fmt.Errorf("out msg with tag %b must have 2 refs", tag)
-		}
-		envCell, err := v.LoadRefCell()
-		if err != nil {
-			return err
-		}
-		if _, err = v.LoadRefCell(); err != nil { // transaction / imported
-			return err
-		}
-		env, err := parseMsgEnvelopeView(envCell)
-		if err != nil {
-			return fmt.Errorf("failed to parse out msg envelope: %w", err)
-		}
-		info, err := parseIntMsgInfoView(env.msg)
-		if err != nil {
-			return fmt.Errorf("failed to parse enveloped message: %w", err)
-		}
-
-		// exported value = msg.value + pre-v12 ihr_fee + fwd_fee_remaining
-		sum, err := info.valueWithRemainingFee(env.fwdFeeValue, a.GlobalVersion)
-		if err != nil {
-			return err
-		}
-		if err = sum.storeTo(dst); err != nil {
-			return err
-		}
-		if err = info.valueExtra.appendTo(dst); err != nil {
-			return err
-		}
-		return nil
+	// exported value = msg.value + pre-v12 ihr_fee + fwd_fee_remaining
+	sum, err := info.valueWithRemainingFee(env.fwdFeeRemaining.value, a.GlobalVersion)
+	if err != nil {
+		return err
 	}
-
-	switch tag {
-	case 0b000: // msg_export_ext
-		return zero(3, 2)
-	case 0b010: // msg_export_imm
-		return zero(3, 3)
-	case 0b100: // msg_export_deq_imm
-		return zero(3, 2)
-	case 0b1100: // msg_export_deq
-		return zero(4+63, 1)
-	case 0b1101: // msg_export_deq_short
-		return zero(4+256+32+64+64, 0)
-	case 0b001, 0b011, 0b111: // msg_export_new / msg_export_tr / msg_export_tr_req
-		return exported()
-	case 0b10100, 0b10101: // msg_export_new_defer / msg_export_deferred_tr, same value rule
-		return exported()
-	default:
-		return fmt.Errorf("unknown out msg tag %b", tag)
+	if err = sum.storeTo(dst); err != nil {
+		return err
 	}
+	if err = info.valueExtra.appendTo(dst); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (AugOutMsgDescr) CombineExtra(leftExtra, rightExtra *cell.Slice, dst *cell.Builder) error {
