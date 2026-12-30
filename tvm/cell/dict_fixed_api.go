@@ -60,19 +60,10 @@ func (d *Dictionary) IteratorAt(key *Cell, rev bool, sgnd bool, allowEq bool) (*
 // duration of its callback; it must not be retained, nor read through RawCell:
 // that hands out the iterator's scratch key cell.
 func (d *Dictionary) ForEachBorrowed(rev bool, sgnd bool, fn DictBorrowedForeachFunc) error {
-	if fn == nil {
+	if fn == nil || d == nil || d.root == nil {
 		return nil
 	}
-	it, err := d.Iterator(rev, sgnd)
-	if err != nil {
-		return err
-	}
-	for it.Next() {
-		if err = fn(it.View()); err != nil {
-			return err
-		}
-	}
-	return it.Err()
+	return walkBorrowedDict(d.root, d.keySz, rev, sgnd, dictWalk{trace: d.trace}, fn)
 }
 
 // ForEachRefValue visits every leaf of a dictionary whose values are exactly
@@ -91,6 +82,7 @@ func (d *Dictionary) ForEachRefValue(fn func(value *Cell) error) (int, error) {
 	return forEachPlainDictRefValue(d.root.withTraceCombined(d.trace), d.keySz, fn, nil)
 }
 
+// LookupNearestKey finds the next or previous key in the selected order.
 func (d *Dictionary) LookupNearestKey(key *Cell, fetchNext bool, allowEq bool, invertFirst bool) (*Cell, *Slice, error) {
 	if d == nil || d.root == nil {
 		return nil, nil, ErrNoSuchKeyInDict
@@ -112,7 +104,7 @@ func (d *Dictionary) LookupNearestKeyBySlice(key *Slice, fetchNext bool, allowEq
 	if err != nil {
 		return nil, nil, err
 	}
-	return fixedDictLookupNearestSlice(d.root, d.keySz, &target, fetchNext, allowEq, invertFirst, dictWalk{trace: d.trace})
+	return fixedDictLookupNearestSlice(d.root, d.keySz, &target, nil, fetchNext, allowEq, invertFirst, dictWalk{trace: d.trace})
 }
 
 // LookupNearestKeyByInt is LookupNearestKey using stack-local integer key
@@ -125,7 +117,7 @@ func (d *Dictionary) LookupNearestKeyByInt(key *big.Int, fetchNext bool, allowEq
 	initIntKeyBuilder(key, d.keySz, &builder)
 	keyCell := Cell{data: builder.data[:builder.usedBytes()], bitsSz: uint16(builder.bitsSz)}
 	target := Slice{cell: &keyCell, bitEnd: keyCell.bitsSz}
-	return fixedDictLookupNearestSlice(d.root, d.keySz, &target, fetchNext, allowEq, invertFirst, dictWalk{trace: d.trace})
+	return fixedDictLookupNearestSlice(d.root, d.keySz, &target, nil, fetchNext, allowEq, invertFirst, dictWalk{trace: d.trace})
 }
 
 func (d *Dictionary) HasCommonPrefix(prefix *Cell) (bool, error) {

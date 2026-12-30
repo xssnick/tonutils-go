@@ -490,7 +490,8 @@ func (d *Dictionary) set(branch *Cell, trace *Trace, pfx *Slice, keyOffset uint,
 		return cloned, oldValue, changed, err
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, keyOffset, trace)
+	var node fixedDictNode
+	err := node.load(branch, keyOffset, trace)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -604,7 +605,7 @@ func (d *Dictionary) lookupDelete(branch *Cell, trace *Trace, pfx *Slice, keyOff
 		ref = branch.refs[refIdx]
 		refTrace = ref.Trace()
 	} else {
-		node, err = parseFixedDictNodeWithTrace(branch, keyOffset, trace)
+		err = node.load(branch, keyOffset, trace)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -654,7 +655,7 @@ func (d *Dictionary) lookupDelete(branch *Cell, trace *Trace, pfx *Slice, keyOff
 		}
 		// Only the collapsed fork needs its label and payload cursor for
 		// the sibling merge. The direct descent left this parent unparsed.
-		node, err = parseFixedDictNodeWithTrace(branch, keyOffset, nil)
+		err = node.load(branch, keyOffset, nil)
 		if err != nil {
 			return nil, nil, false, err
 		}
@@ -672,7 +673,8 @@ func (d *Dictionary) lookupDelete(branch *Cell, trace *Trace, pfx *Slice, keyOff
 		// descent: a lazy CellDB placeholder must materialize before special-cell
 		// classification, while a real library/pruned node keeps the VM resolver
 		// and error semantics attached to the walk trace.
-		otherNode, err := parseFixedDictNodeWithTrace(otherRef, nextKeyOffset, otherTrace)
+		var otherNode fixedDictNode
+		err = otherNode.load(otherRef, nextKeyOffset, otherTrace)
 		if err != nil {
 			return nil, nil, false, fmt.Errorf("failed to load neighbour ref %d: %w", otherIdx, err)
 		}
@@ -810,20 +812,26 @@ func (d *Dictionary) LoadValueByUintKey(key uint64) (*Slice, error) {
 
 // LoadValueByUintKeyInto is LoadValueByUintKey with caller-owned result storage.
 func (d *Dictionary) LoadValueByUintKeyInto(key uint64, value *Slice) error {
-	if d.keySz <= dictWordLookupMaxKeyBits {
-		if key>>d.keySz != 0 {
-			panic(ErrTooBigValue)
-		}
-		return findKeyWordInto(d.root, d.trace, key, d.keySz, value, dictWalk{})
+	if key>>d.keySz != 0 {
+		panic(ErrTooBigValue)
 	}
+	if d.keySz > maxDictKeyBits {
+		panic(ErrTooBigSize)
+	}
+	return findKeyWordInto(d.root, d.trace, key, d.keySz, value, dictWalk{})
+}
 
-	var builder Builder
-	if err := initUintKeyBuilder(key, d.keySz, &builder); err != nil {
-		panic(err)
+// Non-canonical labels, keys sharing fewer than width-64 leading
+// zeroes, and traced or lazy roots use the general wide lookup.
+func findWideUintSlow(c *Cell, trace *Trace, key uint64, width uint, value *Slice, walk dictWalk) error {
+	var b Builder
+	if err := initUintKeyBuilder(key, width, &b); err != nil {
+		return err
 	}
-	cell := Cell{data: builder.data[:builder.usedBytes()], bitsSz: uint16(builder.bitsSz)}
-	keySlice := Slice{cell: &cell, bitEnd: cell.bitsSz}
-	return d.findKeySliceInto(&keySlice, value, dictWalk{})
+	cell := Cell{data: b.data[:b.usedBytes()], bitsSz: uint16(width)}
+	k := Slice{cell: &cell, bitEnd: cell.bitsSz}
+	d := Dictionary{root: c, trace: trace, keySz: width}
+	return d.findKeySliceInto(&k, value, walk)
 }
 
 // LoadValueByBytesKey is the same as LoadValue, but takes the key as raw
@@ -1339,11 +1347,22 @@ func (d *Dictionary) LoadAllWithBudget(budget *DictWalkBudget, skipPruned ...boo
 	}
 
 	var out []DictKV
-	err := walkDictEntries(d.keySz, d.tracedRoot(), BeginCell(), len(skipPruned) > 0 && skipPruned[0], budget, func(key *Builder, value Slice) error {
-		out = append(out, DictKV{Key: key.ToSlice(), Value: &value})
+	root := d.tracedRoot()
+	if n := dictRangeCapacity(root, d.keySz, budget); n != 0 {
+		out = make([]DictKV, 0, n)
+	}
+	w := borrowedDictWalk{width: d.keySz, lenient: true, budget: budget}
+	w.slow = func(c *Cell, remaining uint, prefix *Builder) error {
+		return walkDictEntries(remaining, c, prefix, len(skipPruned) > 0 && skipPruned[0], budget, func(key *Builder, value Slice) error {
+			out = append(out, DictKV{Key: key.ToSlice(), Value: &value})
+			return nil
+		})
+	}
+	w.emit = func(key []byte, v Slice) error {
+		out = append(out, DictKV{Key: ownedDictKeySlice(key, d.keySz), Value: &v})
 		return nil
-	})
-	if err != nil {
+	}
+	if err := w.collect(root); err != nil {
 		return nil, err
 	}
 	return out, nil
@@ -1372,10 +1391,15 @@ func (d *Dictionary) ForEachRawWithBudget(budget *DictWalkBudget, skipPruned boo
 		return nil
 	}
 
-	return walkDictEntries(d.keySz, d.tracedRoot(), BeginCell(), skipPruned, budget, func(key *Builder, value Slice) error {
-		raw := key.dataSlice()
-		return fn(raw[:len(raw):len(raw)], value)
-	})
+	w := borrowedDictWalk{width: d.keySz, lenient: true, budget: budget}
+	w.slow = func(c *Cell, remaining uint, prefix *Builder) error {
+		return walkDictEntries(remaining, c, prefix, skipPruned, budget, func(key *Builder, value Slice) error {
+			raw := key.dataSlice()
+			return fn(raw[:len(raw):len(raw)], value)
+		})
+	}
+	w.emit = fn
+	return w.collect(d.tracedRoot())
 }
 
 func walkDictEntries(leftKeySz uint, c *Cell, keyPrefix *Builder, skipPruned bool, budget *DictWalkBudget, visit func(*Builder, Slice) error) error {
@@ -1500,7 +1524,7 @@ func (d *Dictionary) findKeySliceInto(lKey *Slice, value *Slice, walk dictWalk) 
 		return findKeyGenericInto(branch, CombineTraces(rootTrace, d.trace), lKey, value, walk)
 	}
 	if lKey.BitsLeft() > dictWordLookupMaxKeyBits {
-		return findKeyGenericInto(branch, nil, lKey, value, walk)
+		return findWideDictKey(branch, lKey, value, walk)
 	}
 	keyBits := lKey.BitsLeft()
 	key, err := lKey.PreloadUInt(keyBits)
@@ -1510,128 +1534,282 @@ func (d *Dictionary) findKeySliceInto(lKey *Slice, value *Slice, walk dictWalk) 
 	return findKeyWordInto(branch, nil, key, keyBits, value, walk)
 }
 
-// dictWordLookupMaxKeyBits is the widest key findKeyWordInto holds in one
-// uint64; wider keys always take the generic walk.
+// probeWideForks handles up to 56 key bits. A label outside the small
+// aligned fast path is handled by the ordinary parser at the same node.
+// A nil result indicates a conclusive mismatch. Short forks can consume
+// at most four bits, so stopping after offset 52 leaves room at any shift.
+func probeWideForks(c *Cell, word uint64, lenient bool) (*Cell, uint) {
+	var pos uint
+	for pos <= 52 && c.meta == nil && c.bitsSz >= 2 {
+		if c.flags&(cellFlagLazy|cellFlagSpecial|cellFlagRefsNumMask) != 2<<cellFlagRefsNumShift {
+			break
+		}
+		b := c.data[0]
+		// Fetch the empty-label child while checking the header.
+		child := c.refs[word>>63]
+		if b < 0x40 {
+			if !lenient && c.bitsSz != 2 {
+				break
+			}
+		} else if b < 0x78 {
+			n := uint(1)
+			if b >= 0x60 {
+				n = 2
+				if b >= 0x70 {
+					n = 3
+				}
+			}
+			end := uint16(2 + 2*n)
+			if c.bitsSz < end || !lenient && c.bitsSz != end {
+				break
+			}
+			if (uint64(b)<<((58+n)&63)^word)>>((-n)&63) != 0 {
+				return nil, 0
+			}
+			word <<= n
+			pos += n
+			child = c.refs[word>>63]
+		} else {
+			break
+		}
+		c = child
+		pos++
+		word <<= 1
+	}
+	return c, pos
+}
+
+// Empty forks dominate the top of an address trie. Keep the current
+// key word in a register across those forks. A non-empty label can be
+// longer than the window, so compare it directly with the original key.
+func findWideDictKey(c *Cell, key, value *Slice, walk dictWalk) error {
+	pos, stop := uint(key.bitStart), uint(key.bitEnd)
+	data := key.cell.data
+	for {
+		if stop-pos >= 64 {
+			word := binary.BigEndian.Uint64(data[pos/8:]) << (pos & 7)
+			next, n := probeWideForks(c, word, walk.lenient)
+			if next == nil {
+				return ErrNoSuchKeyInDict
+			}
+			c = next
+			pos += n
+			if n > 52 {
+				continue
+			}
+		} else if pos < stop {
+			word := dictDataWord(data, pos)
+			for pos < stop && c.meta == nil && c.flags&(cellFlagLazy|cellFlagSpecial) == 0 && isEmptyLabelDictFork(c, walk.lenient) {
+				c = c.refs[word>>63]
+				pos++
+				word <<= 1
+			}
+		}
+		remaining := stop - pos
+		// Long suffixes in wide tries are usually the whole remaining key.
+		if remaining >= 64 && remaining <= maxDictKeyBits && c.meta == nil && c.flags&(cellFlagLazy|cellFlagSpecial) == 0 {
+			header := uint(bits.Len(remaining)) + 2
+			end := header + remaining
+			shift := (16 - header) & 15
+			if end <= uint(c.bitsSz) && (binary.BigEndian.Uint16(c.data)^0x8000)>>shift == uint16(remaining) {
+				match := false
+				// A 256- or 352-bit key often has just a short shared
+				// prefix. Compare four or six 56-bit windows, then one
+				// overlapping window ending at the last bit of the label.
+				if remaining > 4*56 && remaining <= 5*56 || remaining > 6*56 && remaining <= 7*56 {
+					x := c.data[1:]
+					y := data[pos/8:]
+					_ = x[28]
+					_ = y[28]
+					l, r := header&7, pos&7
+					k := int(l) - int(r)
+					mask := uint64(0xffffffffffffff00) >> r
+					if dictWindowDiff(x, y, k, mask) != 0 {
+						return ErrNoSuchKeyInDict
+					}
+					if dictWindowDiff(x[7:], y[7:], k, mask) != 0 {
+						return ErrNoSuchKeyInDict
+					}
+					if dictWindowDiff(x[14:], y[14:], k, mask) != 0 {
+						return ErrNoSuchKeyInDict
+					}
+					if dictWindowDiff(x[21:], y[21:], k, mask) != 0 {
+						return ErrNoSuchKeyInDict
+					}
+					if remaining > 5*56 {
+						_ = x[42]
+						_ = y[42]
+						if dictWindowDiff(x[28:], y[28:], k, mask) != 0 {
+							return ErrNoSuchKeyInDict
+						}
+						if dictWindowDiff(x[35:], y[35:], k, mask) != 0 {
+							return ErrNoSuchKeyInDict
+						}
+					}
+					last := binary.BigEndian.Uint64(c.data[(end-57)/8:]) >> ((-end) & 7)
+					target := binary.BigEndian.Uint64(data[(stop-57)/8:]) >> ((-stop) & 7)
+					match = (target^last)<<8 == 0
+				} else {
+					match = wideBitsMatch(c.data, data, header, pos, remaining)
+				}
+				if !match {
+					return ErrNoSuchKeyInDict
+				}
+				*value = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+				return nil
+			}
+		}
+		n, end, ok := plainDictEdge(c, remaining, walk.lenient)
+		if !ok {
+			key.bitStart = uint16(pos)
+			return findKeyGenericInto(c, c.Trace(), key, value, walk)
+		}
+		if n != 0 {
+			label := Slice{cell: c}
+			if c.data[0]>>6 == 3 {
+				label.cell = dictSameZerosCell
+				if c.data[0]&0x20 != 0 {
+					label.cell = dictSameOnesCell
+				}
+			} else {
+				label.bitStart = uint16(end - n)
+			}
+			if !label.bitsEqualAt(key, 0, pos-uint(key.bitStart), n) {
+				return ErrNoSuchKeyInDict
+			}
+		}
+		if n == remaining {
+			*value = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+			return nil
+		}
+		pos += n
+		c = c.refs[(data[pos>>3]>>(7-pos%8))&1]
+		pos++
+	}
+}
+
+// dictWordLookupMaxKeyBits is the widest key that always fits in one word.
 const dictWordLookupMaxKeyBits = 64
 
-// findKeyWordInto accepts a right-aligned unsigned key of up to 64 bits. On
-// ordinary untraced nodes it shifts the remaining bits to the top of the word,
-// compares the label with one xor and reads the selected child directly.
-//
-// Only ordinary resident cells without a trace or a virtual view, carrying a
-// label and fork shape the generic walk accepts, are decoded here. The first
-// node that is anything else (special, pruned or library cells, lazy
-// placeholders, traced or virtualized cells, malformed labels or forks) and a
-// fork whose label misses the key, which the generic walk validates in full
-// before reporting the key missing, hand the walk to findKeyGenericInto at that
-// node with the key consumed up to it. Results and errors are therefore those
-// of the generic walk.
+// findKeyWordInto takes a right-aligned unsigned key, zero extended to
+// remaining bits. Only ordinary resident nodes without traces are decoded
+// here. The generic decoder handles other nodes at the current position.
+// Check fork shape even on a mismatch, as the generic decoder does.
 func findKeyWordInto(branch *Cell, trace *Trace, key uint64, remaining uint, value *Slice, walk dictWalk) error {
 	if branch == nil {
 		return ErrNoSuchKeyInDict
 	}
-	key <<= 64 - remaining
+	// A zero hml_same can cover the entire high part of a numeric
+	// key, including counters stored in a trie shorter than 64 bits.
+	// XOR clears the 110 tag of a zero run. A different tag leaves a
+	// bit above the length field, so the decoded count exceeds the
+	// remaining width and the unsigned difference fails the <= 64 test.
+	if trace == nil && branch.meta == nil && branch.flags&(cellFlagLazy|cellFlagSpecial) == 0 && len(branch.data) >= 2 {
+		head := binary.BigEndian.Uint16(branch.data)
+		width := uint(bits.Len(remaining))
+		end := width + 3
+		rem := remaining - (uint(head^0xc000) >> ((13 - width) & 15))
+		if rem <= 64 && end <= uint(branch.bitsSz) && (rem == 0 || validDictFork(branch, end, walk.lenient)) {
+			if uint(bits.Len64(key)) > rem {
+				return ErrNoSuchKeyInDict
+			}
+			if rem == 0 {
+				*value = Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
+				return nil
+			}
+			remaining = rem - 1
+			branch = branch.refs[(key>>(remaining&63))&1]
+		}
+	}
+	if remaining > dictWordLookupMaxKeyBits {
+		return findWideUintSlow(branch, trace, key, remaining, value, walk)
+	}
+	key <<= (-remaining) & 63
 	if trace != nil {
 		return findKeyWordSuffixInto(branch, CombineTraces(branch.Trace(), trace), key, remaining, value, walk)
 	}
 
-descent:
-	for {
-		if branch.flags&(cellFlagSpecial|cellFlagLazy) != 0 {
+	// Runs of empty binary forks need only the next key bit.
+	for remaining != 0 {
+		child := branch.refs[key>>63]
+		if branch.flags != 2<<cellFlagRefsNumShift || branch.meta != nil || branch.bitsSz < 2 || branch.data[0] >= 0x40 || !walk.lenient && branch.bitsSz != 2 {
 			break
 		}
-		if meta := branch.meta; meta != nil && (meta.trace != nil || meta.viewLevel != 0) {
-			break
-		}
-
-		data := branch.data
+		branch = child
+		key <<= 1
+		remaining--
+	}
+	for branch.meta == nil && branch.flags&(cellFlagLazy|cellFlagSpecial) == 0 && branch.bitsSz >= 2 {
+		p := branch.data
+		b := p[0]
 		size := uint(branch.bitsSz)
-
-		// Most forks of a dense trie carry an empty hml_short label ('00').
-		// Taking them on a branch of their own, decided by the first data byte,
-		// picks the child from the key alone, so on a predicted branch the next
-		// node's load is issued without waiting for this node's data; a
-		// computed label length would serialize the two cache misses.
-		if remaining != 0 && isEmptyLabelDictFork(branch, walk.lenient) {
-			next := branch.refs[key>>63]
+		if b < 0x40 {
+			if remaining == 0 {
+				*value = Slice{cell: branch, bitStart: 2, bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
+				return nil
+			}
+			if !validDictFork(branch, 2, walk.lenient) {
+				break
+			}
+			branch = branch.refs[key>>63]
 			key <<= 1
 			remaining--
-			branch = next
 			continue
 		}
-
-		word := dictDataWord(data, 0)
-		var labelLen, labelEnd uint
+		var n, end uint
 		var label uint64
-		switch word >> 62 {
-		case 0b00, 0b01:
-			// hml_short$0 with a unary length. A run of ones reaching the end
-			// of the word leaves its terminator unread, so it is handed over.
-			labelLen = uint(bits.LeadingZeros64(^(word << 1)))
-			labelStart := 2 + labelLen
-			labelEnd = labelStart + labelLen
-			if labelLen > remaining || labelLen >= 63 || labelEnd > size {
-				break descent
+		if b >= 0xc0 {
+			x := uint16(b) << 8
+			if len(p) >= 2 {
+				x = binary.BigEndian.Uint16(p)
 			}
-			if labelEnd <= 64 {
-				label = word << labelStart
+			width := uint(bits.Len(remaining))
+			n = uint(x&0x1fff) >> ((13 - width) & 15)
+			end = width + 3
+			label = -uint64(b >> 5 & 1)
+		} else if b < 0x78 {
+			n = 1
+			if b >= 0x60 {
+				n = 2
+				if b >= 0x70 {
+					n = 3
+				}
+			}
+			end = 2 + 2*n
+			label = uint64(b) << ((58 + n) & 63)
+		} else if b >= 0x80 && len(p) >= 2 {
+			n, end = longDictEdge(p, remaining)
+			if end > size {
+				break
+			}
+			if len(p) >= 8 && end <= 64 {
+				label = binary.BigEndian.Uint64(p) << ((end - n) & 63)
 			} else {
-				label = dictDataWord(data, labelStart)
+				label = dictDataWord(p, end-n)
 			}
-		case 0b10:
-			// hml_long$10 with a fixed-width length.
-			lenBits := uint(bits.Len(remaining))
-			labelStart := 2 + lenBits
-			labelLen = uint(word << 2 >> (64 - lenBits))
-			labelEnd = labelStart + labelLen
-			if labelLen > remaining || labelEnd > size {
-				break descent
+		} else {
+			var ok bool
+			n, end, ok = dictLabelBounds(p, size, remaining)
+			if !ok {
+				break
 			}
-			if labelEnd <= 64 {
-				label = word << labelStart
-			} else {
-				label = dictDataWord(data, labelStart)
-			}
-		default:
-			// hml_same$11: one repeated bit with a fixed-width length.
-			lenBits := uint(bits.Len(remaining))
-			labelEnd = 3 + lenBits
-			labelLen = uint(word << 3 >> (64 - lenBits))
-			if labelEnd > size || labelLen > remaining {
-				break descent
-			}
-			label = -(word << 2 >> 63)
+			label = dictDataWord(p, end-n)
 		}
-
-		if (label^key)>>(64-labelLen) != 0 {
-			if labelLen == remaining {
-				return ErrNoSuchKeyInDict
-			}
+		if n > remaining || end > size || n != remaining && !validDictFork(branch, end, walk.lenient) {
 			break
 		}
-
-		if labelLen == remaining {
-			*value = Slice{
-				cell:     branch,
-				bitStart: uint16(labelEnd),
-				bitEnd:   branch.bitsSz,
-				refEnd:   uint8(branch.refsCount()),
-			}
+		if n != 0 && (label^key)>>((-n)&63) != 0 {
+			return ErrNoSuchKeyInDict
+		}
+		if n == remaining {
+			*value = Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
 			return nil
 		}
-
-		refs := branch.refsCount()
-		if (labelEnd != size || refs != 2) && (!walk.lenient || refs < 2) {
-			break
-		}
-
-		key <<= labelLen
-		next := branch.refs[key>>63]
+		key <<= n
+		branch = branch.refs[key>>63]
 		key <<= 1
-		remaining -= labelLen + 1
-		branch = next
+		remaining -= n + 1
 	}
-
 	return findKeyWordSuffixInto(branch, branch.Trace(), key, remaining, value, walk)
 }
 
@@ -1690,7 +1868,8 @@ func findKeyGenericInto(branch *Cell, branchTrace *Trace, lKey, value *Slice, wa
 			branchSlice.SetTrace(branchTrace)
 		}
 		remaining := lKey.BitsLeft()
-		sz, label, err := readLabelView(remaining, &branchSlice)
+		var label Slice
+		sz, err := loadLabelView(&label, remaining, &branchSlice)
 		if err != nil {
 			return err
 		}

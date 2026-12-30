@@ -60,10 +60,8 @@ func dictDataWord(data []byte, bit uint) uint64 {
 	var word uint64
 	if len(data) >= 8 {
 		word = binary.BigEndian.Uint64(data)
-	} else {
-		for j, b := range data {
-			word |= uint64(b) << (56 - 8*uint(j))
-		}
+	} else if len(data) != 0 {
+		word = loadShortWord(data)
 	}
 
 	if shift := bit % 8; shift != 0 {
@@ -86,32 +84,111 @@ func dictValueOffset(c *Cell, remaining uint) (length, end uint, ok bool) {
 	if meta := c.meta; meta != nil && (meta.trace != nil || meta.viewLevel != 0) {
 		return 0, 0, false
 	}
-	if c.data[0]>>6 == 0 {
+	return dictLabelBounds(c.data, uint(c.bitsSz), remaining)
+}
+
+// dictLabelBounds decodes one byte-aligned HmLabel. The two fixed-width
+// headers fit in 13 bits for every supported key size. False asks the caller
+// to use the bit reader, including for long unary labels and truncated data.
+func dictLabelBounds(data []byte, size, remaining uint) (length, end uint, ok bool) {
+	if size < 2 {
+		return 0, 0, false
+	}
+	var head uint16
+	if len(data) >= 2 {
+		head = binary.BigEndian.Uint16(data)
+	} else {
+		head = uint16(data[0]) << 8
+	}
+	if head < 0x4000 {
 		return 0, 2, true
 	}
+	if remaining > maxDictKeyBits || head == 0x7fff {
+		return 0, 0, false
+	}
+	length, end = dictLabelFields(head, remaining)
+	return length, end, length <= remaining && end <= size
+}
 
-	// Long and repeated-bit headers take at most 13 bits.
-	word := uint16(c.data[0]) << 8
-	if len(c.data) >= 2 {
-		word |= uint16(c.data[1])
+// The two fixed-width headers fit in 13 bits. Discard any tail beyond
+// the declared width. An unaligned header can use a third byte.
+func dictLabelAt(data []byte, shift, size, remaining uint) (length, end uint, ok bool) {
+	if size < 2 {
+		return 0, 0, false
 	}
-	switch word >> 14 {
-	case 1: // hml_short
-		length = uint(bits.LeadingZeros16(^(word << 1)))
-		if length == 15 {
-			return 0, 0, false
+	head := dictLabelHead(data, shift)
+	if head < 0x4000 {
+		return 0, 2, true
+	}
+	if remaining > maxDictKeyBits || head == 0x7fff {
+		return 0, 0, false
+	}
+	length, end = dictLabelFields(head, remaining)
+	return length, end, length <= remaining && end <= size
+}
+
+// dictLabelHead reads the next 16 bits, padding missing bytes with zeros.
+// The caller checks the actual label size before consuming it.
+func dictLabelHead(data []byte, shift uint) uint16 {
+	if shift == 0 && len(data) >= 2 {
+		return binary.BigEndian.Uint16(data)
+	}
+	if len(data) >= 4 {
+		return uint16(binary.BigEndian.Uint32(data) >> ((16 - shift) & 31))
+	}
+	if len(data) < 2 {
+		return uint16(data[0]) << (8 + (shift & 7))
+	}
+	h := binary.BigEndian.Uint16(data) << (shift & 7)
+	if len(data) == 3 {
+		h |= uint16(data[2]) >> ((8 - shift) & 15)
+	}
+	return h
+}
+
+// dictLabelFields assumes that a unary length ends inside head.
+// Long labels contain the bits themselves. Same labels keep only the repeated bit.
+func dictLabelFields(head uint16, remaining uint) (length, end uint) {
+	if head < 0x8000 {
+		// For 0 followed by unary ones and a zero, XOR turns the first
+		// terminating zero into the high set bit after the one-bit tag.
+		length = uint(bits.LeadingZeros16(head^0x7fff)) - 1
+		return length, 2 + 2*length
+	}
+	width := dictLabelSizeBits(remaining)
+	if head < 0xc000 {
+		length = uint(head&0x3fff) >> ((14 - width) & 15)
+		return length, 2 + width + length
+	}
+	return uint(head&0x1fff) >> ((13 - width) & 15), 3 + width
+}
+
+// Inline HashmapAug labels may start at any bit in the containing cell.
+func skipDictLabel(remaining uint, loader *Slice) (uint, error) {
+	left := loader.BitsLeft()
+	start := uint(loader.bitStart)
+	if left >= 2 {
+		data := loader.cell.data[start/8:]
+		shift := start % 8
+		head := dictLabelHead(data, shift)
+		if head < 0x4000 {
+			loader.bitStart += 2
+			return 0, nil
 		}
-		end = 2 + 2*length
-	case 2: // hml_long
-		width := dictLabelSizeBits(remaining)
-		length = uint(word << 2 >> (16 - width))
-		end = 2 + width + length
-	default: // hml_same
-		width := dictLabelSizeBits(remaining)
-		length = uint(word << 3 >> (16 - width))
-		end = 3 + width
+		if remaining <= maxDictKeyBits && head != 0x7fff {
+			length, end := dictLabelFields(head, remaining)
+			if length <= remaining && end <= left {
+				loader.bitStart += uint16(end)
+				return length, nil
+			}
+		}
 	}
-	return length, end, length <= remaining && end <= uint(c.bitsSz)
+	return skipDictLabelSlow(remaining, loader)
+}
+
+func skipDictLabelSlow(remaining uint, loader *Slice) (uint, error) {
+	n, _, err := readLabelViewSlow(remaining, loader)
+	return n, err
 }
 
 // readLabelView has validated the label length against the remaining key.
@@ -254,16 +331,14 @@ func commonSlicePrefix(a, b *Slice, limit uint) (uint, error) {
 		return 0, ErrNotEnoughData(int(a.BitsLeft()), int(limit))
 	}
 
-	// A dictionary fork typically differs within the first few bits.
-	// Use a single unaligned read per key for a long initial window.
-	matched := uint(0)
-	if limit >= 64 && b.BitsLeft() >= 64 {
-		diff := dictDataWord(a.cell.data, uint(a.bitStart)) ^ dictDataWord(b.cell.data, uint(b.bitStart))
-		if diff != 0 {
-			return uint(bits.LeadingZeros64(diff)), nil
+	if limit >= 64 && b.BitsLeft() >= limit {
+		if limit == 64 {
+			return uint(bits.LeadingZeros64(dictDataWord(a.cell.data, uint(a.bitStart)) ^ dictDataWord(b.cell.data, uint(b.bitStart)))), nil
 		}
-		matched = 64
+		return commonWideBits(a.cell.data, b.cell.data, uint(a.bitStart), uint(b.bitStart), limit), nil
 	}
+	// A short or truncated key still fails exactly at its first incomplete chunk.
+	matched := uint(0)
 	for matched < limit {
 		chunk := min(uint(64), limit-matched)
 		aVal, err := preloadSliceUIntAt(a, matched, chunk)
@@ -468,6 +543,66 @@ func storeDictSame(b *Builder, partSz, bitsLen uint64, bit uint64) error {
 		return err
 	}
 	return b.StoreUInt(partSz, uint(bitsLen))
+}
+
+// longDictEdge decodes a two-byte hml_long header. Callers verify
+// the tag, width and byte count before reading it and bound the result.
+func longDictEdge(data []byte, remaining uint) (length, end uint) {
+	width := dictLabelSizeBits(remaining)
+	n := uint(binary.BigEndian.Uint16(data)&0x3fff) >> ((14 - width) & 15)
+	return n, 2 + width + n
+}
+
+func validDictFork(c *Cell, end uint, lenient bool) bool {
+	return end == uint(c.bitsSz) && c.refsCount() == 2 || lenient && c.refsCount() >= 2
+}
+
+// plainDictEdge handles only ordinary resident nodes. Unusual nodes or
+// malformed input need the full walk for resolution, metering and errors.
+func plainDictEdge(c *Cell, remaining uint, lenient bool) (length, end uint, ok bool) {
+	if c.flags&(cellFlagLazy|cellFlagSpecial) != 0 {
+		return 0, 0, false
+	}
+	if m := c.meta; m != nil && (m.viewLevel != 0 || m.trace != nil) {
+		return 0, 0, false
+	}
+	// Empty forks dominate dense tries. Also accept the common long
+	// label covering the rest of the key without building a view.
+	if c.bitsSz < 2 {
+		return 0, 0, false
+	}
+	first := c.data[0]
+	if first < 0x40 {
+		return 0, 2, remaining == 0 || validDictFork(c, 2, lenient)
+	}
+	// The entire unary length of this short label is in the first byte.
+	if first < 0x7f && remaining <= maxDictKeyBits {
+		n := uint(bits.LeadingZeros8(^(first << 1)))
+		stop := 2 + 2*n
+		if n > remaining || stop > uint(c.bitsSz) {
+			return 0, 0, false
+		}
+		return n, stop, n == remaining || validDictFork(c, stop, lenient)
+	}
+	if first>>6 == 2 && remaining <= maxDictKeyBits && len(c.data) > 1 {
+		n, stop := longDictEdge(c.data, remaining)
+		if n > remaining || stop > uint(c.bitsSz) {
+			return 0, 0, false
+		}
+		return n, stop, n == remaining || validDictFork(c, stop, lenient)
+	}
+	n, stop, ok := dictLabelBounds(c.data, uint(c.bitsSz), remaining)
+	if !ok {
+		return 0, 0, false
+	}
+	return n, stop, n == remaining || validDictFork(c, stop, lenient)
+}
+
+func (b *Builder) appendDictLabel(c *Cell, n, end uint) error {
+	if c.data[0]>>6 == 3 {
+		return b.StoreSameBit(c.data[0]&0x20 != 0, n)
+	}
+	return b.storeBitRange(c.data, end-n, n)
 }
 
 // Pad the short fragment (1..7 bytes) with zeros on the right. Two

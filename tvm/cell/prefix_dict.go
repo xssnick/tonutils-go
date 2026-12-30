@@ -518,7 +518,8 @@ func (d *PrefixDictionary) set(branch *Cell, key *Slice, remaining uint, value d
 		return leaf, err == nil, err
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to load label: %w", err)
 	}
@@ -636,7 +637,8 @@ func (d *PrefixDictionary) lookupDelete(branch *Cell, key *Slice, remaining uint
 		return nil, nil, false, nil
 	}
 
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to load label: %w", err)
 	}
@@ -729,7 +731,8 @@ func (d *PrefixDictionary) lookupDelete(branch *Cell, key *Slice, remaining uint
 	}
 
 	childRemaining := remaining - (node.labelLen + 1)
-	survivorNode, err := parseFixedDictNodeWithTrace(survivor, childRemaining, survivor.Trace())
+	var survivorNode fixedDictNode
+	err = survivorNode.load(survivor, childRemaining, survivor.Trace())
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to load survivor branch: %w", err)
 	}
@@ -846,7 +849,8 @@ func validatePrefixDictNode(c *Cell, keySz uint) error {
 		return fmt.Errorf("prefix dict branch is nil")
 	}
 
-	node, err := parseFixedDictNode(c, keySz)
+	var node fixedDictNode
+	err := node.load(c, keySz, c.Trace())
 	if err != nil {
 		return err
 	}

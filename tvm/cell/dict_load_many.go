@@ -90,7 +90,8 @@ func (d *Dictionary) loadManyNode(branch *Cell, trace *Trace, items []dictLookup
 			}
 			node.SetTrace(trace)
 		}
-		size, label, err := readLabelView(remaining, &node)
+		var label Slice
+		size, err := loadLabelView(&label, remaining, &node)
 		if err != nil {
 			return err
 		}

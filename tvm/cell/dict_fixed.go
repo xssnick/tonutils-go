@@ -1,7 +1,9 @@
 package cell
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"math/rand"
 )
 
@@ -39,33 +41,47 @@ type DictIterator struct {
 	// trace only, and a stored resolver would grow every iterator by a word.
 	lenientForkShape bool
 	hasView          bool
-	popNext          bool
+	bundled          bool
 	trace            *Trace
 	budget           *DictWalkBudget
 
 	stack   []dictIteratorFrame
-	prefix  Builder
+	pos     uint
+	key     [maxCellDataBytes]byte
 	current DictItem
 	view    DictItemView
 	keyCell Cell
 	err     error
 }
 
+// Each saved fork has exactly one child left to visit. Keep the parent
+// instead of its other child: the child trace must be requested on descent.
 type dictIteratorFrame struct {
-	node             fixedDictNode
-	remaining        uint
-	prefixBefore     uint
-	prefixAfterLabel uint
-	first            int
-	second           int
-	nextChild        uint8
+	parent           *Cell
+	trace            *Trace
+	pos              uint16
+	refStart, refEnd uint8
 }
 
-// dictIteratorInitialStackDepth keeps freshly built iterators cheap: a frame
-// is ~128 bytes and short-lived iterators over small dicts are created in
-// bulk on hot paths, so start small and let append grow the stack for the
-// rare deep tree.
-const dictIteratorInitialStackDepth = 4
+// The first pending frames can share an allocation with the iterator.
+// On growth those slots must stop holding the tree alive for IteratorInto.
+func (it *DictIterator) deferFrame(frame dictIteratorFrame) {
+	if i := len(it.stack); i < cap(it.stack) {
+		it.stack = it.stack[:i+1]
+		it.stack[i] = frame
+		return
+	}
+	old := it.stack
+	it.stack = append(old, frame)
+	// The old backing array may be part of the iterator itself.
+	clear(old)
+}
+
+func (it *DictIterator) remember(loader *Slice, pos uint) {
+	it.deferFrame(dictIteratorFrame{parent: loader.cell, trace: loader.trace, pos: uint16(pos), refStart: loader.refStart, refEnd: loader.refEnd})
+}
+
+const dictIteratorInitialStackDepth = 8
 
 type DictForeachFunc func(value *Slice, key *Cell) (bool, error)
 type DictBorrowedForeachFunc func(item DictItemView) error
@@ -81,10 +97,36 @@ const (
 
 type DictFilterFunc func(value *Slice, key *Cell) (DictFilterAction, error)
 
+func newDictCursor(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk) *DictIterator {
+	var it *DictIterator
+	if root == nil {
+		it = new(DictIterator)
+	} else {
+		// Cursor and first pending frames have identical lifetimes.
+		bundle := new(struct {
+			it      DictIterator
+			pending [dictIteratorInitialStackDepth]dictIteratorFrame
+		})
+		it = &bundle.it
+		it.stack = bundle.pending[:0]
+		it.bundled = true
+	}
+	it.root = root
+	it.keySz = keySz
+	it.rev = rev
+	it.invertFirst = invertFirst
+	it.lenientForkShape = walk.lenient
+	it.trace = CombineTraces(root.Trace(), walk.trace)
+	return it
+}
+
 func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget) (*DictIterator, error) {
-	it := new(DictIterator)
-	if err := it.init(root, keySz, rev, invertFirst, walk, budget); err != nil {
-		return nil, err
+	it := newDictCursor(root, keySz, rev, invertFirst, walk)
+	it.budget = budget
+	if root != nil {
+		if err := it.push(root, keySz, it.trace); err != nil {
+			return nil, err
+		}
 	}
 	return it, nil
 }
@@ -92,6 +134,11 @@ func newDictIterator(root *Cell, keySz uint, rev, invertFirst bool, walk dictWal
 func (it *DictIterator) init(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget) error {
 	// Popped frames may still reference branches of the previous tree.
 	clear(it.stack[:cap(it.stack)])
+	// After a move the initial stack can still point into the old cursor.
+	// Keeping it on reuse would retain that cursor's root and trace.
+	if it.bundled && cap(it.stack) == dictIteratorInitialStackDepth {
+		it.stack = nil
+	}
 	*it = DictIterator{
 		stack:            it.stack[:0],
 		root:             root,
@@ -108,86 +155,322 @@ func (it *DictIterator) init(root *Cell, keySz uint, rev, invertFirst bool, walk
 	if cap(it.stack) == 0 {
 		it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
 	}
-	return it.push(root, keySz, true, it.trace)
+	return it.push(root, keySz, it.trace)
 }
 
+// Next resumes the last deferred fork. When the path turns out to
+// need a trace, loader or resolver, resume at that same fork with the
+// regular walk. No event has taken place in the resident loop.
 func (it *DictIterator) Next() bool {
 	if it == nil || it.err != nil {
 		return false
 	}
-	if it.popNext {
-		// At the final leaf there is no need to mutate traversal state. Keeping
-		// the prefix in place also preserves the historical Item-after-Next(false)
-		// behavior without copying every yielded key.
-		if !it.hasPendingChild() {
-			return false
-		}
-		it.pop()
-		it.popNext = false
+	// If a caller moved this iterator, setView must bind the key to
+	// the buffer at its new address before the next leaf is returned.
+	if it.view.Key.cell != &it.keyCell || it.budget != nil || it.keySz > maxDictKeyBits {
+		return it.nextRegular()
 	}
+	i := len(it.stack) - 1
+	if i < 0 {
+		return false
+	}
+	frame := &it.stack[i]
+	last := *frame
+	if last.trace != nil || last.parent.meta != nil {
+		return it.nextRegular()
+	}
+	stack := it.stack[:cap(it.stack)]
+	nframes := i
+	pos := uint(last.pos)
+	firstEdge := 0
+	if it.rev {
+		firstEdge = 1
+	}
+	edge := firstEdge ^ 1
+	if pos == 0 && it.invertFirst {
+		edge ^= 1
+	}
+	c := last.parent.refs[int(last.refStart)+edge]
+resident:
+	for {
+		left := it.keySz - pos - 1
+		if c.meta != nil || c.flags&(cellFlagLazy|cellFlagSpecial) != 0 || c.bitsSz < 2 {
+			break
+		}
+		var n, end uint
+		first := c.data[0]
+		if first < 0x40 {
+			if it.keySz <= 64 {
+				// Until the first nonempty label, each following edge has
+				// the same direction. Write that run once, including padding.
+				mask := ^uint64(0) >> (pos & 63)
+				word := binary.BigEndian.Uint64(it.key[:]) &^ mask
+				word |= uint64(edge) << ((^pos) & 63)
 
-	for len(it.stack) > 0 {
-		frame := &it.stack[len(it.stack)-1]
-		if frame.node.isLeaf(frame.remaining) {
+				if firstEdge != 0 {
+					word |= (mask >> 1) & (^uint64(0) << ((-it.keySz) & 63))
+				}
+				binary.BigEndian.PutUint64(it.key[:], word)
+				edge = firstEdge
+				for pos+1 < it.keySz {
+					if !validDictFork(c, 2, it.lenientForkShape) || nframes == len(stack) {
+						break resident
+					}
+					pos++
+					stack[nframes] = dictIteratorFrame{parent: c, pos: uint16(pos), refEnd: uint8(c.refsCount())}
+					nframes++
+					c = c.refs[edge]
+					if c.meta != nil || c.flags&(cellFlagLazy|cellFlagSpecial) != 0 || c.bitsSz < 2 {
+						break resident
+					}
+					if c.data[0] >= 0x40 {
+						continue resident
+					}
+				}
+
+				it.current = DictItem{}
+				it.stack = it.stack[:nframes]
+				it.view.Value = Slice{cell: c, bitStart: 2, bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+				return true
+			}
+
+			if left != 0 && (c.refsCount() < 2 || !it.lenientForkShape && (c.bitsSz != 2 || c.refsCount() != 2)) {
+				break
+			}
+			end = 2
+		} else if first < 0x7f {
+			n = uint(bits.LeadingZeros8(^(first << 1)))
+			end = 2 + 2*n
+			if n > left || end > uint(c.bitsSz) || (n != left && !validDictFork(c, end, it.lenientForkShape)) {
+				break
+			}
+		} else if first>>6 == 2 && len(c.data) > 1 {
+			if it.keySz == 256 && pos < 23 || it.keySz == 352 && pos < 63 {
+				head := uint(10)
+				if it.keySz == 352 {
+					head = 11
+				}
+				shift := (16 - head) & 15
+				tag := uint(binary.BigEndian.Uint16(c.data)) >> shift
+				if tag != (0x8000>>shift)|left || left+head > uint(c.bitsSz) {
+					break
+				}
+				end = left + head
+				n = left
+				key := it.key[:]
+				data := c.data
+				lo := end - n
+				k := ((end - 1) & 7) + 1
+				var q []byte
+				if it.keySz == 256 {
+					head := binary.BigEndian.Uint32(key) &^ (^uint32(0) >> (pos & 31))
+					lead := binary.BigEndian.Uint64(data[lo/8:]) << (lo & 7)
+					head |= uint32(edge) << ((31 - pos) & 31)
+					binary.BigEndian.PutUint32(key, head|uint32(lead>>((33+pos)&63)))
+					key = key[3:]
+					q = data[(end-233)/8:]
+				} else {
+					head := binary.BigEndian.Uint64(key) &^ (^uint64(0) >> (pos & 63))
+					lead := shiftedFull(data[lo/8:], lo&7)
+					head |= uint64(edge) << ((63 - pos) & 63)
+					binary.BigEndian.PutUint64(key, head|lead>>((pos+1)&63))
+					q = data[(end-289)/8:]
+					binary.BigEndian.PutUint64(key[8:], binary.BigEndian.Uint64(q)<<k)
+					key = key[15:]
+					q = q[7:]
+				}
+				putDictTail29(key, q, k)
+				it.current = DictItem{}
+				it.stack = it.stack[:nframes]
+				it.view.Value = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+				return true
+			}
+			n, end = longDictEdge(c.data, left)
+			if n != left || end > uint(c.bitsSz) {
+				break
+			}
+			if end <= 64 && it.keySz <= 64 && n != 0 {
+				// Carry the edge and all label bits into the same key word.
+				var tail uint64
+				if len(c.data) >= 8 {
+					tail = binary.BigEndian.Uint64(c.data)
+				} else {
+					tail = loadShortWord(c.data)
+				}
+				tail = tail << ((end - n) & 63) >> ((-n) & 63)
+				prefix := binary.BigEndian.Uint64(it.key[:]) &^ (^uint64(0) >> (pos & 63))
+				prefix |= uint64(edge) << ((^pos) & 63)
+				binary.BigEndian.PutUint64(it.key[:], prefix|tail<<((-it.keySz)&63))
+
+				it.current = DictItem{}
+				it.stack = it.stack[:nframes]
+				it.view.Value = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
+				return true
+			}
+		} else {
+			var ok bool
+			n, end, ok = plainDictEdge(c, left, it.lenientForkShape)
+			if !ok {
+				break
+			}
+		}
+		p := &it.key[pos/8]
+		shift := 7 - (pos & 7)
+		*p = (*p & (0xfe << shift)) | byte(edge)<<shift
+		pos++
+		if n != 0 && n <= 56 && pos <= (maxCellDataBytes-8)*8 && first < 0xc0 {
+			// The fork bit has cleared the remaining bits in its byte.
+			start := end - n
+			d := it.key[pos>>3:]
+			src := c.data[start>>3:]
+			var v uint64
+			if len(src) >= 8 {
+				v = binary.BigEndian.Uint64(src)
+			} else {
+				v = loadShortWord(src)
+			}
+			// The label and the part of its first byte already used
+			// by the key fit in at most 63 bits.
+			used := pos & 7
+			v = v << (start & 7) >> ((64 - n) & 63) << ((64 - n - used) & 63)
+			if used != 0 {
+				v |= uint64(d[0]) << 56
+			}
+			binary.BigEndian.PutUint64(d, v)
+			pos += n
+		} else if n != 0 {
+			src, lo, _ := dictLabelSource(c, n, end)
+			if n == left && n >= 72 {
+				writeDictKeyTail(it.key[:(it.keySz+7)/8], it.keySz, pos, src.data, uint(lo))
+			} else {
+				writeIteratorLabel(&it.key, pos, src.data, uint(lo), n)
+			}
+			pos += n
+		}
+		if n == left {
 			it.current = DictItem{}
-			it.keyCell = Cell{
-				data:   it.prefix.data[:it.prefix.usedBytes()],
-				bitsSz: uint16(it.prefix.bitsSz),
-			}
-			it.view = DictItemView{
-				Key: Slice{
-					cell:              &it.keyCell,
-					bitEnd:            it.keyCell.bitsSz,
-					forceCopyOnToCell: true,
-				},
-				Value: frame.node.loader,
-			}
-			it.hasView = true
-			it.popNext = true
+			it.stack = it.stack[:nframes]
+			it.view.Value = Slice{cell: c, bitStart: uint16(end), bitEnd: c.bitsSz, refEnd: uint8(c.refsCount())}
 			return true
 		}
-
-		var childIdx int
-		switch frame.nextChild {
-		case 0:
-			childIdx = frame.first
-			frame.nextChild = 1
-		case 1:
-			it.prefix.truncateBits(frame.prefixAfterLabel)
-			childIdx = frame.second
-			frame.nextChild = 2
-		default:
-			it.pop()
-			continue
+		// The regular walk grows the stack only when needed. No
+		// observable operations have happened on the speculative path.
+		if nframes == len(stack) {
+			break
 		}
-
-		ref, childTrace, err := frame.node.refAndTrace(childIdx)
-		if err != nil {
-			it.fail(err)
-			return false
-		}
-		if err = it.prefix.StoreUInt(uint64(childIdx), 1); err != nil {
-			it.fail(err)
-			return false
-		}
-		if err = it.push(ref, frame.node.nextKeyBits(frame.remaining), false, childTrace); err != nil {
-			it.fail(err)
-			return false
-		}
+		stack[nframes] = dictIteratorFrame{parent: c, pos: uint16(pos), refEnd: uint8(c.refsCount())}
+		nframes++
+		edge = firstEdge
+		c = c.refs[edge]
 	}
-	return false
+	// A descent may have reused the slot that held last. Earlier
+	// pending forks and bits preceding last.pos were never modified.
+	*frame = last
+	return it.nextRegular()
 }
 
-func (it *DictIterator) hasPendingChild() bool {
-	// The last frame is the current leaf. Every ancestor on its path has
-	// already selected its first or second child; nextChild == 1 is the only
-	// state with an unvisited sibling in iteration order.
-	for i := len(it.stack) - 2; i >= 0; i-- {
-		if it.stack[i].nextChild == 1 {
-			return true
+// Write into the iterator's fixed key buffer. Every descent sets a fresh
+// branch bit and clears the low bits of its byte first.
+func writeIteratorLabel(key *[maxCellDataBytes]byte, pos uint, src []byte, start, n uint) {
+	// Leave room for an eight-byte final store in the private buffer.
+	if pos+n > (maxCellDataBytes-8)*8 {
+		appendBitRange(key[:], pos, src, start, n)
+		return
+	}
+	dst := key[pos/8:]
+	used := pos % 8
+	if n > 56 && used != 0 {
+		first := binary.BigEndian.Uint16(src[start/8:]) << (start & 7)
+		dst[0] |= byte(first >> (8 + used))
+		dst = dst[1:]
+		start += 8 - used
+		n -= 8 - used
+		used = 0
+	}
+	in := src[start/8:]
+	shift := start % 8
+	for n > 56 {
+		binary.BigEndian.PutUint64(dst, binary.BigEndian.Uint64(in)<<shift)
+		in = in[7:]
+		dst = dst[7:]
+		n -= 56
+	}
+	var word uint64
+	if len(in) >= 8 {
+		word = binary.BigEndian.Uint64(in)
+	} else {
+		word = loadShortWord(in)
+	}
+	word = word << shift >> ((-n) & 63) << ((-n - used) & 63)
+	if used != 0 {
+		word |= uint64(dst[0]) << 56
+	}
+	binary.BigEndian.PutUint64(dst, word)
+}
+
+func (it *DictIterator) nextRegular() bool {
+	// The value cursor holds the first pending node until Next yields
+	// a leaf. Later calls resume at the last saved fork.
+	if it.hasView || it.view.Value.cell == nil {
+		i := len(it.stack) - 1
+		if i < 0 {
+			return false
+		}
+		last := &it.stack[i]
+		it.stack = it.stack[:i]
+		pos := uint(last.pos)
+		parent := Slice{cell: last.parent, trace: last.trace, refStart: last.refStart, refEnd: last.refEnd}
+		edge := fixedDictBoundaryChild(pos, it.rev, it.invertFirst) ^ 1
+		if err := it.descend(&parent, pos, edge); err != nil {
+			it.fail(err)
+			return false
 		}
 	}
-	return false
+	for it.pos < it.keySz {
+		pos := it.pos
+		it.remember(&it.view.Value, pos)
+		edge := fixedDictBoundaryChild(pos, it.rev, it.invertFirst)
+		if err := it.descend(&it.view.Value, pos, edge); err != nil {
+			it.fail(err)
+			return false
+		}
+	}
+	it.setView()
+	return true
+}
+
+// All keys have the same size and borrow the same buffer until Reset.
+func (it *DictIterator) setView() {
+	it.current = DictItem{}
+	if it.view.Key.cell != &it.keyCell {
+		it.keyCell = Cell{data: it.key[:(it.pos+7)/8], bitsSz: uint16(it.keySz)}
+		it.view.Key = Slice{cell: &it.keyCell, bitEnd: uint16(it.keySz), forceCopyOnToCell: true}
+		it.hasView = true
+	}
+}
+
+// Each descent overwrites the next bit and clears the suffix of this
+// byte. Deeper bytes are replaced by the following labels or edges.
+func (it *DictIterator) descend(parent *Slice, pos uint, edge int) error {
+	var child *Cell
+	var trace *Trace
+	if parent.trace == nil && parent.cell.meta == nil {
+		child = parent.cell.refs[int(parent.refStart)+edge]
+		trace = child.Trace()
+	} else {
+		var err error
+		child, trace, err = parent.refAndTraceAt(edge)
+		if err != nil {
+			return err
+		}
+	}
+	if pos >= maxDictKeyBits {
+		return ErrNotFit1023
+	}
+	p := &it.key[pos/8]
+	*p = (*p & (0xff << (8 - pos%8))) | byte(edge)<<(7-pos%8)
+	it.pos = pos + 1
+	return it.push(child, it.keySz-pos-1, trace)
 }
 
 func (it *DictIterator) Item() DictItem {
@@ -225,16 +508,13 @@ func (it *DictIterator) Value() *Slice {
 	}
 	it.materializeValue()
 	return it.current.Value
-
 }
 
 func (it *DictIterator) materializeKey() {
 	if it.current.Key != nil {
 		return
 	}
-	var key Builder
-	it.view.Key.ToBuilderInto(&key)
-	it.current.Key = key.EndCell()
+	it.current.Key = ownedDictKey(it.view.Key.cell.data, it.keySz)
 }
 
 func (it *DictIterator) materializeValue() {
@@ -250,15 +530,15 @@ func (it *DictIterator) Reset() {
 		return
 	}
 	it.stack = it.stack[:0]
-	it.prefix = Builder{}
+	it.pos = 0
+	it.key = [maxCellDataBytes]byte{}
 	it.current = DictItem{}
 	it.view = DictItemView{}
 	it.keyCell = Cell{}
 	it.hasView = false
-	it.popNext = false
 	it.err = nil
 	if it.root != nil {
-		if err := it.push(it.root, it.keySz, true, it.trace); err != nil {
+		if err := it.push(it.root, it.keySz, it.trace); err != nil {
 			it.err = err
 		}
 	}
@@ -273,14 +553,33 @@ func (it *DictIterator) Err() error {
 	return it.err
 }
 
-func (it *DictIterator) push(root *Cell, remaining uint, rootLevel bool, trace *Trace) error {
+func (it *DictIterator) push(root *Cell, remaining uint, trace *Trace) error {
 	if it.budget != nil {
 		if err := it.budget.Visit(); err != nil {
 			return err
 		}
 	}
 
-	node, err := parseFixedDictNodeWithTrace(root, remaining, trace)
+	if trace == nil {
+		if n, end, ok := plainDictEdge(root, remaining, it.lenientForkShape); ok {
+			if it.pos+n > maxDictKeyBits {
+				return ErrNotFit1023
+			}
+			if n != 0 {
+				src, start, _ := dictLabelSource(root, n, end)
+				if n == remaining && n >= 72 {
+					writeDictKeyTail(it.key[:(it.keySz+7)/8], it.keySz, it.pos, src.data, uint(start))
+				} else {
+					appendBitRange(it.key[:], it.pos, src.data, uint(start), n)
+				}
+				it.pos += n
+			}
+			it.view.Value = Slice{cell: root, bitStart: uint16(end), bitEnd: root.bitsSz, refEnd: uint8(root.refsCount())}
+			return nil
+		}
+	}
+	var node fixedDictNode
+	err := node.load(root, remaining, trace)
 	if err != nil {
 		return err
 	}
@@ -293,34 +592,18 @@ func (it *DictIterator) push(root *Cell, remaining uint, rootLevel bool, trace *
 	if err = node.validateForkShape(remaining, it.lenientForkShape); err != nil {
 		return err
 	}
-	return it.pushNode(node, remaining, rootLevel)
+	return it.pushNode(node)
 }
 
-func (it *DictIterator) pushNode(node fixedDictNode, remaining uint, rootLevel bool) error {
-	before := it.prefix.BitsUsed()
-	label := node.labelSlice()
-	if err := it.prefix.storeSliceFromSlice(&label, node.labelLen); err != nil {
-		return err
+func (it *DictIterator) pushNode(node fixedDictNode) error {
+	if it.pos+node.labelLen > maxDictKeyBits {
+		return ErrNotFit1023
 	}
-
-	first, second := 0, 1
-	if rootLevel && it.invertFirst && node.labelLen == 0 {
-		first, second = 1, 0
-		if it.rev {
-			first, second = 0, 1
-		}
-	} else if it.rev {
-		first, second = 1, 0
+	if node.labelLen != 0 {
+		appendBitRange(it.key[:], it.pos, node.label.cell.data, uint(node.label.bitStart), node.labelLen)
+		it.pos += node.labelLen
 	}
-
-	it.stack = append(it.stack, dictIteratorFrame{
-		node:             node,
-		remaining:        remaining,
-		prefixBefore:     before,
-		prefixAfterLabel: it.prefix.BitsUsed(),
-		first:            first,
-		second:           second,
-	})
+	it.view.Value = node.loader
 	return nil
 }
 
@@ -331,14 +614,7 @@ func (it *DictIterator) pushNode(node fixedDictNode, remaining uint, rootLevel b
 // subtrees being visited, so a positioned iterator loads the same cells a
 // LookupNearestKey descent would.
 func newDictIteratorAt(root *Cell, keySz uint, key *Cell, rev, invertFirst, allowEq bool, walk dictWalk) (*DictIterator, error) {
-	it := &DictIterator{
-		root:             root,
-		keySz:            keySz,
-		rev:              rev,
-		invertFirst:      invertFirst,
-		lenientForkShape: walk.lenient,
-		trace:            CombineTraces(root.Trace(), walk.trace),
-	}
+	it := newDictCursor(root, keySz, rev, invertFirst, walk)
 	if root == nil {
 		return it, nil
 	}
@@ -346,12 +622,34 @@ func newDictIteratorAt(root *Cell, keySz uint, key *Cell, rev, invertFirst, allo
 		return nil, fmt.Errorf("incorrect key size")
 	}
 
-	it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
 	var target Slice
 	if err := key.BeginParseInto(&target); err != nil {
 		return nil, fmt.Errorf("failed to load key: %w", err)
 	}
-	if err := it.push(it.root, keySz, true, it.trace); err != nil {
+	if it.trace == nil && keySz != 0 && keySz <= maxDictKeyBits && target.BitsLeft() == keySz {
+		hit, ok := probeNearest(root, keySz, &target, !rev, allowEq, invertFirst, it.lenientForkShape, it)
+		if ok {
+			if hit.root == nil {
+				return it, nil
+			}
+			it.pos = uint(hit.pos)
+			appendBitRange(it.key[:], 0, target.cell.data, uint(target.bitStart), it.pos)
+			if hit.flip {
+				// Next will resume at the last pending fork, flipping its edge.
+				return it, nil
+			}
+			if hit.end != 0 {
+				it.view.Value = Slice{cell: hit.root, bitStart: hit.end, bitEnd: hit.root.bitsSz, refEnd: uint8(hit.root.refsCount())}
+				return it, nil
+			}
+			if err := it.push(hit.root, keySz-it.pos, nil); err != nil {
+				return nil, err
+			}
+			return it, nil
+		}
+		it.stack = it.stack[:0]
+	}
+	if err := it.push(it.root, keySz, it.trace); err != nil {
 		return nil, err
 	}
 	if err := it.seekFromTop(&target, allowEq); err != nil {
@@ -360,82 +658,55 @@ func newDictIteratorAt(root *Cell, keySz uint, key *Cell, rev, invertFirst, allo
 	return it, nil
 }
 
-// seekFromTop repositions an iterator whose stack holds exactly the root frame
+// seekFromTop repositions a newly opened iterator at its root
 // so Next yields the first key at-or-after target in iteration order (an exact
 // match is skipped when allowEq is false). The frames left on the stack mirror
 // what a plain walk would hold at that position, so Next continues seamlessly.
 func (it *DictIterator) seekFromTop(target *Slice, allowEq bool) error {
+	var before uint
 	for {
-		frame := &it.stack[len(it.stack)-1]
-		node := &frame.node
-
-		targetLabel := *target
-		if err := targetLabel.SkipBits(frame.prefixBefore); err != nil {
-			return err
-		}
-		matched, err := commonSlicePrefix(&node.label, &targetLabel, node.labelLen)
-		if err != nil {
-			return err
-		}
-		if matched < node.labelLen {
-			pos := frame.prefixBefore + matched
-			bit, err := node.label.BitAt(matched)
+		pos := it.pos
+		if pos != before {
+			// The label is already packed into the shared prefix. It need not
+			// be stored separately in every frame of every non-seeking iterator.
+			raw := Cell{data: it.key[:(it.pos+7)/8], bitsSz: uint16(pos)}
+			label := Slice{cell: &raw, bitStart: uint16(before), bitEnd: uint16(pos)}
+			rest := *target
+			rest.bitStart += uint16(before)
+			matched, err := commonSlicePrefix(&label, &rest, pos-before)
 			if err != nil {
 				return err
 			}
-			targetBit, err := target.BitAt(pos)
-			if err != nil {
-				return err
+			if matched < pos-before {
+				bit, err := label.BitAt(matched)
+				if err != nil {
+					return err
+				}
+				if int(bit) == fixedDictBoundaryChild(before+matched, it.rev, it.invertFirst) {
+					// The whole subtree comes before target.
+					it.view.Value = Slice{}
+				}
+				return nil
 			}
-			bitOrder := fixedDictOrderBit(uint8(bit), pos, it.invertFirst)
-			targetOrder := fixedDictOrderBit(uint8(targetBit), pos, it.invertFirst)
-			subtreeAfter := bitOrder > targetOrder
-			if it.rev {
-				subtreeAfter = bitOrder < targetOrder
-			}
-			if !subtreeAfter {
-				// every key of this subtree precedes target in iteration order
-				it.pop()
-			}
-			// otherwise the whole subtree follows target: enumerate it fully
-			return nil
 		}
-
-		if node.isLeaf(frame.remaining) {
-			// full label match at leaf depth means the exact target key
+		if pos == it.keySz {
 			if !allowEq {
-				it.pop()
+				it.view.Value = Slice{}
 			}
 			return nil
 		}
-
-		targetBit, err := target.BitAt(frame.prefixAfterLabel)
+		edge, err := target.BitAt(pos)
 		if err != nil {
 			return err
 		}
-		child := int(targetBit)
-		if child == frame.first {
-			frame.nextChild = 1
-		} else {
-			frame.nextChild = 2
+		if int(edge) == fixedDictBoundaryChild(pos, it.rev, it.invertFirst) {
+			it.remember(&it.view.Value, pos)
 		}
-		ref, childTrace, err := node.refAndTrace(child)
-		if err != nil {
+		if err = it.descend(&it.view.Value, pos, int(edge)); err != nil {
 			return err
 		}
-		if err = it.prefix.StoreUInt(uint64(child), 1); err != nil {
-			return err
-		}
-		if err = it.push(ref, node.nextKeyBits(frame.remaining), false, childTrace); err != nil {
-			return err
-		}
+		before = pos + 1
 	}
-}
-
-func (it *DictIterator) pop() {
-	last := len(it.stack) - 1
-	it.prefix.truncateBits(it.stack[last].prefixBefore)
-	it.stack = it.stack[:last]
 }
 
 func (it *DictIterator) fail(err error) {
@@ -444,9 +715,8 @@ func (it *DictIterator) fail(err error) {
 	it.view = DictItemView{}
 	it.keyCell = Cell{}
 	it.hasView = false
-	it.popNext = false
 	it.stack = it.stack[:0]
-	it.prefix.truncateBits(0)
+	it.pos = 0
 }
 
 func cloneSlice(s *Slice) *Slice {
@@ -554,7 +824,8 @@ func fixedDictCommonPrefix(root *Cell, keySz uint, limit uint, walk dictWalk) (*
 	if root == nil || limit == 0 {
 		return BeginCell().EndCell(), nil
 	}
-	node, err := parseFixedDictNodeWithTrace(root, keySz, root.Trace())
+	var node fixedDictNode
+	err := node.load(root, keySz, root.Trace())
 	if err != nil {
 		return nil, err
 	}
@@ -595,7 +866,7 @@ func fixedDictHasCommonPrefix(root *Cell, keySz uint, prefix *Cell, walk dictWal
 	return cellHasPrefix(common, prefix)
 }
 
-func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefix *Builder, rev bool, invertFirst bool, rootLevel bool, walk dictWalk, budget *DictWalkBudget) error {
+func emitFixedDictEntries(emit func(*Cell, Slice), root *Cell, remaining uint, prefix *Builder, rev bool, invertFirst bool, rootLevel bool, walk dictWalk, budget *DictWalkBudget) error {
 	if root == nil {
 		return nil
 	}
@@ -603,7 +874,8 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 		return err
 	}
 
-	node, err := parseFixedDictNodeWithTrace(root, remaining, root.Trace())
+	var node fixedDictNode
+	err := node.load(root, remaining, root.Trace())
 	if err != nil {
 		return err
 	}
@@ -627,10 +899,7 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 	}
 
 	if node.isLeaf(remaining) {
-		*items = append(*items, DictItem{
-			Key:   prefix.EndCell(),
-			Value: node.value(),
-		})
+		emit(prefix.EndCell(), node.loader)
 		return nil
 	}
 
@@ -650,7 +919,7 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 	if err != nil {
 		return err
 	}
-	if err = appendFixedDictEntries(items, firstRef, nextRemaining, prefix.MustStoreUInt(uint64(first), 1), rev, invertFirst, false, walk, budget); err != nil {
+	if err = emitFixedDictEntries(emit, firstRef, nextRemaining, prefix.MustStoreUInt(uint64(first), 1), rev, invertFirst, false, walk, budget); err != nil {
 		return err
 	}
 	prefix.truncateBits(afterLabel)
@@ -659,16 +928,50 @@ func appendFixedDictEntries(items *[]DictItem, root *Cell, remaining uint, prefi
 	if err != nil {
 		return err
 	}
-	return appendFixedDictEntries(items, secondRef, nextRemaining, prefix.MustStoreUInt(uint64(second), 1), rev, invertFirst, false, walk, budget)
+	return emitFixedDictEntries(emit, secondRef, nextRemaining, prefix.MustStoreUInt(uint64(second), 1), rev, invertFirst, false, walk, budget)
+}
+
+// Both raw and decomposed ranges own their keys. Reaching an unusual
+// subtree must not force a temporary raw range for the normal case.
+func collectFixedDictRange(root *Cell, keySz uint, rev, invertFirst bool, walk dictWalk, budget *DictWalkBudget, space int, emit func(*Cell, Slice)) error {
+	w := borrowedDictWalk{width: keySz, rev: rev, invertFirst: invertFirst, lenient: walk.lenient, budget: budget}
+	w.slow = func(c *Cell, remaining uint, prefix *Builder) error {
+		return emitFixedDictEntries(emit, c, remaining, prefix, rev, invertFirst, remaining == keySz, walk, budget)
+	}
+	// Keep newly materialized, reference-free keys separate from the
+	// value cursors. Limit the number of neighboring keys retained by any
+	// one output and skip the arena for short or nonresident results.
+	const group = 32
+	var keys dictBuildArena
+	w.emit = func(key []byte, v Slice) error {
+		if space >= group && len(keys.cells) == cap(keys.cells) {
+			keys = *newDictBuildArena(group, group*len(key))
+		}
+		space--
+		dst, data := keys.take(len(key))
+		if dst == nil {
+			dst = ownedDictKey(key, keySz)
+		} else {
+			dst.data = data
+			dst.bitsSz = uint16(keySz)
+			copy(dst.data, key)
+			finishOrdinaryLeaf(dst)
+		}
+		emit(dst, v)
+		return nil
+	}
+	return w.collect(root)
 }
 
 func fixedDictRange(root *Cell, keySz uint, rev bool, invertFirst bool, walk dictWalk, budget *DictWalkBudget) ([]DictItem, error) {
 	if root == nil {
 		return []DictItem{}, nil
 	}
-
-	items := make([]DictItem, 0)
-	if err := appendFixedDictEntries(&items, root, keySz, BeginCell(), rev, invertFirst, true, walk, budget); err != nil {
+	items := make([]DictItem, 0, dictRangeCapacity(root, keySz, budget))
+	err := collectFixedDictRange(root, keySz, rev, invertFirst, walk, budget, cap(items), func(key *Cell, v Slice) {
+		items = append(items, DictItem{Key: key, Value: &v})
+	})
+	if err != nil {
 		return nil, err
 	}
 	return items, nil
@@ -686,10 +989,26 @@ func fixedDictLookupNearest(root *Cell, keySz uint, key *Cell, fetchNext bool, a
 	if err := key.BeginParseInto(&target); err != nil {
 		return nil, nil, fmt.Errorf("failed to load key: %w", err)
 	}
-	return fixedDictLookupNearestSlice(root, keySz, &target, fetchNext, allowEq, invertFirst, walk)
+	return fixedDictLookupNearestSlice(root, keySz, &target, key, fetchNext, allowEq, invertFirst, walk)
 }
 
-func fixedDictLookupNearestSlice(root *Cell, keySz uint, target *Slice, fetchNext bool, allowEq bool, invertFirst bool, walk dictWalk) (*Cell, *Slice, error) {
+// On an exact match, copy the complete key and its precomputed hash.
+// Flags exclude refs, special and lazy cells. Traces and views have
+// metadata, and the synthetic cells used by iterators have no hash.
+func canCopyDictKey(input *Cell, target *Slice) bool {
+	return input != nil && target.cell == input && input.flags == 0 && input.depth0 == 0 && input.meta == nil && input.hash0 != (Hash{})
+}
+
+// copyDictKey copies a plain key accepted by canCopyDictKey. Keep the
+// result independent of the query's backing allocation and the value DAG.
+func copyDictKey(input *Cell) *Cell {
+	key := newCellWithData(len(input.data))
+	copy(key.data, input.data)
+	key.bitsSz, key.typ, key.hash0 = input.bitsSz, input.typ, input.hash0
+	return key
+}
+
+func fixedDictLookupNearestSlice(root *Cell, keySz uint, target *Slice, input *Cell, fetchNext bool, allowEq bool, invertFirst bool, walk dictWalk) (*Cell, *Slice, error) {
 	if root == nil {
 		return nil, nil, ErrNoSuchKeyInDict
 	}
@@ -698,164 +1017,159 @@ func fixedDictLookupNearestSlice(root *Cell, keySz uint, target *Slice, fetchNex
 	}
 
 	walk.trace = CombineTraces(root.Trace(), walk.trace)
-	item, ok, err := fixedDictLookupNearestNode(root, keySz, BeginCell(), target, fetchNext, allowEq, invertFirst, walk)
+	if walk.trace == nil && walk.resolver == nil && keySz != 0 && keySz <= maxDictKeyBits {
+		if hit, ok := probeNearest(root, keySz, target, fetchNext, allowEq, invertFirst, walk.lenient, nil); ok {
+			if hit.root == nil {
+				return nil, nil, ErrNoSuchKeyInDict
+			}
+			// Snapshot an exact match without recomputing its hash.
+			if hit.end != 0 && canCopyDictKey(input, target) {
+				return copyDictKey(input), &Slice{cell: hit.root, bitStart: hit.end, bitEnd: hit.root.bitsSz, refEnd: uint8(hit.root.refsCount())}, nil
+			}
+			if key, value, ok := hit.materialize(keySz, target, !fetchNext, invertFirst, walk.lenient); ok {
+				return key, value, nil
+			}
+		}
+	}
+	// Before the first differing bit every chosen edge belongs to target.
+	// The closest alternative is the last fork whose other edge lies in the
+	// requested direction. Save the parent, not the child: asking for a child
+	// trace may be observable, and is only needed if the search backtracks.
+	var alternate Slice
+	var alternatePos uint
+	var alternateEdge int
+	var prefix Builder
+	remaining := keySz
+	var data []byte
+	if keySz != 0 {
+		data = target.cell.data
+	}
+	start := uint(target.bitStart)
+	for {
+		pos := keySz - remaining
+		if walk.trace == nil && remaining != 0 && root.flags&(cellFlagSpecial|cellFlagLazy) == 0 &&
+			root.meta == nil && isEmptyLabelDictFork(root, walk.lenient) {
+			bit := start + pos
+			edge := int(data[bit/8] >> (7 - bit%8) & 1)
+			if edge == fixedDictBoundaryChild(pos, !fetchNext, invertFirst) {
+				alternate = Slice{cell: root, refEnd: uint8(root.refsCount())}
+				alternatePos, alternateEdge = pos, edge^1
+			}
+			root = root.refs[edge]
+			walk.trace = root.Trace()
+			remaining--
+			continue
+		}
+
+		var node fixedDictNode
+		err := node.load(root, remaining, walk.trace)
+		if err != nil {
+			return nil, nil, err
+		}
+		// A boundary restart at this node repeats the load charge and library
+		// resolution, but reuses an already loaded lazy cell.
+		root = node.cell
+		if err = node.resolveIfSpecial(remaining, walk.trace, walk.resolver); err != nil {
+			return nil, nil, err
+		}
+		if err = node.rejectSpecial("dict"); err != nil {
+			return nil, nil, err
+		}
+		if err = node.validateForkShape(remaining, walk.lenient); err != nil {
+			return nil, nil, err
+		}
+		if node.labelLen != 0 {
+			rest := *target
+			rest.bitStart += uint16(pos)
+			matched, err := commonSlicePrefix(&node.label, &rest, node.labelLen)
+			if err != nil {
+				return nil, nil, err
+			}
+			if matched < node.labelLen {
+				bit, err := node.label.BitAt(matched)
+				if err != nil {
+					return nil, nil, err
+				}
+				if int(bit) == fixedDictBoundaryChild(pos+matched, fetchNext, invertFirst) {
+					if err = prefix.storeBitRange(data, start, pos); err != nil {
+						return nil, nil, err
+					}
+					return fixedDictBoundary(root, remaining, &prefix, !fetchNext, invertFirst, walk)
+				}
+				break
+			}
+			pos += node.labelLen
+		}
+		if node.isLeaf(remaining) {
+			if !allowEq {
+				break
+			}
+			if err = prefix.storeBitRange(data, start, keySz); err != nil {
+				return nil, nil, err
+			}
+			return prefix.EndCell(), node.value(), nil
+		}
+		bit := start + pos
+		edge := int(data[bit/8] >> (7 - bit%8) & 1)
+		if edge == fixedDictBoundaryChild(pos, !fetchNext, invertFirst) {
+			alternate = node.loader
+			alternatePos, alternateEdge = pos, edge^1
+		}
+		root, walk.trace, err = node.refAndTrace(edge)
+		if err != nil {
+			return nil, nil, err
+		}
+		remaining = node.nextKeyBits(remaining)
+	}
+	if alternate.cell == nil {
+		return nil, nil, ErrNoSuchKeyInDict
+	}
+	var err error
+	root, walk.trace, err = alternate.refAndTraceAt(alternateEdge)
 	if err != nil {
 		return nil, nil, err
 	}
-	if !ok {
-		return nil, nil, ErrNoSuchKeyInDict
+	if err = prefix.storeBitRange(data, start, alternatePos); err != nil {
+		return nil, nil, err
 	}
-	return item.Key, item.Value, nil
+	if err = prefix.StoreBoolBit(alternateEdge != 0); err != nil {
+		return nil, nil, err
+	}
+	return fixedDictBoundary(root, keySz-alternatePos-1, &prefix, !fetchNext, invertFirst, walk)
 }
 
-func fixedDictLookupNearestNode(root *Cell, remaining uint, prefix *Builder, target *Slice, fetchNext bool, allowEq bool, invertFirst bool, walk dictWalk) (DictItem, bool, error) {
-	saved := prefix.BitsUsed()
-	defer prefix.truncateBits(saved)
-
-	node, err := parseFixedDictNodeWithTrace(root, remaining, walk.trace)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-
-	// A label mismatch can restart at this root to find its boundary key.
-	// Keep the loaded cell before special resolution so that restart preserves
-	// library resolution and trace charges, but does not repeat lazy I/O.
-	root = node.cell
-
-	if err = node.resolveIfSpecial(remaining, walk.trace, walk.resolver); err != nil {
-		return DictItem{}, false, err
-	}
-	if err = node.rejectSpecial("dict"); err != nil {
-		return DictItem{}, false, err
-	}
-	if err = node.validateForkShape(remaining, walk.lenient); err != nil {
-		return DictItem{}, false, err
-	}
-	targetLabel := *target
-	if err = targetLabel.SkipBits(saved); err != nil {
-		return DictItem{}, false, err
-	}
-	matched, err := commonSlicePrefix(&node.label, &targetLabel, node.labelLen)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-	if matched < node.labelLen {
-		pos := saved + matched
-		bit, err := node.label.BitAt(matched)
+func fixedDictBoundary(root *Cell, remaining uint, prefix *Builder, max bool, invertFirst bool, walk dictWalk) (*Cell, *Slice, error) {
+	for {
+		var node fixedDictNode
+		err := node.load(root, remaining, walk.trace)
 		if err != nil {
-			return DictItem{}, false, err
+			return nil, nil, err
 		}
-		targetBit, err := target.BitAt(pos)
+		if err = node.resolveIfSpecial(remaining, walk.trace, walk.resolver); err != nil {
+			return nil, nil, err
+		}
+		if err = node.rejectSpecial("dict"); err != nil {
+			return nil, nil, err
+		}
+		if err = node.validateForkShape(remaining, walk.lenient); err != nil {
+			return nil, nil, err
+		}
+		if err = prefix.storeSliceFromSlice(&node.label, node.labelLen); err != nil {
+			return nil, nil, err
+		}
+		if node.isLeaf(remaining) {
+			return prefix.EndCell(), node.value(), nil
+		}
+		edge := fixedDictBoundaryChild(prefix.BitsUsed(), max, invertFirst)
+		root, walk.trace, err = node.refAndTrace(edge)
 		if err != nil {
-			return DictItem{}, false, err
+			return nil, nil, err
 		}
-
-		bitOrder := fixedDictOrderBit(uint8(bit), pos, invertFirst)
-		targetOrder := fixedDictOrderBit(uint8(targetBit), pos, invertFirst)
-		if fetchNext && bitOrder > targetOrder {
-			return fixedDictBoundary(root, remaining, prefix, false, invertFirst, walk)
+		if err = prefix.StoreBoolBit(edge != 0); err != nil {
+			return nil, nil, err
 		}
-		if !fetchNext && bitOrder < targetOrder {
-			return fixedDictBoundary(root, remaining, prefix, true, invertFirst, walk)
-		}
-		return DictItem{}, false, nil
+		remaining = node.nextKeyBits(remaining)
 	}
-
-	label := node.labelSlice()
-	if err = prefix.storeSliceFromSlice(&label, node.labelLen); err != nil {
-		return DictItem{}, false, err
-	}
-	if node.isLeaf(remaining) {
-		if allowEq {
-			return DictItem{Key: prefix.EndCell(), Value: node.value()}, true, nil
-		}
-		return DictItem{}, false, nil
-	}
-
-	pos := prefix.BitsUsed()
-	if pos >= target.BitsLeft() {
-		return DictItem{}, false, fmt.Errorf("target key is shorter than dictionary key")
-	}
-	targetBitValue, err := target.BitAt(pos)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-	targetBit := int(targetBitValue)
-	nextRemaining := node.nextKeyBits(remaining)
-	firstRef, firstTrace, err := node.refAndTrace(targetBit)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-	if err = prefix.StoreUInt(uint64(targetBit), 1); err != nil {
-		return DictItem{}, false, err
-	}
-	walk.trace = firstTrace
-	item, ok, err := fixedDictLookupNearestNode(firstRef, nextRemaining, prefix, target, fetchNext, allowEq, invertFirst, walk)
-	if err != nil || ok {
-		return item, ok, err
-	}
-	prefix.truncateBits(pos)
-
-	second := targetBit ^ 1
-	firstOrder := fixedDictOrderBit(uint8(targetBit), pos, invertFirst)
-	secondOrder := fixedDictOrderBit(uint8(second), pos, invertFirst)
-	if (fetchNext && secondOrder > firstOrder) || (!fetchNext && secondOrder < firstOrder) {
-		secondRef, secondTrace, err := node.refAndTrace(second)
-		if err != nil {
-			return DictItem{}, false, err
-		}
-		if err = prefix.StoreUInt(uint64(second), 1); err != nil {
-			return DictItem{}, false, err
-		}
-		walk.trace = secondTrace
-		return fixedDictBoundary(secondRef, nextRemaining, prefix, !fetchNext, invertFirst, walk)
-	}
-	return DictItem{}, false, nil
-}
-
-func fixedDictBoundary(root *Cell, remaining uint, prefix *Builder, max bool, invertFirst bool, walk dictWalk) (DictItem, bool, error) {
-	saved := prefix.BitsUsed()
-	defer prefix.truncateBits(saved)
-
-	node, err := parseFixedDictNodeWithTrace(root, remaining, walk.trace)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-	if err = node.resolveIfSpecial(remaining, walk.trace, walk.resolver); err != nil {
-		return DictItem{}, false, err
-	}
-	if err = node.rejectSpecial("dict"); err != nil {
-		return DictItem{}, false, err
-	}
-	if err = node.validateForkShape(remaining, walk.lenient); err != nil {
-		return DictItem{}, false, err
-	}
-
-	nodeLabel := node.labelSlice()
-	if err = prefix.storeSliceFromSlice(&nodeLabel, node.labelLen); err != nil {
-		return DictItem{}, false, err
-	}
-	if node.isLeaf(remaining) {
-		return DictItem{Key: prefix.EndCell(), Value: node.value()}, true, nil
-	}
-
-	refIdx := fixedDictBoundaryChild(prefix.BitsUsed(), max, invertFirst)
-	ref, childTrace, err := node.refAndTrace(refIdx)
-	if err != nil {
-		return DictItem{}, false, err
-	}
-	if err = prefix.StoreUInt(uint64(refIdx), 1); err != nil {
-		return DictItem{}, false, err
-	}
-	walk.trace = childTrace
-	return fixedDictBoundary(ref, node.nextKeyBits(remaining), prefix, max, invertFirst, walk)
-}
-
-func fixedDictOrderBit(bit uint8, pos uint, invertFirst bool) uint8 {
-	if invertFirst && pos == 0 {
-		return bit ^ 1
-	}
-	return bit
 }
 
 func fixedDictBoundaryChild(pos uint, max bool, invertFirst bool) int {
@@ -924,7 +1238,8 @@ func filterFixedDictNode(root *Cell, remaining uint, state *fixedDictFilterState
 		return nil, count != 0, nil
 	}
 
-	node, err := parseFixedDictNodeWithTrace(root, remaining, root.Trace())
+	var node fixedDictNode
+	err := node.load(root, remaining, root.Trace())
 	if err != nil {
 		return nil, false, err
 	}
@@ -938,15 +1253,12 @@ func filterFixedDictNode(root *Cell, remaining uint, state *fixedDictFilterState
 		return nil, false, err
 	}
 
-	saved := state.prefix.BitsUsed()
-	defer state.prefix.truncateBits(saved)
-	label := node.labelSlice()
-	if err = state.prefix.storeSliceFromSlice(&label, node.labelLen); err != nil {
+	if err = node.appendPrefix(&state.prefix, remaining); err != nil {
 		return nil, false, err
 	}
 
 	if node.isLeaf(remaining) {
-		action, err := state.fn(node.value(), state.prefix.EndCell())
+		action, err := state.fn(node.value(), state.prefix.filterKey())
 		if err != nil {
 			return nil, false, err
 		}
@@ -974,7 +1286,7 @@ func filterFixedDictNode(root *Cell, remaining uint, state *fixedDictFilterState
 	if err != nil {
 		return nil, false, err
 	}
-	if err = state.prefix.StoreUInt(0, 1); err != nil {
+	if err = state.prefix.setDictBranch(afterLabel, 0); err != nil {
 		return nil, false, err
 	}
 	newLeft, leftChanged, err := filterFixedDictNode(left, childRemaining, state)
@@ -982,12 +1294,11 @@ func filterFixedDictNode(root *Cell, remaining uint, state *fixedDictFilterState
 		return nil, false, err
 	}
 
-	state.prefix.truncateBits(afterLabel)
 	right, err := node.ref(1)
 	if err != nil {
 		return nil, false, err
 	}
-	if err = state.prefix.StoreUInt(1, 1); err != nil {
+	if err = state.prefix.setDictBranch(afterLabel, 1); err != nil {
 		return nil, false, err
 	}
 	newRight, rightChanged, err := filterFixedDictNode(right, childRemaining, state)
@@ -1048,7 +1359,7 @@ func (c *Slice) CountInlineDictLeaves(keySz uint) (int, error) {
 	}
 
 	view := *c
-	labelLen, _, err := readLabelView(keySz, &view)
+	labelLen, err := skipDictLabel(keySz, &view)
 	if err != nil {
 		return 0, err
 	}
@@ -1080,26 +1391,71 @@ func (c *Slice) CountInlineDictLeaves(keySz uint) (int, error) {
 // value (extra included for augmented dicts) to fn, without building key
 // cells. fn returns false to stop the walk early.
 func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value Slice) (bool, error)) (bool, error) {
-	var view Slice
-	length, end, ok := dictValueOffset(branch, remaining)
-	if ok {
-		view = Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())}
-	} else {
-		node, err := parseFixedDictNode(branch, remaining)
-		if err != nil {
-			return false, err
-		}
-		if err = node.rejectSpecial("dict"); err != nil {
-			return false, err
-		}
-		length, view = node.labelLen, node.loader
+	// Only save pending right subtrees. Return immediately on a
+	// stopped callback, even when there are more siblings on the stack.
+	if remaining > maxDictKeyBits {
+		return forEachDictLeafValueSlow(branch, remaining, fn)
 	}
-	if length == remaining {
-		return fn(view)
+	var right [16]*Cell
+	var widths [16]uint16
+	depth := 0
+	for {
+		var n, end uint
+		var ok bool
+		if branch.flags&(cellFlagLazy|cellFlagSpecial) == 0 && branch.meta == nil && branch.bitsSz >= 2 {
+			first := branch.data[0]
+			if first < 0x40 {
+				end = 2
+				ok = true
+			} else if first&0xc0 == 0x80 && len(branch.data) >= 2 {
+				n, end = longDictEdge(branch.data, remaining)
+				ok = n <= remaining && end <= uint(branch.bitsSz)
+			} else if first < 0x7f {
+				n = uint(bits.LeadingZeros8(^(first << 1)))
+				end = 2 + 2*n
+				ok = n <= remaining && end <= uint(branch.bitsSz)
+			} else {
+				n, end, ok = dictLabelBounds(branch.data, uint(branch.bitsSz), remaining)
+			}
+			ok = ok && (n == remaining || branch.refsCount() >= 2)
+		}
+		if ok && n < remaining && depth < len(right) {
+			remaining -= n + 1
+			right[depth], widths[depth] = branch.refs[1], uint16(remaining)
+			depth++
+			branch = branch.refs[0]
+			continue
+		}
+		var cont bool
+		var err error
+		if ok && n == remaining {
+			cont, err = fn(Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: uint8(branch.refsCount())})
+		} else {
+			cont, err = forEachDictLeafValueSlow(branch, remaining, fn)
+		}
+		if err != nil || !cont || depth == 0 {
+			return cont, err
+		}
+		depth--
+		branch, remaining = right[depth], uint(widths[depth])
+	}
+}
+
+func forEachDictLeafValueSlow(branch *Cell, remaining uint, fn func(value Slice) (bool, error)) (bool, error) {
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
+	if err != nil {
+		return false, err
+	}
+	if err = node.rejectSpecial("dict"); err != nil {
+		return false, err
+	}
+	if node.isLeaf(remaining) {
+		return fn(node.loader)
 	}
 
-	childRemaining := remaining - length - 1
-	left, err := view.peekRefCellAt(0)
+	childRemaining := node.nextKeyBits(remaining)
+	left, err := node.ref(0)
 	if err != nil {
 		return false, err
 	}
@@ -1107,7 +1463,7 @@ func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value Slice) (bo
 	if err != nil || !cont {
 		return cont, err
 	}
-	right, err := view.peekRefCellAt(1)
+	right, err := node.ref(1)
 	if err != nil {
 		return false, err
 	}
@@ -1115,28 +1471,117 @@ func forEachDictLeafValue(branch *Cell, remaining uint, fn func(value Slice) (bo
 }
 
 func countFixedDictLeaves(root *Cell, remaining uint) (int, error) {
-	if length, _, ok := dictValueOffset(root, remaining); ok {
-		if length == remaining {
-			return 1, nil
-		}
-		if root.refsCount() >= 2 {
-			next := remaining - length - 1
-			left, err := countFixedDictLeaves(root.refs[0], next)
-			if err != nil {
-				return 0, err
-			}
-			right, err := countFixedDictLeaves(root.refs[1], next)
-			if err != nil {
-				return 0, err
-			}
-			return left + right, nil
-		}
-	}
-	return countFixedDictLeavesGeneric(root, remaining)
+	return countDictLeaves(root, remaining, 0)
 }
 
-func countFixedDictLeavesGeneric(root *Cell, remaining uint) (int, error) {
-	node, err := parseFixedDictNode(root, remaining)
+// A bounded capacity probe never invokes a loader or spends the budget.
+// A full binary tree with n leaves requires 2*n-1 visits. Bound the probe
+// even for a graph where many logical paths lead to one cell.
+func dictRangeCapacity(root *Cell, width uint, budget *DictWalkBudget) int {
+	if root == nil || width > maxDictKeyBits || budget == nil || *budget <= 0 {
+		return 0
+	}
+	limit := min(16384, 1+(int(*budget)-1)/2)
+	n, _ := countDictLeaves(root, width, limit)
+	return n
+}
+
+// shortLabelRun counts the unary length of a nonempty short label
+// whose terminator fits in the first byte (0x40 <= first < 0x7f).
+// The common prefixes 010 and 0110 encode lengths one and two.
+func shortLabelRun(first byte) uint {
+	if first < 0x60 {
+		return 1
+	}
+	if first < 0x70 {
+		return 2
+	}
+	return uint(bits.LeadingZeros8(^(first << 1)))
+}
+
+// A zero limit enables the complete count, including the general parser.
+func countDictLeaves(root *Cell, remaining uint, limit int) (int, error) {
+	if remaining > maxDictKeyBits {
+		return countFixedDictLeavesSlow(root, remaining)
+	}
+	// A binary trie with m forks has m+1 leaves. Only pending right
+	// children need space. Defer unusual subtrees to the traced parser.
+	var right [16]*Cell
+	var width [16]uint16
+	// Each additional fork consumes one leaf slot. In a bounded
+	// probe zero means the next leaf would exceed the limit. The
+	// unlimited count starts at zero and grows towards negative values.
+	depth, free := uint(0), limit
+	for {
+		var n uint
+		flags := root.flags
+		if flags&(cellFlagLazy|cellFlagSpecial) != 0 || root.meta != nil || root.bitsSz < 2 {
+			goto other
+		}
+		if first := root.data[0]; first >= 0x40 {
+			if first&0xc0 == 0x80 && len(root.data) >= 2 {
+				w := uint(bits.Len(remaining))
+				n = uint(binary.BigEndian.Uint16(root.data)&0x3fff) >> ((14 - w) & 15)
+				// A complete long suffix ends the branch here.
+				if n == remaining && n+w+2 <= uint(root.bitsSz) {
+					goto pop
+				}
+				if n > remaining || n+w+2 > uint(root.bitsSz) {
+					goto other
+				}
+			} else if first < 0x7f {
+				n = shortLabelRun(first)
+				if n > remaining || 2+n*2 > uint(root.bitsSz) {
+					goto other
+				}
+			} else {
+				var ok bool
+				n, _, ok = dictLabelBounds(root.data, uint(root.bitsSz), remaining)
+				if !ok {
+					goto other
+				}
+			}
+		}
+		if n == remaining {
+			goto pop
+		}
+		// The lazy flag has already been excluded, so the high bits
+		// count references. A fork needs both children.
+		if flags < (2<<cellFlagRefsNumShift) || depth >= uint(len(right)) {
+			goto other
+		}
+		remaining -= n + 1
+		right[depth], width[depth] = root.refs[1], uint16(remaining)
+		depth++
+		free--
+		if free == 0 {
+			return 0, nil
+		}
+		root = root.refs[0]
+		continue
+	other:
+		if limit != 0 {
+			return 0, nil
+		}
+		{
+			sub, err := countFixedDictLeavesSlow(root, remaining)
+			if err != nil {
+				return 0, err
+			}
+			free -= sub - 1
+		}
+	pop:
+		if depth == 0 {
+			return limit - free + 1, nil
+		}
+		depth--
+		root, remaining = right[depth], uint(width[depth])
+	}
+}
+
+func countFixedDictLeavesSlow(root *Cell, remaining uint) (int, error) {
+	var node fixedDictNode
+	err := node.load(root, remaining, root.Trace())
 	if err != nil {
 		return 0, err
 	}
@@ -1170,7 +1615,24 @@ func countFixedDictLeavesGeneric(root *Cell, remaining uint) (int, error) {
 // countFixedDictLeavesResolved counts leaves like countFixedDictLeaves, but
 // resolves special nodes through the walk and validates every fork shape.
 func countFixedDictLeavesResolved(root *Cell, remaining uint, walk dictWalk) (int, error) {
-	node, err := parseFixedDictNodeWithTrace(root, remaining, root.Trace())
+	if n, _, ok := plainDictEdge(root, remaining, walk.lenient); ok {
+		if n == remaining {
+			return 1, nil
+		}
+		next := remaining - n - 1
+		a, err := countFixedDictLeavesResolved(root.refs[0], next, walk)
+		if err != nil {
+			return 0, err
+		}
+		b, err := countFixedDictLeavesResolved(root.refs[1], next, walk)
+		if err != nil {
+			return 0, err
+		}
+		return a + b, nil
+	}
+
+	var node fixedDictNode
+	err := node.load(root, remaining, root.Trace())
 	if err != nil {
 		return 0, err
 	}
@@ -1207,34 +1669,80 @@ func countFixedDictLeavesResolved(root *Cell, remaining uint, walk dictWalk) (in
 	return leftCount + rightCount, nil
 }
 
-func forEachPlainDictRefValue(branch *Cell, remaining uint, fn func(value *Cell) error, resolver DictSpecialResolver) (int, error) {
-	if length, end, ok := dictValueOffset(branch, remaining); ok && end == uint(branch.bitsSz) {
-		if length == remaining && branch.refsCount() == 1 {
+func forEachPlainDictRefValue(branch *Cell, remaining uint, fn func(*Cell) error, resolver DictSpecialResolver) (int, error) {
+	if remaining > maxDictKeyBits {
+		return forEachPlainDictRefValueSlow(branch, remaining, fn, resolver)
+	}
+	// A reference-only trie has no payload bits after any label.
+	// Keep the deferred right edges on the stack. Hand deeper or
+	// nonresident subtrees to the traced parser before any callback.
+	var right [16]*Cell
+	var widths [16]uint16
+	depth, count := 0, 0
+	for {
+		var n, end uint
+		if branch.meta != nil || branch.flags&(cellFlagLazy|cellFlagSpecial) != 0 || branch.bitsSz < 2 {
+			goto other
+		}
+		if first := branch.data[0]; first < 0x40 {
+			end = 2
+		} else if first&0xc0 == 0x80 && len(branch.data) >= 2 {
+			width := uint(bits.Len(remaining))
+			n = uint(binary.BigEndian.Uint16(branch.data)&0x3fff) >> ((14 - width) & 15)
+			end = n + 2 + width
+		} else if first < 0x7f {
+			n = shortLabelRun(first)
+			end = 2 + 2*n
+		} else {
+			var ok bool
+			n, end, ok = dictLabelBounds(branch.data, uint(branch.bitsSz), remaining)
+			if !ok {
+				goto other
+			}
+		}
+		if end != uint(branch.bitsSz) {
+			goto other
+		}
+		if n == remaining {
+			if branch.refsCount() != 1 {
+				goto other
+			}
 			if fn != nil {
 				if err := fn(branch.refs[0]); err != nil {
 					return 0, err
 				}
 			}
-			return 1, nil
+			count++
+			goto pop
 		}
-		if length < remaining && branch.refsCount() == 2 {
-			next := remaining - length - 1
-			left, err := forEachPlainDictRefValue(branch.refs[0], next, fn, resolver)
+		if n > remaining || branch.refsCount() != 2 || depth == len(right) {
+			goto other
+		}
+		remaining -= n + 1
+		right[depth], widths[depth] = branch.refs[1], uint16(remaining)
+		depth++
+		branch = branch.refs[0]
+		continue
+	other:
+		{
+			part, err := forEachPlainDictRefValueSlow(branch, remaining, fn, resolver)
 			if err != nil {
 				return 0, err
 			}
-			right, err := forEachPlainDictRefValue(branch.refs[1], next, fn, resolver)
-			if err != nil {
-				return 0, err
-			}
-			return left + right, nil
+			count += part
 		}
+	pop:
+		if depth == 0 {
+			return count, nil
+		}
+		depth--
+		branch, remaining = right[depth], uint(widths[depth])
 	}
-	return forEachPlainDictRefValueGeneric(branch, remaining, fn, resolver)
 }
 
-func forEachPlainDictRefValueGeneric(branch *Cell, remaining uint, fn func(value *Cell) error, resolver DictSpecialResolver) (int, error) {
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
+func forEachPlainDictRefValueSlow(branch *Cell, remaining uint, fn func(value *Cell) error, resolver DictSpecialResolver) (int, error) {
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
 	if err != nil {
 		return 0, err
 	}
@@ -1289,7 +1797,8 @@ func forEachPlainDictRefValueGeneric(branch *Cell, remaining uint, fn func(value
 
 func mergeFixedDictSurvivor(parent fixedDictNode, edge uint64, survivor *Cell, remaining uint, trace *Trace) (*Cell, error) {
 	childRemaining := parent.nextKeyBits(remaining)
-	child, err := parseFixedDictNode(survivor, childRemaining)
+	var child fixedDictNode
+	err := child.load(survivor, childRemaining, survivor.Trace())
 	if err != nil {
 		return nil, err
 	}
@@ -1303,7 +1812,8 @@ func mergeFixedDictSurvivor(parent fixedDictNode, edge uint64, survivor *Cell, r
 // resolves a special survivor through the walk and validates its fork shape.
 func mergeFixedDictSurvivorResolved(parent fixedDictNode, edge uint64, survivor *Cell, remaining uint, walk dictWalk) (*Cell, error) {
 	childRemaining := parent.nextKeyBits(remaining)
-	child, err := parseFixedDictNodeWithTrace(survivor, childRemaining, survivor.Trace())
+	var child fixedDictNode
+	err := child.load(survivor, childRemaining, survivor.Trace())
 	if err != nil {
 		return nil, err
 	}
@@ -1376,7 +1886,8 @@ func extractPrefixSubdictRootSlice(root *Cell, keySz uint, prefix Slice, removeP
 		if branch == nil {
 			return nil, true, nil
 		}
-		node, err := parseFixedDictNodeWithTrace(branch, keySz-consumed, branch.Trace())
+		var node fixedDictNode
+		err := node.load(branch, keySz-consumed, branch.Trace())
 		if err != nil {
 			return nil, false, err
 		}
@@ -1457,4 +1968,48 @@ func extractPrefixSubdictRootSlice(root *Cell, keySz uint, prefix Slice, removeP
 		subdict, err := storeDictNodeTraced(suffix, &payload, keySz-prefixLen, walk.trace)
 		return subdict, true, err
 	}
+}
+
+// The two child descents share one private key buffer. Starting the
+// next branch replaces the direction and clears the rest of that byte.
+// Every subsequent label overwrites the bytes below the new prefix.
+func (b *Builder) setDictBranch(pos, bit uint) error {
+	if pos >= maxDictKeyBits {
+		return ErrNotFit1023
+	}
+	q := &b.data[pos/8]
+	shift := 7 - (pos & 7)
+	*q = (*q & (0xfe << shift)) | byte(bit)<<shift
+	b.bitsSz = pos + 1
+	return nil
+}
+
+// A sibling starts at its parent's prefix and replaces everything below.
+// The restart happens just before descent, so neither the leaf nor an
+// early return has to restore the builder while unwinding.
+func (n *fixedDictNode) appendPrefix(b *Builder, remaining uint) error {
+	size := n.labelLen
+	if size == 0 {
+		return nil
+	}
+	width := b.bitsSz + size
+	if width > maxDictKeyBits {
+		return ErrNotFit1023
+	}
+	src, start := n.label.cell.data, uint(n.label.bitStart)
+	if size <= 3 && start+size <= 8 && (b.bitsSz&7)+size <= 8 {
+		bits := (src[0] << start) & (0xff << ((-size) & 7))
+		p := &b.data[b.bitsSz/8]
+		*p = *p&(^(byte(0xff) >> (b.bitsSz & 7))) | bits>>(b.bitsSz&7)
+	} else if size == remaining && size >= 72 {
+		writeDictKeyTail(b.data[:(width+7)/8], width, b.bitsSz, src, start)
+	} else {
+		appendBitRange(b.data[:], b.bitsSz, src, start, size)
+	}
+	b.bitsSz = width
+	return nil
+}
+
+func (b *Builder) filterKey() *Cell {
+	return ownedDictKey(b.data[:b.usedBytes()], b.bitsSz)
 }

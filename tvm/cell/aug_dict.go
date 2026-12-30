@@ -406,7 +406,6 @@ func newAugDictIteratorInline(loader *Slice, keySz uint, aug Augmentation, skipV
 
 	node := fixedDictNode{
 		cell:     body.cell,
-		refView:  newCellRefView(body.cell),
 		loader:   body,
 		label:    label,
 		labelLen: labelLen,
@@ -417,7 +416,7 @@ func newAugDictIteratorInline(loader *Slice, keySz uint, aug Augmentation, skipV
 
 	it := &DictIterator{keySz: keySz, rev: rev, invertFirst: invertFirst, lenientForkShape: true}
 	it.stack = make([]dictIteratorFrame, 0, min(int(keySz)+1, dictIteratorInitialStackDepth))
-	if err = it.pushNode(node, keySz, true); err != nil {
+	if err = it.pushNode(node); err != nil {
 		return nil, nil, err
 	}
 	return it, &AugmentedDictionary{keySz: keySz, aug: aug}, nil

@@ -150,13 +150,9 @@ func storeEmptyFork(left, right *Cell) (*Cell, error) {
 	c.refs[0], c.refs[1] = left, right
 	c.setRefsCount(2)
 
-	if err := c.refreshLevelMaskForRefs(); err != nil {
+	if err := finishOrdinaryParent(c); err != nil {
 		return nil, err
 	}
-	if err := c.calculateHashes(); err != nil {
-		return nil, err
-	}
-
 	return c, nil
 }
 

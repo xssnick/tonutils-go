@@ -3,6 +3,7 @@ package cell
 import (
 	"fmt"
 	"math/big"
+	"math/bits"
 )
 
 func combinedCellTrace(cell *Cell, trace *Trace) *Trace {
@@ -72,9 +73,8 @@ func initUintKeyBuilder(key uint64, bits uint, builder *Builder) error {
 		return builder.StoreUInt(key, bits)
 	}
 
-	// StoreUInt accepts widths above 64 through big.Int. A uint key in a wider
-	// dictionary is just zero-extended, so reserve those leading zero bits in
-	// the already-zeroed inline buffer and write the only significant 64 bits.
+	// Dictionary keys may exceed StoreUInt's 256-bit limit. The prefix
+	// of the new builder is already zero, leaving only the low word to write.
 	builder.bitsSz = bits - 64
 	return builder.StoreUInt(key, 64)
 }
@@ -117,7 +117,6 @@ func (c *Slice) loadMaybeRefCell() (*Cell, bool, error) {
 
 type fixedDictNode struct {
 	cell     *Cell
-	refView  cellRefView
 	loader   Slice
 	label    Slice
 	labelLen uint
@@ -137,6 +136,57 @@ var dictSameOnesCell, dictSameZerosCell = func() (*Cell, *Cell) {
 // short/long forms it points into the node payload, for hml_same it points
 // into the static all-ones/all-zeros cells.
 func readLabelView(sz uint, loader *Slice) (uint, Slice, error) {
+	var label Slice
+	length, err := loadLabelView(&label, sz, loader)
+	return length, label, err
+}
+
+// Store into the caller's slot so large traversals do not move a
+// temporary Slice between the return area and the current node.
+func loadLabelView(dst *Slice, remaining uint, loader *Slice) (uint, error) {
+	if loader.bitStart == 0 && loader.bitEnd >= 2 {
+		c := loader.cell
+		length, end, ok := uint(0), uint(2), true
+		if c.data[0] >= 0x40 {
+			length, end, ok = dictLabelBounds(c.data, uint(loader.bitEnd), remaining)
+		}
+		if ok {
+			loader.bitStart = uint16(end)
+			src, lo, hi := dictLabelSource(c, length, end)
+			dst.cell = src
+			dst.trace = nil
+			dst.bitStart, dst.bitEnd = lo, hi
+			dst.refStart, dst.refEnd = 0, 0
+			dst.forceCopyOnToCell = false
+			return length, nil
+		}
+	}
+	return loadLabelViewSlow(dst, remaining, loader)
+}
+
+func loadLabelViewSlow(dst *Slice, remaining uint, loader *Slice) (uint, error) {
+	n, view, err := readLabelViewSlow(remaining, loader)
+	*dst = view
+	return n, err
+}
+
+func dictLabelSource(c *Cell, n, end uint) (*Cell, uint16, uint16) {
+	if c.data[0] < 0xc0 {
+		return c, uint16(end - n), uint16(end)
+	}
+	if c.data[0]&0x20 != 0 {
+		return dictSameOnesCell, 0, uint16(n)
+	}
+	return dictSameZerosCell, 0, uint16(n)
+}
+
+func dictEdgeLabel(c *Cell, n, end uint) Slice {
+	src, lo, hi := dictLabelSource(c, n, end)
+	return Slice{cell: src, bitStart: lo, bitEnd: hi}
+}
+
+// Keep the original cursor position and error at each failed field.
+func readLabelViewSlow(sz uint, loader *Slice) (uint, Slice, error) {
 	first, err := loader.LoadUInt(1)
 	if err != nil {
 		return 0, Slice{}, err
@@ -252,29 +302,9 @@ func (n *fixedDictNode) resolveSpecialNode(remaining uint, trace *Trace, resolve
 }
 
 func parseFixedDictNodeWithTrace(branch *Cell, remaining uint, trace *Trace) (fixedDictNode, error) {
-	// An ordinary untraced node needs neither a load nor a notification, so
-	// its header is enough to place the label and the payload.
-	if trace == nil {
-		if length, end, ok := dictValueOffset(branch, remaining); ok {
-			label := Slice{cell: branch, bitStart: uint16(end - length), bitEnd: uint16(end)}
-			if branch.data[0]>>6 == 3 { // hml_same stores one bit of the label
-				label = Slice{cell: dictSameZerosCell, bitEnd: uint16(length)}
-				if branch.data[0]&0x20 != 0 {
-					label.cell = dictSameOnesCell
-				}
-			}
-
-			refs := uint8(branch.refsCount())
-			return fixedDictNode{
-				cell:     branch,
-				refView:  cellRefView{cell: branch, refCnt: refs},
-				loader:   Slice{cell: branch, bitStart: uint16(end), bitEnd: branch.bitsSz, refEnd: refs},
-				label:    label,
-				labelLen: length,
-			}, nil
-		}
-	}
-	return parseFixedDictNodeGeneric(branch, remaining, trace)
+	var node fixedDictNode
+	err := node.load(branch, remaining, trace)
+	return node, err
 }
 
 func parseFixedDictNodeGeneric(branch *Cell, remaining uint, trace *Trace) (fixedDictNode, error) {
@@ -282,9 +312,8 @@ func parseFixedDictNodeGeneric(branch *Cell, remaining uint, trace *Trace) (fixe
 	if err := branch.BeginParseIntoWithTrace(&loader, trace); err != nil {
 		return fixedDictNode{}, err
 	}
-	refView := newCellRefView(loader.cell)
 	if loader.cell.IsSpecial() {
-		return fixedDictNode{cell: loader.cell, refView: refView, loader: loader}, nil
+		return fixedDictNode{cell: loader.cell, loader: loader}, nil
 	}
 	labelLen, label, err := readLabelView(remaining, &loader)
 	if err != nil {
@@ -293,11 +322,71 @@ func parseFixedDictNodeGeneric(branch *Cell, remaining uint, trace *Trace) (fixe
 
 	return fixedDictNode{
 		cell:     loader.cell,
-		refView:  refView,
 		loader:   loader,
 		label:    label,
 		labelLen: labelLen,
 	}, nil
+}
+
+// load writes directly into the caller's node. Resident cells notify the
+// trace once after the header check. The general parser owns notifications
+// for lazy cells and retains the original error and cursor on malformed input.
+func (n *fixedDictNode) load(branch *Cell, remaining uint, trace *Trace) error {
+	if branch != nil && branch.meta == nil && branch.flags&(cellFlagLazy|cellFlagSpecial) == 0 && branch.bitsSz >= 2 {
+		data := branch.data
+		first := data[0]
+		size := uint(branch.bitsSz)
+		var length uint
+		end := uint(2)
+		if first >= 0x40 {
+			if first < 0x7f {
+				length = uint(bits.LeadingZeros8(^(first << 1)))
+				end += length << 1
+				if end > size || length > remaining {
+					goto slow
+				}
+			} else if first&0xc0 == 0x80 && remaining <= maxDictKeyBits && len(data) > 1 {
+				length, end = longDictEdge(data, remaining)
+				if end > size || length > remaining {
+					goto slow
+				}
+			} else {
+				var ok bool
+				length, end, ok = dictLabelBounds(data, size, remaining)
+				if !ok {
+					goto slow
+				}
+			}
+		}
+		src, lo, hi := branch, uint16(end-length), uint16(end)
+		if first >= 0xc0 {
+			src, lo, hi = dictSameZerosCell, 0, uint16(length)
+			if first&0x20 != 0 {
+				src = dictSameOnesCell
+			}
+		}
+		if trace != nil {
+			if err := trace.NotifyLoadError(branch); err != nil {
+				*n = fixedDictNode{}
+				return err
+			}
+		}
+		n.cell = branch
+		n.loader.cell = branch
+		n.label.cell = src
+		n.loader.trace, n.label.trace = trace, nil
+		n.loader.bitStart, n.loader.bitEnd = uint16(end), uint16(size)
+		n.loader.refStart, n.loader.refEnd = 0, uint8(branch.refsCount())
+		n.label.bitStart, n.label.bitEnd = lo, hi
+		n.label.refStart, n.label.refEnd = 0, 0
+		n.loader.forceCopyOnToCell, n.label.forceCopyOnToCell = false, false
+		n.labelLen = length
+		return nil
+	}
+slow:
+	var err error
+	*n, err = parseFixedDictNodeGeneric(branch, remaining, trace)
+	return err
 }
 
 // labelSlice returns a fresh consumable copy of the label view.
@@ -422,15 +511,16 @@ func (n *fixedDictNode) cloneWithRef(i int, ref *Cell, trace *Trace) (*Cell, boo
 	if i < 0 {
 		return nil, false, ErrNegative
 	}
-	if i >= int(n.refView.refCnt) {
+	refView := newCellRefView(n.cell)
+	if i >= int(refView.refCnt) {
 		return nil, false, ErrNoMoreRefs
 	}
 	if n.loader.trace == nil {
-		return n.refView.cloneWithRef(i, ref, trace)
+		return refView.cloneWithRef(i, ref, trace)
 	}
 
 	var refsBuf [4]*Cell
-	refs := refsBuf[:n.refView.refCnt]
+	refs := refsBuf[:refView.refCnt]
 	for j := range refs {
 		if j == i {
 			// The replaced slot never needs the old child, so it must not pay
@@ -450,7 +540,7 @@ func (n *fixedDictNode) cloneWithRef(i int, ref *Cell, trace *Trace) (*Cell, boo
 	// traces retain predecessor proof edges even when the dictionary also has a
 	// detached VM trace; copying raw refs would make rebuilt Patricia ancestors
 	// lose the only path that can materialize a reused predecessor subtree.
-	return n.refView.cloneWithRefs(refs, trace)
+	return refView.cloneWithRefs(refs, trace)
 }
 
 // hasCanonicalLabel reports whether the source node uses the same HmLabel

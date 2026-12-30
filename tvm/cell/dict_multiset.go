@@ -389,7 +389,8 @@ func (d *Dictionary) joinMultisetChildren(label *Slice, labelLen uint, left, rig
 // node shape is validated, which is what the reference's chk_all label parse
 // does at the same points.
 func (d *Dictionary) parseMultisetNode(branch *Cell, remaining uint, loadedBranch **Cell) (fixedDictNode, error) {
-	node, err := parseFixedDictNodeWithTrace(branch, remaining, branch.Trace())
+	var node fixedDictNode
+	err := node.load(branch, remaining, branch.Trace())
 	if err != nil {
 		return fixedDictNode{}, err
 	}
