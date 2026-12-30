@@ -25,13 +25,14 @@ func (s *Server) SetReservedOnly(enabled bool) {
 
 type inboundAccess struct {
 	only       atomic.Bool
+	evictMu    sync.Mutex
 	mu         sync.Mutex
 	generation uint64
 	peers      map[*quicgo.Conn]authenticatedInbound
 }
 
 type authenticatedInbound struct {
-	key     [32]byte
+	receive *receiveConnection
 	rates   *newConnectionRateLimiter
 	churn   rateLimitState
 	closing bool
@@ -75,12 +76,12 @@ func (r *receiveAdmission) setClassifier(classifier ReceiveClassifier) {
 	r.recheckInbound()
 }
 
-func (r *receiveAdmission) addInbound(conn *quicgo.Conn, key [32]byte, rates *newConnectionRateLimiter) {
+func (r *receiveAdmission) addInbound(conn *quicgo.Conn, receive *receiveConnection, rates *newConnectionRateLimiter) {
 	r.inbound.mu.Lock()
 	if r.inbound.peers == nil {
 		r.inbound.peers = make(map[*quicgo.Conn]authenticatedInbound)
 	}
-	r.inbound.peers[conn] = authenticatedInbound{key: key, rates: rates}
+	r.inbound.peers[conn] = authenticatedInbound{receive: receive, rates: rates}
 	r.inbound.mu.Unlock()
 }
 
@@ -135,7 +136,7 @@ func (r *receiveAdmission) guardInbound(conn *quicgo.Conn, reason quicgo.Applica
 		if !enabled || !inbound || peer.closing || conn.Context().Err() != nil {
 			return peer.closing
 		}
-		reserved := classify != nil && (*classify)(peer.key) == ReceiveReserved
+		reserved := classify != nil && (*classify)(peer.receive.peer) == ReceiveReserved
 		r.inbound.mu.Lock()
 		if r.inbound.generation != generation {
 			r.inbound.mu.Unlock()

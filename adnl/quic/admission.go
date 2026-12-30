@@ -7,7 +7,8 @@ import (
 )
 
 // ReceiveClass selects one of the disjoint buffered-payload budgets configured
-// by Limits.ReservedIncomingBytes. Classes describe local resource policy only.
+// by Limits.ReservedIncomingBytes and, regardless of that setting, one of the
+// disjoint inbound stream slot pools. Classes describe local resource policy only.
 type ReceiveClass uint8
 
 const (
@@ -15,7 +16,7 @@ const (
 	ReceiveReserved
 )
 
-// ReceiveClassifier selects a budget using the TLS-authenticated remote key.
+// ReceiveClassifier selects a class using the TLS-authenticated remote key.
 // It is called on send admission and for new receive streams and answers, including on
 // existing connections. It must be concurrency safe and return promptly.
 type ReceiveClassifier func(peer [32]byte) ReceiveClass
@@ -31,6 +32,7 @@ type receiveAdmission struct {
 	memory          inboundMemory
 	ordinary        *streamAdmission
 	reserved        *streamAdmission
+	reservedSlots   *streamAdmission
 	classifier      atomic.Pointer[ReceiveClassifier]
 	peerMTU         atomic.Pointer[PeerMTU]
 	egress          egressAdmission
@@ -40,6 +42,7 @@ type receiveAdmission struct {
 
 func newReceiveAdmission(limits Limits) *receiveAdmission {
 	r := &receiveAdmission{
+		reservedSlots:   newStreamAdmission(limits.MaxConcurrentIncomingStreams, 0),
 		egress:          egressAdmission{limits: limits.Egress.withDefaults()},
 		ordinaryTimeout: defaultOrdinaryPendingStreamTimeout, reservedTimeout: defaultReservedPendingStreamTimeout,
 	}
@@ -104,6 +107,11 @@ func (c *receiveConnection) lease(slots *streamAdmission) *streamAdmissionLease 
 		if reserved {
 			bytes = c.admission.reserved
 		}
+	}
+	// Ordinary peers can hold every slot of their pool until the pending
+	// deadline, so reserved peers never wait in the same queue.
+	if slots != nil && reserved {
+		slots = c.admission.reservedSlots
 	}
 	if b := c.buffer; b != nil {
 		b.mu.Lock()

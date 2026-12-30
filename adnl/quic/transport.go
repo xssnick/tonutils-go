@@ -69,48 +69,74 @@ var (
 	errConnectionRateLimiterFull      = errors.New("quic: connection rate limiter source table is full")
 )
 
+// connectionLimiter admits inbound connections before their peer is known. It
+// bounds each address and the handshakes in progress. The number of established
+// connections depends on the peer class, see evictOrdinaryOver.
 type connectionLimiter struct {
 	mu sync.Mutex
 
-	maxTotal int
-	maxPerIP int
-	total    int
-	active   map[remoteAddressKey]int
+	maxHalfOpen int
+	maxPerIP    int
+	halfOpen    int
+	active      map[remoteAddressKey]int
 }
 
-func newConnectionLimiter(maxTotal, maxPerIP int) *connectionLimiter {
+func newConnectionLimiter(maxHalfOpen, maxPerIP int) *connectionLimiter {
 	return &connectionLimiter{
-		maxTotal: maxTotal,
-		maxPerIP: maxPerIP,
-		active:   make(map[remoteAddressKey]int),
+		maxHalfOpen: maxHalfOpen,
+		maxPerIP:    maxPerIP,
+		active:      make(map[remoteAddressKey]int),
 	}
 }
 
-func (l *connectionLimiter) acquire(addr net.Addr) (func(), bool) {
-	key := remoteIPKey(addr)
+// connectionSlot is one admitted inbound connection.
+type connectionSlot struct {
+	limiter *connectionLimiter
+	ip      remoteAddressKey
+	// Guarded by limiter.mu.
+	halfOpen bool
+}
+
+type connectionSlotKey struct{}
+
+func (l *connectionLimiter) acquire(addr net.Addr) (*connectionSlot, bool) {
+	ip := remoteIPKey(addr)
 
 	l.mu.Lock()
-	if l.total >= l.maxTotal || l.active[key] >= l.maxPerIP {
-		l.mu.Unlock()
+	defer l.mu.Unlock()
+	if l.halfOpen >= l.maxHalfOpen || l.active[ip] >= l.maxPerIP {
 		return nil, false
 	}
-	l.total++
-	l.active[key]++
-	l.mu.Unlock()
+	l.halfOpen++
+	l.active[ip]++
+	return &connectionSlot{limiter: l, ip: ip, halfOpen: true}, true
+}
 
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			l.mu.Lock()
-			l.total--
-			if l.active[key] <= 1 {
-				delete(l.active, key)
-			} else {
-				l.active[key]--
-			}
-			l.mu.Unlock()
-		})
-	}, true
+func (s *connectionSlot) finishHandshake() {
+	s.limiter.mu.Lock()
+	s.finishHandshakeLocked()
+	s.limiter.mu.Unlock()
+}
+
+func (s *connectionSlot) finishHandshakeLocked() {
+	if s.halfOpen {
+		s.halfOpen = false
+		s.limiter.halfOpen--
+	}
+}
+
+// release must be called once, when the connection is gone.
+func (s *connectionSlot) release() {
+	l := s.limiter
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	s.finishHandshakeLocked()
+	if l.active[s.ip] <= 1 {
+		delete(l.active, s.ip)
+	} else {
+		l.active[s.ip]--
+	}
 }
 
 type remoteAddressKey struct {
@@ -244,7 +270,7 @@ func newServer(
 		defaultID:       identities.defaultIdentity(),
 		identities:      identities,
 		quicConf:        defaultQUICConfig(limits),
-		connLimiter:     newConnectionLimiter(limits.MaxConnections, limits.MaxConnectionsPerIP),
+		connLimiter:     newConnectionLimiter(defaultMaxHalfOpenConnections, limits.MaxConnectionsPerIP),
 		connRateLimiter: newConnectionRateLimits(limits),
 		done:            make(chan struct{}),
 		ready:           make(chan struct{}),
@@ -410,19 +436,21 @@ func (s *Server) finishReady(err error) {
 }
 
 func (s *Server) connContext(ctx context.Context, info *quicgo.ClientInfo) (context.Context, error) {
-	release, ok := s.connLimiter.acquire(info.RemoteAddr)
+	slot, ok := s.connLimiter.acquire(info.RemoteAddr)
 	if !ok {
 		return nil, errTooManyConnections
 	}
 	if err := s.connRateLimiter.allow(info.RemoteAddr); err != nil {
-		release()
+		slot.release()
 		return nil, err
 	}
-	context.AfterFunc(ctx, release)
-	return ctx, nil
+	context.AfterFunc(ctx, slot.release)
+	return context.WithValue(ctx, connectionSlotKey{}, slot), nil
 }
 
 func (s *Server) serveConn(conn *quicgo.Conn) {
+	conn.Context().Value(connectionSlotKey{}).(*connectionSlot).finishHandshake()
+
 	peerKey, err := peerPublicKey(conn)
 	if err != nil {
 		conn.CloseWithError(1, "unauthenticated peer")
@@ -438,19 +466,19 @@ func (s *Server) serveConn(conn *quicgo.Conn) {
 		conn.CloseWithError(1, "local identity removed")
 		return
 	}
-	s.receive.addInbound(conn, [32]byte(peerKey), s.connRateLimiter)
+	receive := newReceiveConnection(s.limits, s.receive, [32]byte(peerKey))
+	receive.idle = newInboundIdle(receive, conn, s.limits.OrdinaryInactivityTimeout)
+	defer receive.idle.stop()
+	s.receive.addInbound(conn, receive, s.connRateLimiter)
 	defer s.receive.removeInbound(conn)
 	ctx := conn.Context()
-	receive := newReceiveConnection(s.limits, s.receive, [32]byte(peerKey))
 	receive.bindEgress(conn)
 	buffer := receive.trackInboundMemory()
 	defer buffer.close()
 	if s.receive.rejectOrdinaryInbound(conn) {
 		return
 	}
-
-	receive.idle = newInboundIdle(receive, conn, s.limits.OrdinaryInactivityTimeout)
-	defer receive.idle.stop()
+	s.receive.evictOrdinaryOver(s.limits.MaxConnections)
 
 	var handler streamHandler
 	if s.paths != nil {
@@ -554,8 +582,8 @@ func (c *receiveConnection) acquireStream(ctx context.Context, admission *stream
 	if !c.connection.acquireSlot(ctx.Done(), lease.pendingUntil) {
 		return nil
 	}
-	if admission != nil && c.connection.activeStreams() > limits.guaranteedStreamsPerConnection() {
-		if !admission.acquireSlot(ctx.Done(), lease.pendingUntil) {
+	if lease.admission != nil && c.connection.activeStreams() > limits.guaranteedStreamsPerConnection() {
+		if !lease.admission.acquireSlot(ctx.Done(), lease.pendingUntil) {
 			c.connection.releaseSlot()
 			return nil
 		}

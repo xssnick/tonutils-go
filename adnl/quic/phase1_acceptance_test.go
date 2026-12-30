@@ -323,38 +323,45 @@ func TestGatewayMaxPeerPaths(t *testing.T) {
 	}
 }
 
-func TestConnectionLimiterEnforcesGlobalTotalAndPerIP(t *testing.T) {
+func TestConnectionLimiterBoundsHandshakesAndPerIP(t *testing.T) {
 	limiter := newConnectionLimiter(2, 1)
 	firstAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 1000}
 	sameIPAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 2000}
 	secondAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 1000}
 	thirdAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 3), Port: 1000}
+	fourthAddr := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 4), Port: 1000}
 
-	releaseFirst, ok := limiter.acquire(firstAddr)
+	first, ok := limiter.acquire(firstAddr)
 	if !ok {
 		t.Fatal("first connection was rejected")
 	}
-	if _, ok = limiter.acquire(sameIPAddr); ok {
-		t.Fatal("second connection from the same IP was admitted")
-	}
-
-	releaseSecond, ok := limiter.acquire(secondAddr)
+	second, ok := limiter.acquire(secondAddr)
 	if !ok {
 		t.Fatal("second connection from another IP was rejected")
 	}
 	if _, ok = limiter.acquire(thirdAddr); ok {
-		t.Fatal("connection over the global total was admitted")
+		t.Fatal("handshake over the half-open limit was admitted")
 	}
 
-	releaseFirst()
-	releaseFirst()
-	releaseThird, ok := limiter.acquire(thirdAddr)
+	first.finishHandshake()
+	first.finishHandshake()
+	if _, ok = limiter.acquire(sameIPAddr); ok {
+		t.Fatal("an established connection stopped counting for its IP")
+	}
+	third, ok := limiter.acquire(thirdAddr)
 	if !ok {
-		t.Fatal("connection was rejected after an idempotent release")
+		t.Fatal("an established connection still counts as a handshake")
+	}
+	if _, ok = limiter.acquire(fourthAddr); ok {
+		t.Fatal("finishing one handshake twice freed two places")
 	}
 
-	releaseSecond()
-	releaseThird()
+	first.release()
+	second.release()
+	third.release()
+	if limiter.halfOpen != 0 || len(limiter.active) != 0 {
+		t.Fatalf("released connections are still counted: %d half-open, %d addresses", limiter.halfOpen, len(limiter.active))
+	}
 }
 
 func TestServerWaitReadyUnblocksWhenClosedBeforeServe(t *testing.T) {

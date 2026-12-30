@@ -9,6 +9,7 @@ import (
 
 // A single lazy timer per accepted connection ignores transport keepalives.
 // Application activity moves the timestamp. Only expiry re-arms the timer.
+// Without a timeout there is no timer, but eviction still needs the timestamp.
 type inboundIdle struct {
 	receive *receiveConnection
 	conn    *quicgo.Conn
@@ -21,13 +22,12 @@ type inboundIdle struct {
 }
 
 func newInboundIdle(receive *receiveConnection, conn *quicgo.Conn, timeout time.Duration) *inboundIdle {
-	if timeout == 0 {
-		return nil
-	}
 	state := &inboundIdle{receive: receive, conn: conn, timeout: timeout, last: time.Now()}
-	state.mu.Lock()
-	state.timer = time.AfterFunc(timeout, state.check)
-	state.mu.Unlock()
+	if timeout > 0 {
+		state.mu.Lock()
+		state.timer = time.AfterFunc(timeout, state.check)
+		state.mu.Unlock()
+	}
 	return state
 }
 
@@ -39,13 +39,19 @@ func (i *inboundIdle) touch() {
 	}
 }
 
+func (i *inboundIdle) lastActivity() time.Time {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.last
+}
+
 func (i *inboundIdle) stop() {
-	if i != nil {
-		i.mu.Lock()
-		i.closed = true
+	i.mu.Lock()
+	i.closed = true
+	if i.timer != nil {
 		i.timer.Stop()
-		i.mu.Unlock()
 	}
+	i.mu.Unlock()
 }
 
 func (i *inboundIdle) check() {

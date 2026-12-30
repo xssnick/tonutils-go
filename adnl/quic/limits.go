@@ -33,6 +33,9 @@ const (
 	defaultGlobalNewConnectionRateLimitCapacity = 100000
 	defaultGlobalNewConnectionRateLimitPeriod   = 10 * time.Microsecond
 	defaultMaxConnectionRateLimiterEntries      = 16384
+	// Handshakes in progress have their own bound, as in the C++ node, so that
+	// they and established connections cannot take each other's room.
+	defaultMaxHalfOpenConnections = 16384
 )
 
 // Connection and peer path defaults. They are read unsynchronized by
@@ -45,7 +48,11 @@ const (
 var (
 	DefaultMaxConnections      = 4096
 	DefaultMaxConnectionsPerIP = 1000
-	DefaultMaxPeerPaths        = 4096
+	// Above DefaultMaxConnections plus the outbound reserve, with 512 paths left
+	// for reserved and dialed peers: ordinary connections must reach their cap,
+	// where the busiest address is thinned out, before the path table refuses
+	// newcomers.
+	DefaultMaxPeerPaths        = 5120
 	DefaultOutboundPathReserve = 512
 )
 
@@ -68,8 +75,10 @@ type Limits struct {
 	Inflight InflightLimits
 	// MaxObjectSize is the default whole-stream cap. Client.Query may override
 	// it for that response stream with a positive maxAnswer.
-	MaxObjectSize                             int64
-	MaxIncomingStreams                        int64
+	MaxObjectSize      int64
+	MaxIncomingStreams int64
+	// MaxConcurrentIncomingStreams bounds each receive class separately, so
+	// ordinary and reserved peers together may use twice this many slots.
 	MaxConcurrentIncomingStreams              int
 	MaxConcurrentIncomingStreamsPerConnection int
 	MaxBufferedIncomingBytes                  int64
@@ -82,7 +91,7 @@ type Limits struct {
 	ReservedIncomingBytes int64
 	// GuaranteedStreamsPerConnection is how many concurrent inbound streams a
 	// connection may serve without consuming a slot from the receiver-wide
-	// pool. Zero selects the default.
+	// pool of its class. Zero selects the default.
 	GuaranteedStreamsPerConnection int
 	// StreamReadTimeout is an idle bound, refreshed when the stream makes
 	// progress, independently of the pending object's absolute deadline.
@@ -96,8 +105,14 @@ type Limits struct {
 	// has no application work for this interval. QUIC keepalives do not count.
 	// Zero disables this check; DefaultLimits uses 120 seconds.
 	OrdinaryInactivityTimeout time.Duration
-	// MaxConnections and MaxConnectionsPerIP bound accepted inbound
-	// connections. Locally initiated connections remain bounded by MaxPeerPaths.
+	// MaxConnections bounds authenticated ordinary inbound connections. Over it
+	// the least recently active connection of the address holding the most is
+	// closed. Reserved peers are not counted. In a Gateway, reserved and dialed
+	// paths also occupy MaxPeerPaths-OutboundPathReserve, so MaxConnections plus
+	// both must stay below it, or the path table refuses newcomers first.
+	// MaxConnectionsPerIP bounds all inbound connections of one address, including
+	// handshakes in progress. Locally initiated connections remain bounded by
+	// MaxPeerPaths.
 	MaxConnections                       int
 	MaxConnectionsPerIP                  int
 	NewConnectionRateLimitCapacity       int
@@ -112,7 +127,7 @@ type Limits struct {
 	// refusal. Zero selects five minutes.
 	ForbiddenIPCooldown time.Duration
 	MaxPeerPaths        int
-	// OutboundPathReserve bounds inbound peer paths to
+	// OutboundPathReserve bounds ordinary inbound peer paths to
 	// MaxPeerPaths-OutboundPathReserve, keeping the remainder available for
 	// locally initiated paths regardless of inbound pressure.
 	OutboundPathReserve int

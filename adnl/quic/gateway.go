@@ -692,10 +692,11 @@ func (g *Gateway) Close() error {
 	return err
 }
 
-// inbound says who initiated the creation: paths live in one shared table, so
-// without the distinction a remote party can fill it with connections it opens
-// and leave us unable to dial anyone.
-func (g *Gateway) getOrCreatePeer(key pathKey, peerKey ed25519.PublicKey, inbound bool) (*Peer, bool, error) {
+// ordinaryInbound marks a creation initiated by an ordinary remote peer: paths
+// live in one shared table, so without the distinction a remote party can fill
+// it with connections it opens and leave us unable to dial anyone. Reserved peers
+// are known members, few enough to use the whole table.
+func (g *Gateway) getOrCreatePeer(key pathKey, peerKey ed25519.PublicKey, ordinaryInbound bool) (*Peer, bool, error) {
 	g.mu.RLock()
 	if g.mode != gatewayClosed && g.mode != gatewayFailed {
 		if p := g.peers[key]; p != nil && !p.closed.Load() {
@@ -727,7 +728,7 @@ func (g *Gateway) getOrCreatePeer(key pathKey, peerKey ed25519.PublicKey, inboun
 		return nil, false, fmt.Errorf("%w: %s", ErrIdentityNotFound, key.local)
 	}
 	limit := g.limits.MaxPeerPaths
-	if inbound {
+	if ordinaryInbound {
 		// The reserved slots keep our own dialing alive under a connection flood.
 		limit = g.limits.inboundPeerPathBudget()
 	}
@@ -815,7 +816,10 @@ func (g *Gateway) removePeer(p *Peer) {
 }
 
 func (g *Gateway) registerInbound(ctx context.Context, local, peer adnlID, peerKey ed25519.PublicKey, conn *quicgo.Conn, receive *receiveConnection) (*Peer, error) {
-	p, created, err := g.getOrCreatePeer(pathKey{local: local, peer: peer}, peerKey, true)
+	classify := g.receive.classifier.Load()
+	ordinary := classify == nil || (*classify)(receive.peer) != ReceiveReserved
+
+	p, created, err := g.getOrCreatePeer(pathKey{local: local, peer: peer}, peerKey, ordinary)
 	if err != nil {
 		return nil, err
 	}
