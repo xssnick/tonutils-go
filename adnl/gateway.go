@@ -105,6 +105,7 @@ type Gateway struct {
 	peers        map[string]*peerConn
 	pendingPeers *list.List
 	multipart    multipartReceiver
+	roots        rootLimiter
 
 	connHandler unsafe.Pointer // func(client Peer) error
 
@@ -438,6 +439,10 @@ func (g *Gateway) listenRoots(input <-chan *UDPPacket, workers, perPeerLimit int
 				g.reader.Free(packet)
 				continue
 			}
+			if !g.roots.takePacket(packet.from, time.Now()) {
+				g.reader.Free(packet)
+				continue
+			}
 			job := &rootWork{wire: packet, ready: make(chan struct{})}
 			decrypt <- job
 			ordered <- job
@@ -553,6 +558,10 @@ func (g *Gateway) deliverOrderedRoots(ordered <-chan *rootWork, workers, perPeer
 }
 
 func (g *Gateway) processRootPacket(pk *UDPPacket) {
+	if !g.roots.takePacket(pk.from, time.Now()) {
+		return
+	}
+
 	if decoded := g.decryptRoot(pk); decoded.packet != nil {
 		if decoded.signer != nil {
 			g.deliverRoot(pk, decoded)
@@ -615,6 +624,9 @@ func (g *Gateway) decryptRoot(pk *UDPPacket) decodedRoot {
 	default:
 		putPacketContent(packet)
 		return decodedRoot{}
+	}
+	if err == nil && !g.roots.admitPeer(pk.from, [32]byte(id), time.Now()) {
+		err = errTooManyRootPeers
 	}
 	if err == nil && signer != nil {
 		err = packet.verifySignature(signer)
@@ -807,6 +819,7 @@ func (g *Gateway) startOldPeersChecker() {
 			return
 		case now := <-parts.C:
 			g.multipart.expire(now)
+			g.roots.expire(now)
 			continue
 		case <-t.C:
 		}

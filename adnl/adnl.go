@@ -543,6 +543,12 @@ func (a *ADNL) processConfirmChannelLocked(ms MessageConfirmChannel) (func(), er
 		return nil, fmt.Errorf("confirmation for unknown channel %s", hex.EncodeToString(ms.PeerKey))
 	}
 	if bytes.Equal(ch.peerKey, ms.Key) && ch.ready.Load() {
+		// When both sides create the channel at once, each has it before the
+		// confirmation comes. Waiting for a channel packet instead would keep
+		// both of them on root packets forever.
+		if ch.wantConfirm.CompareAndSwap(true, false) {
+			atomic.StoreInt64(&a.respondWithNopAfter, 0)
+		}
 		a.mx.Unlock()
 		return nil, nil
 	}
@@ -564,6 +570,9 @@ func (a *ADNL) processConfirmChannelLocked(ms MessageConfirmChannel) (func(), er
 
 	atomic.StorePointer(&a.channelPtr, unsafe.Pointer(newChan))
 	a.lifecycleVersion++
+	// Until the peer gets a channel packet it sends only root packets, and those
+	// are rate limited. Let the next message be answered without the usual delay.
+	atomic.StoreInt64(&a.respondWithNopAfter, 0)
 	onChannel := a.onChannel
 	a.mx.Unlock()
 

@@ -111,6 +111,11 @@ func BenchmarkGatewayReceive(b *testing.B) {
 				for i := range peers {
 					peers[i] = receiveBenchConnect(b, g, i, &delivered)
 				}
+				// Root packets are limited per source IP, so spread them.
+				sources := make([]*net.UDPAddr, 1<<14)
+				for i := range sources {
+					sources[i] = &net.UDPAddr{IP: net.IPv4(10, 0, byte(i>>8), byte(i)), Port: 1}
+				}
 				payload := 128
 				if traffic == "channel-full" || traffic == "channel-single" {
 					payload = 1280
@@ -127,9 +132,11 @@ func BenchmarkGatewayReceive(b *testing.B) {
 						n := base + i
 						p := &peers[n%len(peers)]
 						seq := int64(n/len(peers) + 1)
+						from := p.address
 						var wire []byte
 						var err error
 						if traffic == "root" || traffic == "mixed" && (n/len(peers))%8 == 0 {
+							from = sources[n%len(sources)]
 							wire, err = p.root.createPacket(seq, message)
 						} else {
 							wire, err = p.channel.createPacket(seq, message)
@@ -141,7 +148,7 @@ func BenchmarkGatewayReceive(b *testing.B) {
 							b.Fatalf("wire datagram exceeds the ADNL MTU: %d", len(wire))
 						}
 						wireBytes += int64(len(wire))
-						packets[i] = UDPPacket{from: p.address, data: wire, n: len(wire)}
+						packets[i] = UDPPacket{from: from, data: wire, n: len(wire)}
 					}
 					manager.pending.Add(len(packets))
 					b.StartTimer()
